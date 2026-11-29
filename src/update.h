@@ -6,6 +6,13 @@
  * it is rate limited (60/h per IP unauthenticated) and would fail behind
  * shared/CGNAT addresses; the web redirect has no such limit.
  *
+ * Windows fallback source: when GitHub cannot be reached, the check is slower
+ * than 8 s, or the installer download stalls, the same operation is retried
+ * end-to-end against the official site (https://mivara.link): a small
+ * /downloads/latest.txt manifest plus the mirrored installer and
+ * SHA256SUMS.txt. Versions and hashes are never mixed across sources; a site
+ * package still has to match the manifest's version and the site's sums file.
+ *
  * Windows update flow (Linux offers the same in-app download + install;
  * macOS offers check + browser handoff only):
  *   Available -> download Mivara-Setup.exe over HTTPS into a locked-down
@@ -43,6 +50,7 @@ struct UpdateInfo {
     bool        is_download = false;  /* completion came from the download stage */
     std::string remote_tag;           /* e.g. "v0.9.2" (Available and later) */
     std::string version;              /* e.g. "0.9.2" (Available and later) */
+    std::string source;               /* "github" or "site" (official fallback) */
     std::string install_path;         /* absolute installer path (Downloaded) */
     std::string sha256;               /* expected installer hash (Downloaded) */
     std::string detail;               /* failure token (Failed / cancel) */
@@ -71,6 +79,9 @@ bool updateLaunchInstaller();   /* launch the verified installer (Windows:
 
 /* ── pure helpers (also exercised by the -DUPDATE_TEST_MAIN CLI) ─────────── */
 bool updateParseReleaseLocation(const std::string &location, std::string &tag_out);
+/* Official-site manifest (downloads/latest.txt), line-based: "version=1.2.3"
+ * plus optional keys (tag=, page=); anything else is ignored. */
+bool updateParseSiteManifest(const std::string &text, std::string &version_out);
 bool updateVersionGreater(const std::string &remote_tag, const std::string &current);
 bool updateParseSha256Sums(const std::string &text, const std::string &filename,
                            std::string &hex_out);

@@ -1060,6 +1060,13 @@ struct SearchUpdate {
 };
 static std::vector<SearchUpdate>   g_search_updates;
 
+/* Repaint bookkeeping. The loop used to draw the whole UI every vsync tick —
+ * measured at ~60 % of one core and 12 % of the GPU with the window idle — so
+ * a frame is only painted when an event, a collected state change or an
+ * animation asks for it (see the render gate in main). */
+static bool   g_ui_dirty = true;            /* state changed since last paint */
+static Uint32 g_last_frame_ms = 0;          /* SDL_GetTicks() of last paint  */
+
 /* update check (the worker + state live in update.cpp; the UI polls) */
 static bool   g_upd_auto_checked = false;   /* at most one auto check per launch */
 static Uint32 g_upd_auto_at = 0;            /* SDL_GetTicks() deadline for it */
@@ -2635,12 +2642,15 @@ static std::string updateStatusText(const UpdateInfo &ui, SDL_Color &col)
         return "已是最新版本";
     case UpdateState::Available:
         col = THEME.success;
-        return "发现新版本 " + ui.remote_tag + (updateIsIgnored(ui) ? "·已忽略" : "");
+        return "发现新版本 " + ui.remote_tag +
+               (ui.source == "site" ? "（官网）" : "") +
+               (updateIsIgnored(ui) ? "·已忽略" : "");
     case UpdateState::Downloading: {
         col = THEME.text;
         int p = updateProgress();
-        return (p >= 0) ? ("正在下载更新包… " + std::to_string(p) + "%")
-                        : "正在下载更新包…";
+        const std::string head = (ui.source == "site") ? "正在从官网下载更新包…"
+                                                       : "正在下载更新包…";
+        return (p >= 0) ? (head + " " + std::to_string(p) + "%") : head;
     }
     case UpdateState::Downloaded:
         if (!ui.detail.empty()) {            /* the last hand-over failed */
@@ -2791,6 +2801,26 @@ static std::string persistLogPath()
     return configDir() + "\\app.log";
 #else
     return configDir() + "/app.log";
+#endif
+}
+
+/* A long-running instance appends every child line, so app.log had grown to
+ * tens of MB. One rotation at start-up keeps the file bounded without losing
+ * the last run (kept as app.log.1, one generation). */
+static void rotateLogFileIfLarge()
+{
+    const std::string path = persistLogPath();
+    std::FILE *f = std::fopen(path.c_str(), "rb");
+    if (!f) return;
+    std::fseek(f, 0, SEEK_END);
+    const long size = std::ftell(f);
+    std::fclose(f);
+    if (size < 16 * 1024 * 1024) return;
+    const std::string old = path + ".1";
+#ifdef _WIN32
+    MoveFileExA(path.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING);
+#else
+    std::rename(path.c_str(), old.c_str());
 #endif
 }
 
@@ -3270,9 +3300,40 @@ static void parseStatLine(const std::string &line, bool from_receiver)
     }
 }
 
+/* Reader-thread log suppression. A stitch controller that keeps retrying
+ * emits the same handful of lines every retry interval for hours (and the
+ * receiver's SSDP NOTIFY heartbeat is periodic by design), so persisting each
+ * one grew app.log to tens of MB — one file open/close per line. An identical
+ * line repeated within 60 s is logged once, and the NOTIFY heartbeat is not
+ * logged at all. The GUI state machine still receives every line. */
+static bool childLineRecentlyLogged(const std::string &line)
+{
+    using Clock = std::chrono::steady_clock;
+    struct Seen { std::string line; Clock::time_point at; };
+    static thread_local std::deque<Seen> recent;
+    const Clock::time_point now = Clock::now();
+    bool seen = false;
+    for (auto it = recent.begin(); it != recent.end(); ) {
+        if (now - it->at > std::chrono::seconds(60)) it = recent.erase(it);
+        else {
+            if (it->line == line) seen = true;
+            ++it;
+        }
+    }
+    if (!seen) {
+        recent.push_back(Seen{line, now});
+        if (recent.size() > 64) recent.pop_front();
+    }
+    return seen;
+}
+
 static void handleChildLine(const std::string &line, bool from_receiver,
                             unsigned long epoch)
 {
+    static const char kNotifyPrefix[] = "SSDP: NOTIFY";
+    if (line.compare(0, sizeof(kNotifyPrefix) - 1, kNotifyPrefix) == 0)
+        return;                       /* periodic heartbeat, not an event */
+    const bool repeat = childLineRecentlyLogged(line);
     if (line.compare(0, 5, "STAT|") == 0) {
         /* Reader thread: queue it for the GUI thread. Only the GUI thread may
          * open dialogs or touch SDL (SDL_StartTextInput in particular). */
@@ -3281,8 +3342,8 @@ static void handleChildLine(const std::string &line, bool from_receiver,
             if (g_stat_q.size() > 512) g_stat_q.pop_front();
             g_stat_q.push_back(StatMsg{line, from_receiver, epoch});
         }
-        persistLogLine(line);
-    } else {
+        if (!repeat) persistLogLine(line);
+    } else if (!repeat) {
         logPush(line);
     }
 }
@@ -3291,18 +3352,21 @@ static void handleChildLine(const std::string &line, bool from_receiver,
  *  Receiver lines carry the generation that produced them: a stop/restart
  *  bumps g_recv_epoch, so a teardown ready/waiting/stop line from the previous
  *  process can never put the UI back into 等待连接. */
-static void drainChildStats()
+static bool drainChildStats()
 {
     std::deque<StatMsg> batch;
     {
         std::lock_guard<std::mutex> lk(g_stat_q_mtx);
         batch.swap(g_stat_q);
     }
+    if (batch.empty()) return false;
     const unsigned long epoch = g_recv_epoch.load();
     for (auto &p : batch) {
         if (p.from_receiver && p.epoch != epoch) continue;
         parseStatLine(p.line, p.from_receiver);
     }
+    g_ui_dirty = true;
+    return true;
 }
 
 static void stopReader(ChildProc &child)
@@ -4323,6 +4387,7 @@ static void processSearchUpdates()
         std::lock_guard<std::mutex> lk(g_dev_mtx);
         updates.swap(g_search_updates);
     }
+    if (!updates.empty()) g_ui_dirty = true;
     for (const SearchUpdate &update : updates) {
         if (update.generation != g_search_generation.load()) continue;
         if (!update.finished) {
@@ -5516,6 +5581,7 @@ static void drainFileEvents()
     FtEvent e;
     while (ftClientPoll(e)) {
         if (!g_file_open) continue;
+        g_ui_dirty = true;
         switch (e.type) {
         case FT_EV_STATE:
             g_file_state = e.state;
@@ -8958,6 +9024,9 @@ int main(int argc, char *argv[])
         SDL_Quit();
         return 1;
     }
+    /* Before the first logPush(): a multi-week run must not grow app.log
+     * without bound. */
+    rotateLogFileIfLarge();
 
     /* Resolve the display scale before anything is measured or created — see
      * the "display scale" block for why the UI is drawn through it. */
@@ -9099,7 +9168,9 @@ int main(int argc, char *argv[])
     bool running = true;
     while (running) {
         SDL_Event ev;
+        bool had_event = false;
         while (SDL_PollEvent(&ev)) {
+            had_event = true;
             if (ev.type == SDL_QUIT) {
                 if (g_exit_no_confirm) {
                     g_exit_no_confirm = false;
@@ -9444,6 +9515,7 @@ int main(int argc, char *argv[])
         {
             UpdateInfo upd;
             if (updateTake(upd)) {
+                g_ui_dirty = true;
                 if (upd.is_download) {
                     if (upd.state == UpdateState::Downloaded) {
                         logPush("[gui] 更新包已下载：" + upd.remote_tag);
@@ -9490,6 +9562,7 @@ int main(int argc, char *argv[])
 
         /* child exit tracking */
         if (g_sender.active && childExited(g_sender, "sender")) {
+            g_ui_dirty = true;
             drainChildStats();
             g_child_extend = false;
             g_stitch_reconnecting = false;
@@ -9531,6 +9604,7 @@ int main(int argc, char *argv[])
              * process queued can ever write WAITING again. A user stop goes
              * through stopReceiver(), which already made active=false, so
              * reaching this block means an unexpected exit. */
+            g_ui_dirty = true;
             drainChildStats();
             ++g_recv_epoch;
             closeAuthAsk(-1);
@@ -9559,6 +9633,9 @@ int main(int argc, char *argv[])
          * Only the tooltip and the menu snapshot need a live icon. */
         {
             const TrayRequests tr = trayTakeRequests();
+            if (tr.show || tr.quit || tr.stop != TRAY_STOP_NONE ||
+                tr.launch != TRAY_LAUNCH_NONE)
+                g_ui_dirty = true;
             if (tr.show) showFromTray();
             if (tr.quit && confirmExit()) {
                 stopReceiver();           /* single stop path */
@@ -9638,6 +9715,25 @@ int main(int argc, char *argv[])
                 trayMenuSync();
             }
         }
+
+        /* Repaint gate: a frame is drawn only when input arrived, a collected
+         * state change flagged g_ui_dirty, an animation is on screen, or the
+         * idle safety tick (250 ms) fires. Drawing every vsync tick regardless
+         * cost ~60 % of a core and ~12 % of the GPU on an idle window; a state
+         * change that no helper flags is still painted within one tick. */
+        const Uint32 frame_now = SDL_GetTicks();
+        const bool animating = (topModal() != MODAL_NONE) ||
+                               g_screen == SCR_SEARCHING ||
+                               g_screen == SCR_FILES || g_file_detached ||
+                               g_log_open;
+        const Uint32 max_gap = animating ? 100u : 250u;
+        if (!g_ui_dirty && !had_event &&
+            (Uint32)(frame_now - g_last_frame_ms) < max_gap) {
+            SDL_Delay(10);        /* no vsync hold while nothing is drawn */
+            continue;
+        }
+        g_ui_dirty = false;
+        g_last_frame_ms = frame_now;
 
         /* Rebuild BEFORE the hover test, not after: g_buttons must be the list
          * this frame is about to paint. The event loop above deliberately still

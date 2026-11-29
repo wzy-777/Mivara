@@ -22,20 +22,27 @@
  *    Linux stages the package in a 0700 $XDG_CACHE_HOME/mivara/updates and
  *    verifies SHA256SUMS-linux.txt; the detached helper re-checks the package
  *    hash immediately before apt-get/install.sh sees it.
- *  - Only github.com/wzy-777/Mivara is ever contacted; only a User-Agent is
- *    sent; nothing is uploaded.
+ *  - Only github.com/wzy-777/Mivara and (as the Windows fallback) the official
+ *    site mivara.link are ever contacted; only a User-Agent is sent; nothing is
+ *    uploaded. A fallback operation is end-to-end: the site manifest names the
+ *    version, the mirrored installer must match the site's SHA256SUMS.txt, and
+ *    the two sources' versions/hashes are never mixed. The site is tried only
+ *    when GitHub fails or is slow (see kSlowCheckMs / kSlowAsset*), and a
+ *    hash mismatch never switches sources — it fails closed.
  *
  * Local diagnostics (never built by the makefile, cf. ports.cpp -DPORTS_MAIN):
  *   g++ -std=c++17 -DWIN32_LEAN_AND_MEAN -DUPDATE_TEST_MAIN src/update.cpp \
  *       -o bin/upd_test.exe -lwinhttp -lshell32 -lbcrypt -ladvapi32
  *   g++ -std=c++17 -DUPDATE_TEST_MAIN src/update.cpp -o bin/upd_test
- *   bin/upd_test.exe unit | check | download <tag> [asset] | hash <file>
+ *   bin/upd_test.exe unit | check | site | download <tag> [asset] | hash <file>
+ *   (`site` probes the Windows fallback manifest endpoint only)
  */
 #include "update.h"
 #include "version.h"
 
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -90,6 +97,24 @@ const char *const kSumsName    = "SHA256SUMS.txt";
 const long long   kMaxAsset    = 512LL * 1024 * 1024;     /* sanity cap */
 const long long   kMaxSums     = 64LL * 1024;
 
+/* Official-site fallback (Windows). The site repo's scripts/sync-downloads.sh
+ * mirrors Mivara-Setup.exe + SHA256SUMS.txt under /downloads/ and writes
+ * /downloads/latest.txt with the release's version. */
+#ifdef _WIN32
+#  ifndef MIVARA_SITE_HOST
+#    define MIVARA_SITE_HOST "mivara.link"
+#  endif
+const char *const kSiteHost     = MIVARA_SITE_HOST;
+const wchar_t *const kSiteHostW = L"" MIVARA_SITE_HOST;
+const char *const kSiteManifest = "/downloads/latest.txt";
+const char *const kSiteAsset    = "/downloads/Mivara-Setup.exe";
+const char *const kSiteSums     = "/downloads/SHA256SUMS.txt";
+/* GitHub is considered "too slow" (and the site is preferred) past these. */
+const long long   kSlowCheckMs  = 8000;
+const long long   kSlowAssetMs  = 10000;   /* transfer window ...            */
+const long long   kSlowAssetMin = 100LL * 1024; /* ... under 100 KiB = stalled */
+#endif
+
 #ifdef MIVARA_LINUX_UPDATER
 const char *const kLinuxSumsName = "SHA256SUMS-linux.txt";
 #  if defined(__x86_64__)
@@ -102,8 +127,9 @@ const char *const kDebArch   = "arm64";
 #endif
 
 /* ── worker state (single worker thread; UI polls) ───────────────────────── */
-std::mutex        s_mtx;              /* guards s_info only */
+std::mutex        s_mtx;              /* guards s_info + s_source */
 UpdateInfo        s_info;
+std::string       s_source = "github"; /* source of the current operation */
 std::atomic<bool> s_running{false};
 std::atomic<bool> s_done{false};
 std::atomic<bool> s_abort{false};
@@ -245,6 +271,7 @@ void finishState(UpdateState st, const std::string &detail, bool isDl,
         s_info.is_download = isDl;
         s_info.remote_tag = tag;
         s_info.version = stripV(tag);
+        s_info.source = s_source;
         s_info.install_path = path;
         s_info.sha256 = sha;
         s_info.detail = detail;
@@ -252,6 +279,19 @@ void finishState(UpdateState st, const std::string &detail, bool isDl,
     s_percent = -1;
     s_running = false;
     s_done = true;
+}
+
+/* Which origin the current operation is using ("github" / "site"). Set by the
+ * check before it finishes and handed back to the download worker. */
+void setSource(const std::string &src)
+{
+    std::lock_guard<std::mutex> lk(s_mtx);
+    s_source = src;
+}
+std::string currentSource()
+{
+    std::lock_guard<std::mutex> lk(s_mtx);
+    return s_source;
 }
 
 #ifdef _WIN32
@@ -316,16 +356,23 @@ bool hostAllowed(const std::string &h)
     return h.size() > suf.size() && h.compare(h.size() - suf.size(), suf.size(), suf) == 0;
 }
 
-/* Open + send one GET to https://github.com<path>. Redirect handling is
- * explicit: the check needs the raw 302, the downloads follow but must land on
- * a GitHub host over HTTPS (verified from the final URL before any body byte
- * is read). Certificate verification is never disabled (no SECURITY_FLAG_IGNORE_*,
+/* The official fallback site: exactly the apex and its www alias (which 301s
+ * to the apex). A lookalike such as mivara.link.evil.com is rejected. */
+bool siteHostAllowed(const std::string &h)
+{
+    return h == kSiteHost || h == std::string("www.") + kSiteHost;
+}
+
+/* Open + send one GET to https://<host><path>. Redirect handling is explicit:
+ * the check needs the raw 302, the downloads follow but must land on an
+ * allowed host over HTTPS (verified from the final URL before any body byte is
+ * read). Certificate verification is never disabled (no SECURITY_FLAG_IGNORE_*,
  * no cert callback) and no protocol mask is pinned - see the note in the body
  * explaining why schannel's own policy is left authoritative.
  * 'recvMs' is per blocking receive: it must be generous for the multi-MB asset
  * (each 64 KiB chunk gets its own budget) and short for the tiny responses. */
-bool httpOpen(HttpChain &h, const std::string &path, bool follow, int recvMs,
-              const char **err)
+bool httpOpen(HttpChain &h, const std::wstring &host, const std::string &path,
+              bool follow, int recvMs, const char **err)
 {
     std::string ua = std::string("Mivara-UpdateCheck/") + MIVARA_VERSION;
     std::wstring wua = u82w(ua);
@@ -348,7 +395,7 @@ bool httpOpen(HttpChain &h, const std::string &path, bool follow, int recvMs,
      * (GitHub additionally requires TLS >= 1.2 server-side). Verification is
      * never disabled: no SECURITY_FLAG_IGNORE_*, no certificate callback. */
     WinHttpSetTimeouts(h.session, 2000, 2000, 2000, recvMs);
-    h.conn = WinHttpConnect(h.session, L"github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    h.conn = WinHttpConnect(h.session, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
     if (!h.conn) { *err = mapNetError(GetLastError()); return false; }
 
     std::wstring wpath = u82w(path);
@@ -383,7 +430,15 @@ bool httpOpen(HttpChain &h, const std::string &path, bool follow, int recvMs,
     return true;
 }
 
-bool httpFinalUrlOk(HttpChain &h, const char **err)
+/* Every non-fallback request goes to GitHub. */
+bool httpOpen(HttpChain &h, const std::string &path, bool follow, int recvMs,
+              const char **err)
+{
+    return httpOpen(h, L"github.com", path, follow, recvMs, err);
+}
+
+bool httpFinalUrlOk(HttpChain &h, bool (*hostOk)(const std::string &),
+                    const char **err)
 {
     wchar_t url[2048] = {0};
     DWORD len = sizeof(url);
@@ -406,7 +461,7 @@ bool httpFinalUrlOk(HttpChain &h, const char **err)
     const size_t colon = authority.rfind(':');
     const std::string host =
         (colon == std::string::npos) ? authority : authority.substr(0, colon);
-    if (!hostAllowed(host)) { *err = "bad_response"; return false; }
+    if (!hostOk(host)) { *err = "bad_response"; return false; }
     return true;
 }
 
@@ -473,10 +528,16 @@ struct Sha256 {
 };
 
 /* ── body streaming ──────────────────────────────────────────────────────── */
+/* 'slowMs'/'slowMin': while streaming an asset, a transfer that moves fewer
+ * than 'slowMin' bytes in 'slowMs' is declared stalled ("net_slow") so the
+ * worker can fall back to the official site instead of hanging on a throttled
+ * GitHub connection. Small responses pass 0 and keep no watchdog. */
 bool httpReadBody(HttpChain &h, HANDLE file, std::string *body, long long maxBody,
                   bool hash, std::string &shaHex, long long &got, long long total,
-                  const char **err)
+                  const char **err, long long slowMs = 0, long long slowMin = 0)
 {
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point started = Clock::now();
     Sha256 sha;
     if (hash && !sha.init()) { *err = "internal"; return false; }
     std::vector<unsigned char> buf(64 * 1024);
@@ -501,18 +562,24 @@ bool httpReadBody(HttpChain &h, HANDLE file, std::string *body, long long maxBod
         if (body) body->append((const char *)buf.data(), read);
         if (hash) sha.update(buf.data(), read);
         got += read;
+        if (slowMs > 0 && slowMin > 0 && got < slowMin) {
+            const long long elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                Clock::now() - started).count();
+            if (elapsed > slowMs) { *err = "net_slow"; return false; }
+        }
         if (total > 0) s_percent = (int)(got * 100 / total);
     }
     if (hash && !sha.finish(shaHex)) { *err = "internal"; return false; }
     return true;
 }
 
-/* Small in-memory GET (SHA256SUMS.txt). */
-bool fetchSmall(const std::string &path, std::string &body, const char **err)
+/* Small in-memory GET (SHA256SUMS.txt / the site manifest). */
+bool fetchSmallFrom(const std::wstring &host, bool (*hostOk)(const std::string &),
+                    const std::string &path, std::string &body, const char **err)
 {
     HttpChain h;
-    if (!httpOpen(h, path, true, 2000, err)) return false;
-    if (!httpFinalUrlOk(h, err)) return false;
+    if (!httpOpen(h, host, path, true, 2000, err)) return false;
+    if (!httpFinalUrlOk(h, hostOk, err)) return false;
     long long clen = -1;
     if (!httpStatusOk(h, clen, err)) return false;
     if (clen > kMaxSums) { *err = "too_big"; return false; }
@@ -521,24 +588,41 @@ bool fetchSmall(const std::string &path, std::string &body, const char **err)
     return httpReadBody(h, nullptr, &body, kMaxSums, false, dummy, got, clen, err);
 }
 
-/* Download the installer to `file` (already opened for writing); hash while
- * streaming and require an exact Content-Length match. */
-bool fetchAsset(const std::string &path, HANDLE file, std::string &shaHex,
-                long long &got, const char **err)
+bool fetchSmall(const std::string &path, std::string &body, const char **err)
+{
+    return fetchSmallFrom(L"github.com", hostAllowed, path, body, err);
+}
+
+/* Download an installer to `file` (already opened for writing); hash while
+ * streaming and require an exact Content-Length match. Both sources use the
+ * same stall watchdog. */
+bool fetchAssetFrom(const std::wstring &host, bool (*hostOk)(const std::string &),
+                    const std::string &path, HANDLE file, std::string &shaHex,
+                    long long &got, const char **err)
 {
     HttpChain h;
     /* 5 s per 64 KiB chunk: a stalled or slower-than-12 KiB/s link fails with a
        clear message instead of hanging the UI, but ordinary throttled links
-       still complete (the check's 2 s budget would abort them). */
-    if (!httpOpen(h, path, true, 5000, err)) return false;
-    if (!httpFinalUrlOk(h, err)) return false;
+       still complete (the check's 2 s budget would abort them). The watchdog
+       additionally aborts a transfer that has moved less than kSlowAssetMin
+       after kSlowAssetMs, so the worker can switch sources. */
+    if (!httpOpen(h, host, path, true, 5000, err)) return false;
+    if (!httpFinalUrlOk(h, hostOk, err)) return false;
     long long clen = -1;
     if (!httpStatusOk(h, clen, err)) return false;
     if (clen <= 0 || clen > kMaxAsset) { *err = "bad_response"; return false; }
     s_percent = 0;
-    if (!httpReadBody(h, file, nullptr, 0, true, shaHex, got, clen, err)) return false;
+    if (!httpReadBody(h, file, nullptr, 0, true, shaHex, got, clen, err,
+                      kSlowAssetMs, kSlowAssetMin))
+        return false;
     if (got != clen) { *err = "size_mismatch"; return false; }
     return true;
+}
+
+/* The official-site tiny GETs (manifest, sums). */
+bool fetchSiteSmall(const std::string &path, std::string &body, const char **err)
+{
+    return fetchSmallFrom(kSiteHostW, siteHostAllowed, path, body, err);
 }
 
 /* ── protected download directory ────────────────────────────────────────── */
@@ -679,8 +763,9 @@ bool checkLatest(std::string &tag_out, const char **err)
     return true;
 }
 
-bool fetchAssetToFile(const std::string &assetPath, const std::wstring &fileW,
-                      std::string &shaHex, long long &got, const char **err)
+bool fetchAssetToFileFrom(const std::wstring &host, bool (*hostOk)(const std::string &),
+                          const std::string &assetPath, const std::wstring &fileW,
+                          std::string &shaHex, long long &got, const char **err)
 {
     const DWORD attr = GetFileAttributesW(fileW.c_str());
     if (attr != INVALID_FILE_ATTRIBUTES) {
@@ -700,9 +785,40 @@ bool fetchAssetToFile(const std::string &assetPath, const std::wstring &fileW,
         *err = "file_io";
         return false;
     }
-    const bool ok = fetchAsset(assetPath, f, shaHex, got, err);
+    const bool ok = fetchAssetFrom(host, hostOk, assetPath, f, shaHex, got, err);
     CloseHandle(f);
     return ok;
+}
+
+bool fetchAssetToFile(const std::string &assetPath, const std::wstring &fileW,
+                      std::string &shaHex, long long &got, const char **err)
+{
+    return fetchAssetToFileFrom(L"github.com", hostAllowed, assetPath, fileW,
+                                shaHex, got, err);
+}
+
+/* Official-site reads: the manifest names the version; the sums file and the
+ * fixed-name installer are the same release as the one the manifest names. */
+bool siteCheck(std::string &version_out, const char **err)
+{
+    std::string body;
+    if (!fetchSiteSmall(kSiteManifest, body, err)) return false;
+    if (!updateParseSiteManifest(body, version_out)) { *err = "bad_version"; return false; }
+    return true;
+}
+
+bool siteVersionIs(const std::string &tag, const char **err)
+{
+    std::string v;
+    if (!siteCheck(v, err)) return false;
+    return v == stripV(tag);
+}
+
+bool siteFetchAssetToFile(const std::wstring &fileW, std::string &shaHex,
+                          long long &got, const char **err)
+{
+    return fetchAssetToFileFrom(kSiteHostW, siteHostAllowed, kSiteAsset, fileW,
+                                shaHex, got, err);
 }
 
 std::string sumsPathFor(const std::string &tag)
@@ -1343,6 +1459,9 @@ bool transientNetError(const char *err)
 
 void workerCheck()
 {
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point started = Clock::now();
+
     std::string tag;
     const char *err = nullptr;
     bool ok = false;
@@ -1359,6 +1478,45 @@ void workerCheck()
 #endif
         }
     }
+#ifdef _WIN32
+    const long long githubMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        Clock::now() - started).count();
+    const bool githubSlow = ok && githubMs > kSlowCheckMs;
+#else
+    (void)started;
+    const bool githubSlow = false;
+#endif
+
+    /* GitHub unreachable, or too slow to be worth a download: ask the
+     * official site. Pick the newer of the two when both answered; prefer the
+     * site when the versions are equal but GitHub was slow. */
+    bool siteOk = false;
+    std::string siteVersion;
+#ifdef _WIN32
+    const char *siteErr = nullptr;
+    siteOk = (!ok || githubSlow) && siteCheck(siteVersion, &siteErr);
+#else
+    (void)siteVersion;
+#endif
+
+    if (siteOk) {
+        bool useSite = !ok;
+        if (ok) {
+            const bool siteNewer = updateVersionGreater(siteVersion, tag);
+            const bool equal = !siteNewer && !updateVersionGreater(tag, siteVersion);
+            useSite = siteNewer || (equal && githubSlow);
+        }
+        if (useSite) {
+            tag = siteVersion;
+            ok = true;
+            setSource("site");
+        } else {
+            setSource("github");
+        }
+    } else {
+        setSource("github");
+    }
+
     if (!ok) {
         finishState(UpdateState::Failed, err ? err : "internal", false, "");
         return;
@@ -1370,6 +1528,17 @@ void workerCheck()
 }
 
 #ifdef _WIN32
+/* A failure worth retrying against the other source. A hash mismatch never
+ * qualifies: that is the integrity check talking, and switching origins must
+ * not paper over it. */
+bool sourceRetryWorthy(const char *err)
+{
+    if (!err) return true;
+    if (transientNetError(err)) return true;
+    return !strcmp(err, "net_slow") || !strcmp(err, "not_found") ||
+           !strcmp(err, "no_sums");
+}
+
 void workerDownload(std::string tag)
 {
     const char *err = nullptr;
@@ -1384,59 +1553,69 @@ void workerDownload(std::string tag)
         return;
     }
 
-    /* 1. hash anchor first — without it we never execute anything */
-    std::string sums, expect;
-    if (!fetchSmall(sumsPathFor(tag), sums, &err)) {
-        /* a cancel that lands here is still a clean cancel, not a failure */
-        if (s_abort) { finishState(UpdateState::Available, "cancelled", true, tag); return; }
-        /* a release without the checksum file cannot be installed in-app */
-        const bool missing = (!err || !strcmp(err, "not_found"));
-        finishState(UpdateState::Failed, missing ? "no_sums" : err, true, tag);
-        return;
-    }
-    if (!updateParseSha256Sums(sums, kAssetName, expect)) {
-        finishState(UpdateState::Failed, "no_sums", true, tag);
-        return;
-    }
-    if (s_abort) { finishState(UpdateState::Available, "cancelled", true, tag); return; }
+    const std::wstring fileW = dir + L"\\Mivara-Setup-" + u82w(stripV(tag)) + L".exe";
+    const bool siteFirst = (currentSource() == "site");
+    std::string lastErr = "internal";
 
-    /* 2. download + streaming hash (one retry on a transient network error;
-     * no resume, so a retry restarts the transfer - still better than telling
-     * the user to start over on a link that is merely flaky) */
-    std::wstring fileW = dir + L"\\Mivara-Setup-" + u82w(stripV(tag)) + L".exe";
-    std::string sha;
-    long long got = 0;
-    bool dlOk = false;
-    for (int attempt = 0; attempt < 2; attempt++) {
-        if (s_abort) { finishState(UpdateState::Available, "cancelled", true, tag); return; }
-        err = nullptr;
-        sha.clear();
-        got = 0;
-        dlOk = fetchAssetToFile(assetPathFor(tag), fileW, sha, got, &err);
-        if (dlOk || !transientNetError(err)) break;
-        DeleteFileW(fileW.c_str());
-        if (attempt == 0) {
-#ifdef _WIN32
-            Sleep(500);
-#else
-            usleep(500000);
-#endif
+    /* One source, end to end: its sums file anchors the hash, its asset is the
+     * one hashed. The two origins are never mixed for a single attempt. */
+    auto attemptSource = [&](bool useSite) -> bool {
+        std::string sums, expect;
+        const char *e = nullptr;
+        const bool sumsOk = useSite ? fetchSiteSmall(kSiteSums, sums, &e)
+                                    : fetchSmall(sumsPathFor(tag), sums, &e);
+        if (s_abort) return false;
+        if (!sumsOk) {
+            lastErr = (!e || !strcmp(e, "not_found")) ? "no_sums" : e;
+            return false;
         }
-    }
-    if (!dlOk) {
-        DeleteFileW(fileW.c_str());
-        if (s_abort) finishState(UpdateState::Available, "cancelled", true, tag);
-        else         finishState(UpdateState::Failed, err ? err : "internal", true, tag);
-        return;
-    }
+        if (!updateParseSha256Sums(sums, kAssetName, expect)) {
+            lastErr = "no_sums";
+            return false;
+        }
 
-    /* 3. content verification */
-    if (lower(sha) != lower(expect)) {
-        DeleteFileW(fileW.c_str());
-        finishState(UpdateState::Failed, "hash_mismatch", true, tag);
-        return;
+        /* one transient retry per source; no resume, so it restarts */
+        std::string sha;
+        long long got = 0;
+        bool dlOk = false;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            if (s_abort) return false;
+            e = nullptr;
+            sha.clear();
+            got = 0;
+            dlOk = useSite ? siteFetchAssetToFile(fileW, sha, got, &e)
+                           : fetchAssetToFile(assetPathFor(tag), fileW, sha, got, &e);
+            if (dlOk || !transientNetError(e)) break;
+            DeleteFileW(fileW.c_str());
+            if (attempt == 0) Sleep(500);
+        }
+        if (!dlOk) {
+            DeleteFileW(fileW.c_str());
+            lastErr = e ? e : "internal";
+            return false;
+        }
+        if (lower(sha) != lower(expect)) {
+            DeleteFileW(fileW.c_str());
+            lastErr = "hash_mismatch";
+            return false;
+        }
+        finishState(UpdateState::Downloaded, "", true, tag, w2u8(fileW), lower(expect));
+        return true;
+    };
+
+    bool done = attemptSource(siteFirst);
+    if (!done && !s_abort && sourceRetryWorthy(lastErr.c_str())) {
+        /* Switching to the site is allowed only for the same release, so its
+         * manifest has to name the tag we are installing. Switching back to
+         * GitHub needs no check: its URL is built from this exact tag. */
+        const char *merr = nullptr;
+        if (siteFirst || siteVersionIs(tag, &merr)) done = attemptSource(!siteFirst);
     }
-    finishState(UpdateState::Downloaded, "", true, tag, w2u8(fileW), lower(expect));
+    if (done) return;
+
+    DeleteFileW(fileW.c_str());
+    if (s_abort) finishState(UpdateState::Available, "cancelled", true, tag);
+    else         finishState(UpdateState::Failed, lastErr.c_str(), true, tag);
 }
 #elif defined(MIVARA_LINUX_UPDATER)
 void workerDownload(std::string tag)
@@ -1525,7 +1704,8 @@ void threadMain(bool download, std::string tag)
     workerCheck();
 }
 
-bool startWorker(bool download, const std::string &tag)
+bool startWorker(bool download, const std::string &tag,
+                 const std::string &source = "github")
 {
     bool expected = false;
     if (!s_running.compare_exchange_strong(expected, true)) return false;
@@ -1541,6 +1721,10 @@ bool startWorker(bool download, const std::string &tag)
         s_info.is_download = download;
         s_info.remote_tag = tag;
         s_info.version = stripV(tag);
+        /* A download keeps the origin the check chose; a fresh check starts on
+         * GitHub and may switch. */
+        s_source = download ? (source.empty() ? "github" : source) : "github";
+        s_info.source = s_source;
     }
     try {
         s_worker.th = std::thread(threadMain, download, tag);
@@ -1577,6 +1761,7 @@ std::string updateErrorText(const std::string &detail)
     if (detail == "net_dns")       return "DNS 解析失败";
     if (detail == "net_connect")   return "无法连接 github.com";
     if (detail == "net_timeout")   return "请求超时";
+    if (detail == "net_slow")      return "下载速度过慢";
     if (detail == "net_tls")       return "安全连接失败";
     if (detail == "net_other")     return "网络错误";
     if (detail == "bad_response")  return "服务器响应异常";
@@ -1611,7 +1796,7 @@ bool updateDownloadStart()
     const bool retry = (ui.state == UpdateState::Failed && ui.is_download);
     if (ui.state != UpdateState::Available && !retry) return false;
     if (!validTagChars(ui.remote_tag)) return false;
-    return startWorker(true, ui.remote_tag);
+    return startWorker(true, ui.remote_tag, ui.source);
 #else
     return false;
 #endif
@@ -1792,6 +1977,38 @@ bool updateParseReleaseLocation(const std::string &location, std::string &tag_ou
     return true;
 }
 
+bool updateParseSiteManifest(const std::string &text, std::string &version_out)
+{
+    version_out.clear();
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t eol = text.find('\n', pos);
+        if (eol == std::string::npos) eol = text.size();
+        std::string line = text.substr(pos, eol - pos);
+        pos = eol + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' ||
+                                 line.back() == '\t'))
+            line.pop_back();
+        size_t b = line.find_first_not_of(" \t");
+        if (b == std::string::npos || line[b] == '#') continue;
+        const size_t eq = line.find('=', b);
+        if (eq == std::string::npos) continue;
+        std::string key = lower(line.substr(b, eq - b));
+        while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) key.pop_back();
+        if (key != "version") continue;
+        std::string value = line.substr(eq + 1);
+        while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
+            value.erase(value.begin());
+        if (!value.empty() && (value[0] == 'v' || value[0] == 'V')) value.erase(0, 1);
+        int parts[4], n = 0;
+        if (!parseVersion(value, parts, n) || n < 2) return false;
+        if (!validTagChars(value)) return false;
+        version_out = value;
+        return true;
+    }
+    return false;
+}
+
 bool updateVersionGreater(const std::string &remote_tag, const std::string &current)
 {
     return cmpVersion(stripV(remote_tag), current) > 0;
@@ -1878,6 +2095,17 @@ int main(int argc, char **argv)
         expect(updateVersionGreater("v1.0", "0.9.9"), "1.0 > 0.9.9");
         expect(updateVersionGreater("v0.10.0", "0.9.1"), "0.10.0 > 0.9.1");
         expect(!updateVersionGreater("v0.8.9", "0.9.1"), "older is not greater");
+        std::string sv;
+        expect(updateParseSiteManifest("version=0.12.5\n", sv) && sv == "0.12.5", "site manifest version");
+        expect(updateParseSiteManifest("version=v0.12.5\r\ntag=v0.12.5\r\n", sv) && sv == "0.12.5", "site manifest v + crlf");
+        expect(updateParseSiteManifest("# comment\npage=https://x/\nversion=9.9.9\n", sv) && sv == "9.9.9", "site manifest other keys");
+        expect(!updateParseSiteManifest("", sv), "site manifest empty");
+        expect(!updateParseSiteManifest("version=\n", sv), "site manifest empty value");
+        expect(!updateParseSiteManifest("version=1\n", sv), "site manifest one part");
+        expect(!updateParseSiteManifest("version=1.x\n", sv), "site manifest junk");
+        expect(!updateParseSiteManifest("version=1.2.3?x=1\n", sv), "site manifest query junk");
+        expect(!updateParseSiteManifest("version=1.2.3.4.5\n", sv), "site manifest five parts");
+        expect(!updateParseSiteManifest("version=01.2.3\n", sv), "site manifest leading zero");
         std::string hex;
         std::string h64(64, 'a');
         expect(updateParseSha256Sums(h64 + "  Mivara-Setup.exe\n", "Mivara-Setup.exe", hex) && hex == h64, "sums plain");
@@ -1892,8 +2120,9 @@ int main(int argc, char **argv)
         for (int i = 0; i < 200; ++i) {
             UpdateInfo ui;
             if (updateTake(ui)) {
-                std::printf("state=%d tag=%s version=%s detail=%s\n", (int)ui.state,
-                            ui.remote_tag.c_str(), ui.version.c_str(), ui.detail.c_str());
+                std::printf("state=%d tag=%s version=%s source=%s detail=%s\n", (int)ui.state,
+                            ui.remote_tag.c_str(), ui.version.c_str(),
+                            ui.source.c_str(), ui.detail.c_str());
                 return ui.state == UpdateState::Failed ? 1 : 0;
             }
 #ifdef _WIN32
@@ -1905,6 +2134,48 @@ int main(int argc, char **argv)
         std::printf("timeout\n");
         return 2;
     }
+#ifdef _WIN32
+    if (mode == "site") {
+        /* Exercise the official fallback's manifest endpoint only. */
+        std::string v;
+        const char *err = nullptr;
+        const bool ok = siteCheck(v, &err);
+        std::printf("site ok=%d version=%s err=%s\n", (int)ok, v.c_str(),
+                    err ? err : "-");
+        return ok ? 0 : 1;
+    }
+    if (mode == "site-download" && argc > 2) {
+        /* Full fallback path: manifest version, site sums, site asset, hash. */
+        const std::string tag = argv[2];
+        const char *err = nullptr;
+        std::string v;
+        if (!siteCheck(v, &err) || v != stripV(tag)) {
+            std::printf("site manifest: version=%s want=%s err=%s\n", v.c_str(),
+                        stripV(tag).c_str(), err ? err : "mismatch");
+            return 1;
+        }
+        std::string sums, expect;
+        if (!fetchSiteSmall(kSiteSums, sums, &err) ||
+            !updateParseSha256Sums(sums, kAssetName, expect)) {
+            std::printf("site sums failed: %s\n", err ? err : "no_sums");
+            return 1;
+        }
+        std::wstring dir;
+        const char *td = getenv("MIVARA_UPD_TEST_DIR");
+        if (td && *td) dir = u82w(td);
+        else if (!ensureUpdatesDir(dir, &err)) {
+            std::printf("dir failed: %s\n", err ? err : "?");
+            return 1;
+        }
+        const std::wstring fileW = dir + L"\\site-probe-" + u82w(stripV(tag)) + L".exe";
+        std::string sha;
+        long long got = 0;
+        const bool ok = siteFetchAssetToFile(fileW, sha, got, &err);
+        std::printf("site download ok=%d bytes=%lld sha256=%s expect=%s err=%s\n",
+                    (int)ok, got, sha.c_str(), expect.c_str(), err ? err : "-");
+        return (ok && lower(sha) == lower(expect)) ? 0 : 1;
+    }
+#endif
     if (mode == "download" && argc > 2) {
         std::string tag = argv[2];
 #ifdef _WIN32

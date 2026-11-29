@@ -486,6 +486,20 @@ bool parseSsdpResponse(const std::string &response, std::string &ip, int &port,
 }
 
 /**
+ * True when a reply's source address is this machine itself. A local receiver
+ * answers our own M-SEARCH through the multicast loopback, and that entry can
+ * never be a useful peer (the stream would be fed back into its own capture).
+ * Checked against the same NIC list used to open the discovery sockets, plus
+ * loopback, so a multi-homed machine matches whichever address replies.
+ */
+static bool isLocalSourceIPv4(const std::string &ip,
+                              const std::vector<std::string> &local_ips)
+{
+    if (ip.rfind("127.", 0) == 0) return true;
+    return std::find(local_ips.begin(), local_ips.end(), ip) != local_ips.end();
+}
+
+/**
  * Discover receivers on the network
  */
 std::vector<DiscoveredDevice> discoverReceivers(int timeout_seconds,
@@ -661,6 +675,8 @@ std::vector<DiscoveredDevice> discoverReceivers(int timeout_seconds,
                 char src[INET_ADDRSTRLEN] = {};
                 if (!inet_ntop(AF_INET, &sender_addr.sin_addr, src, sizeof(src))) continue;
                 const std::string ip = src;
+                /* Our own receiver answering this probe — never a usable peer. */
+                if (isLocalSourceIPv4(ip, local_ips)) continue;
                 const bool duplicate = std::any_of(discovered.begin(), discovered.end(),
                     [&](const DiscoveredDevice &d) {
                         return d.ip_address == ip && d.tcp_port == port;
