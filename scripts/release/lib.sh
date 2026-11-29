@@ -111,7 +111,12 @@ GH_BIN="${GH_BIN:-}"
 detect_gh() {
   if [ -n "$GH_BIN" ] && [ -x "$GH_BIN" ]; then printf '%s' "$GH_BIN"; return; fi
   if [ -n "${GH:-}" ] && [ -x "${GH}" ]; then printf '%s' "$GH"; return; fi
-  if command -v gh >/dev/null 2>&1; then command -v gh; return; fi
+  # `command -v gh` reports this file's own gh() wrapper name once it has been
+  # defined, which then executes as an empty/recursive command. type -P
+  # bypasses functions and aliases and yields the real executable path.
+  local g
+  g="$(type -P gh 2>/dev/null || true)"
+  if [ -n "$g" ] && [ -x "$g" ]; then printf '%s' "$g"; return; fi
   for p in "/c/Program Files/GitHub CLI/gh.exe" "/c/Program Files (x86)/GitHub CLI/gh.exe" \
            "/usr/bin/gh" "/usr/local/bin/gh" "/opt/homebrew/bin/gh"; do
     if [ -x "$p" ]; then printf '%s' "$p"; return; fi
