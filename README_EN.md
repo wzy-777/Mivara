@@ -10,7 +10,7 @@ Turn any computer on your LAN into a second screen. The sender captures and stre
 
 **Website: [mivara.link](https://mivara.link)** · [download mirror](https://mivara.link/#download) · [comparisons and guides](https://mivara.link/guide/old-laptop-second-screen/)
 
-[![Version](https://img.shields.io/badge/version-0.12.5-blue)](https://github.com/wzy-777/Mivara)
+[![Version](https://img.shields.io/badge/version-0.12.6-blue)](https://github.com/wzy-777/Mivara)
 [![Download Latest Installer](https://img.shields.io/badge/download-latest%20installer-brightgreen?logo=github&logoColor=white)](https://github.com/wzy-777/Mivara/releases/latest/download/Mivara-Setup.exe)
 [![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C?logo=cplusplus&logoColor=white)](#requirements)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)](#requirements)
