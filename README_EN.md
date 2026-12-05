@@ -18,22 +18,22 @@ Turn any computer on your LAN into a second screen. The sender captures and stre
 
 | Casting in practice (extend / mirror) | Device discovery |
 |:---:|:---:|
-| ![Extended desktop being cast](docs/assets/streaming.png) | ![Automatic LAN device discovery](docs/assets/device-list.png) |
+| ![Home session card with live statistics during a cast](docs/assets/streaming.png) | ![Automatic LAN device discovery](docs/assets/device-list.png) |
 
 ## Highlights
 
 - **Extended desktop** — a real virtual display; windows and the pointer move straight onto it, positions are remembered, and every exit path cleans it up.
 - **Stitching (software KVM)** — one keyboard and mouse for two PCs (Windows / Linux-X11), switchable sides, no picture sent.
-- **File drop and transfer** — drag files across the screen edge, or browse both machines side by side with a queue and SHA-256 verification; both are on by default.
+- **File drop and transfer** — during a stitch session, drag files across the screen edge to copy them to the peer (Windows / Linux-X11, copy-only); or browse both machines side by side with a queue and SHA-256 verification. Both are on by default.
 - **Zero-config discovery** — SSDP finds peers automatically; direct IP works when multicast is blocked.
 - **High quality, low latency** — H.264 / H.265 / AV1, hardware encoding first, up to 120 FPS, live reconfiguration.
 - **Connection authorization** — allow any connection (the new-install default), password only, or manual approval (recommended); casting, extending, stitching and file transfer share one policy.
-- **Ready out of the box** — launch at logon (Windows) and auto-receive are on by default; closing hides to the tray without interrupting a session; in-app updates.
+- **Ready out of the box** — launch at logon (Windows) and auto-receive are on by default; on Windows, closing hides to the tray without interrupting a session; in-app updates.
 - **Cross-platform** — Windows 10/11, Linux (X11), macOS 10.15+; extend mode needs a Windows sender.
 
 ## How it compares with Spacedesk and Deskreen
 
-- **vs Spacedesk** — Spacedesk turns phones and tablets into extra displays; Mivara targets a second computer with native clients on both ends, a real extended desktop, shared keyboard/mouse and file transfer. [Full comparison](https://mivara.link/vs/spacedesk/)
+- **vs Spacedesk** — Spacedesk receivers cover Windows, Android, iOS and browsers, which suits phones, tablets and temporary devices; Mivara installs a native client on both ends and targets a second computer, with an extended desktop, shared keyboard/mouse and file transfer designed for a two-machine workflow. [Full comparison](https://mivara.link/vs/spacedesk/)
 - **vs Deskreen** — Deskreen streams to any browser, so the receiver installs nothing; Mivara installs a client on both ends for lower latency, an interactive extended desktop and shared input. [Full comparison](https://mivara.link/vs/deskreen/)
 - **Turning an old laptop into a second screen** — [step-by-step guide](https://mivara.link/guide/old-laptop-second-screen/).
 
@@ -110,10 +110,10 @@ If it matches: browser download bar → "…" → "Keep"; then double-click the 
 
 ## Security
 
-Mivara is designed for **trusted LANs**. The receiver can require manual approval, a password, or allow any connection; **a new install defaults to allowing any connection**. 8081 (video and authorization), 8084 (stitch keyboard/mouse) and 8086 (two-way file transfer, on by default) obey the same policy, 8085 (stitch file drop, on by default) is gated by a one-shot token from the active stitch session, and 8082 (compute offload) and 8083 (port inspector) only accept the token of the current authorized session. Still note:
+Mivara is designed for **trusted LANs**. The receiver can require manual approval, a password, or allow any connection; **a new install — and an upgrade whose config.ini lacks these keys — defaults to allowing any connection and starts receiving automatically**. 8081 (video and authorization), 8084 (stitch keyboard/mouse) and 8086 (two-way file transfer, on by default) obey the same policy, 8085 (stitch file drop, on by default) and 8087 (reverse drop listener, enabled with it) are gated by a one-shot token from the active stitch session, and 8082 (compute offload) and 8083 (port inspector) only accept the token of the current authorized session. Still note:
 
 - **Authorization is not encryption.** The password is only an admission check (a PBKDF2 record is stored locally, the password never crosses the wire and is verified with an HMAC challenge); **the video stream, stitch events and file contents are not encrypted**, so other devices on the link can still capture them.
-- The default "Allow any connection" policy admits any device that can reach the ports, and file transfer and file drop are on by default — use that default only on a network you fully control; otherwise switch to password-only or manual approval.
+- The default "Allow any connection" policy admits any device that can reach the ports and hands it the session token, so 8082 (compute offload) and 8083 (port inspector, which can terminate processes) become reachable too; file transfer and file drop are on by default as well. Use that default only on a network you fully control; otherwise switch to password-only or manual approval.
 - Never port-forward these ports to the public internet. See [SECURITY.md](SECURITY.md) for the threat model and how to report a vulnerability.
 
 ## Acknowledgements

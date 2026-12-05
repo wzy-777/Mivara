@@ -5,7 +5,7 @@
  * session grant and the heartbeat/event loop. A platform backend supplies only
  * the local input primitives through KvmTargetOps:
  *
- *   Windows (kvm.cpp)  SendInput + GDI layered drag ghost + 8085 reverse drop
+ *   Windows (kvm.cpp)  SendInput + GDI layered drag ghost + 8087 reverse drop
  *   Linux   (kvm_x11.cpp) XTest + shared X11 drag ghost + reverse XDND strip
  *   other   (kvm_stub.cpp) unavailable
  *

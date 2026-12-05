@@ -4,11 +4,11 @@
 
 本页说明 Mivara 在局域网中使用的端口、接收端需要放行的防火墙规则，以及链路层面的要求。完整的端口定义与各服务的协议用途见[架构与协议 · 网络端口](architecture.md#网络端口)，本页不再重复端口表。
 
-> **仅限可信局域网。** Mivara 的接收端默认**允许任意连接**（新装或 `config.ini` 缺少 `auth_mode` 时；值未知/损坏则回退为每次手动授权），8082/8083 也只接受当前会话令牌；但所有通道**都不加密**，授权只决定谁能接入。默认配置下，同一局域网内任何能访问 8081/8084/8086/8085/8087 的设备都能投屏、注入键鼠、浏览/上传/下载文件，拼接时还能向本机写文件，而画面与文件内容均不加密。在不可信网络请改为「仅允许密码连接」或「每次手动授权」。请勿将 UDP 1900 或 TCP 8081–8087 暴露到公网，也不要为它们做端口转发。完整威胁模型见 [SECURITY.md](../../SECURITY.md)。
+> **仅限可信局域网。** Mivara 的接收端默认**允许任意连接**（新装或 `config.ini` 缺少 `auth_mode` 时；值未知/损坏则回退为每次手动授权），8082/8083 也只接受当前会话令牌；但所有通道**都不加密**，授权只决定谁能接入。默认配置下，同一局域网内任何能访问 8081/8084/8086/8085/8087 的设备都能投屏、注入键鼠、浏览/上传/下载文件，拼接时还能向本机写文件，而画面与文件内容均不加密。「允许任意连接」会向接入方下发本次会话令牌，8082（计算卸载）与 8083（端口检查，可结束进程）也随之对其开放。在不可信网络请改为「仅允许密码连接」或「每次手动授权」。请勿将 UDP 1900 或 TCP 8081–8087 暴露到公网，也不要为它们做端口转发。完整威胁模型见 [SECURITY.md](../../SECURITY.md)。
 
 ## 防火墙规则（接收端）
 
-接收端需要接受发送端的发现请求与视频流。首次运行时 Windows 可能弹出防火墙授权提示；如果已拒绝，或使用自定义防火墙/安全组，可按下列命令手动放行。
+接收端需要接受发送端的发现请求与视频流。首次运行时 Windows 可能弹出防火墙授权提示；如果已拒绝，或使用自定义防火墙/安全组，可按下列命令手动放行。下列 1900 与 8081–8086 是接收端规则；8087 是拼接控制端的反向监听端口，不是接收端端口，只有作为控制端、需要接收被控端回传文件时才需放行。
 
 ```powershell
 # Windows（管理员 PowerShell）
@@ -19,10 +19,10 @@ New-NetFirewallRule -DisplayName "Mivara Ports"   -Direction Inbound -Protocol T
 New-NetFirewallRule -DisplayName "Mivara Stitch"  -Direction Inbound -Protocol TCP -LocalPort 8084 -Action Allow
 # 拼接文件投放（默认开启，可关闭）：
 New-NetFirewallRule -DisplayName "Mivara FileDrop" -Direction Inbound -Protocol TCP -LocalPort 8085 -Action Allow
-# 拼接文件投放的反向通道（被控端 → 控制端，默认随文件投放开启）：
-New-NetFirewallRule -DisplayName "Mivara FileDrop Reverse" -Direction Inbound -Protocol TCP -LocalPort 8087 -Action Allow
 # 双向文件传输（默认开启，可关闭）：
 New-NetFirewallRule -DisplayName "Mivara FileTransfer" -Direction Inbound -Protocol TCP -LocalPort 8086 -Action Allow
+# 控制端（反向投放）：仅当本机作为拼接控制端、接收被控端回传的文件时需要放行：
+New-NetFirewallRule -DisplayName "Mivara FileDrop Reverse" -Direction Inbound -Protocol TCP -LocalPort 8087 -Action Allow
 ```
 
 ```bash
@@ -33,8 +33,9 @@ sudo ufw allow 8082/tcp comment 'Mivara Compute Offload'
 sudo ufw allow 8083/tcp comment 'Mivara Port Inspector'
 sudo ufw allow 8084/tcp comment 'Mivara Stitch KVM'
 sudo ufw allow 8085/tcp comment 'Mivara Stitch File Drop'
-sudo ufw allow 8087/tcp comment 'Mivara Stitch File Drop Reverse'
 sudo ufw allow 8086/tcp comment 'Mivara Two-way File Transfer'
+# 控制端（反向投放），仅控制端需要：
+sudo ufw allow 8087/tcp comment 'Mivara Stitch File Drop Reverse (controller side)'
 ```
 
 ## 授权与附加服务安全提示

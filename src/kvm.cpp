@@ -21,7 +21,7 @@
  *  - kvmServiceRun()     (bin/receiver, shared with the Linux backend)
  *      The listener, v2 authorization and event loop live in kvm_target.cpp;
  *      this file only supplies the Windows KvmTargetOps: SendInput injection,
- *      the GDI layered drag ghost and the 8085 reverse-drop watcher. See
+ *      the GDI layered drag ghost and the 8087 reverse-drop watcher. See
  *      kvm_target.h for the seam.
  *
  * Threading / latency: a hook callback must never block on the network (a
@@ -1523,7 +1523,7 @@ LRESULT CALLBACK mouseProc(int code, WPARAM wp, LPARAM lp)
 
     if (btn == 1 && !down && g_reverse_drag.load()) {
         /* Reverse drag release: forward the UP so the target's OLE Drop fires
-         * (its watcher then sends the files to our 8085 listener), and hand
+         * (its watcher then sends the files to our 8087 listener), and hand
          * control back. Our own desktop had no OLE drag running, so the UP is
          * swallowed here exactly like any other Remote release. */
         g_reverse_drag = false;
@@ -2172,7 +2172,7 @@ int kvmRunController(const char *peer_ip, int peer_port, int side,
         }
     }
     /* Reverse direction is independent of the forward helper: we only need to
-     * RECEIVE files, which requires our own 8085 listener, not stitchcap. */
+     * RECEIVE files, which requires our own 8087 listener, not stitchcap. */
     const bool reverse_capable = auth && auth->accept_files;
 
     emitStat("event=stitch|state=waiting|mode=stitch|dst=" +
@@ -2415,7 +2415,7 @@ int kvmRunController(const char *peer_ip, int peer_port, int side,
     /* File-drop token: a fixed 1 + 8 event sequence read before drainLoop()
      * starts, so no variable-length frame ever enters the 16-byte stream.
      * Read for EITHER direction: a reverse-only session (g_drop_ready = false)
-     * still needs the token for our own 8085 gate. */
+     * still needs the token for our own 8087 gate. */
     g_drop_ready = file_drop_capable &&
                    (ntohl(reply.reserved) & KVM_FEATURE_FILE_DROP) != 0;
     g_reverse_ok = reverse_capable &&
@@ -2454,7 +2454,7 @@ int kvmRunController(const char *peer_ip, int peer_port, int side,
         emitStat("event=drop|state=disabled|msg=peer does not accept files");
     }
 
-    /* Reverse (target → controller): if the peer also sends, run OUR 8085
+    /* Reverse (target → controller): if the peer also sends, run OUR 8087
      * listener with the same session token and let its edge helper drive the
      * crossing in the opposite direction. */
     struct DropServiceGuard {
