@@ -164,8 +164,10 @@ gh_auth_ok() { gh_read auth status >/dev/null 2>&1; }
 # never overridden. Network + gh required — call this explicitly, never at
 # source time (a local packaging run must not touch the network).
 init_gh_auth() {
-  [ -n "$(gh_bin)" ] || die "找不到 gh CLI（设置 GH=/path/to/gh.exe）"
-  [ -n "$GH_BIN" ] || return 0
+  # gh_bin renders the path through command substitution, so its GH_BIN side
+  # effect stays in that subshell; capture it here or the check below always
+  # sees an empty value and skips the GCM fallback entirely.
+  GH_BIN="$(gh_bin)"
   if [ -z "${GH_TOKEN:-}" ] && [ -z "${GITHUB_TOKEN:-}" ]; then
     if ! timeout_cmd 30 "$GH_BIN" auth status >/dev/null 2>&1; then
       # GCM can return an expired stored OAuth token; a git network call gives
