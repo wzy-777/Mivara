@@ -20,10 +20,16 @@ struct AppConfig
     std::string chroma = "420";      /* 420|444 */
     int show_status_console = 0;     /* 1 = classic cmd console for children */
     int show_log_window = 0;         /* 1 = auto-open the log window */
-    int auto_start = 0;              /* 1 = launch at logon (Task Scheduler;
-                                        verified by read-back after apply) */
-    int auto_receive = 0;            /* the ONLY persisted startup preference:
-                                        1 = enter receive mode on app open */
+#ifdef _WIN32
+    int auto_start = 1;              /* 1 = launch at logon (Task Scheduler;
+                                        verified by read-back after apply).
+                                        Default on; Windows-only. */
+#else
+    int auto_start = 0;              /* auto-start is Windows-only */
+#endif
+    int auto_receive = 1;            /* the ONLY persisted startup preference:
+                                        1 = enter receive mode on app open.
+                                        Default on. */
     int allow_receive = 1;           /* runtime mirror only — NOT persisted and
                                         NOT read from config.ini. Whether the
                                         receiver is running lives in the app's
@@ -40,21 +46,22 @@ struct AppConfig
     std::string stitch_side = "right";  /* 拼接: left|right|top|bottom –
                                            which edge the peer sits on (the
                                            GUI preselects it in the dialog) */
-    int file_drop_send = 0;             /* stitch: 1 = edge drag copies files
-                                           to the peer (opt-in, default off) */
-    int file_drop_accept = 0;           /* stitch: 1 = accept incoming files
-                                           (opt-in, default off) */
-    int file_transfer_accept = 0;       /* 8086: 1 = allow authorized peers to
+    int file_drop_send = 1;             /* stitch: 1 = edge drag copies files
+                                           to the peer (default on) */
+    int file_drop_accept = 1;           /* stitch: 1 = accept incoming files
+                                           (default on) */
+    int file_transfer_accept = 1;       /* 8086: 1 = allow authorized peers to
                                            browse, upload and download files
-                                           (separate opt-in, default off) */
+                                           (default on) */
     int file_transfer_detach = 0;       /* 1 = open the file-transfer page in
                                            its own window (next open only;
                                            the page's 分离 button toggles it
                                            for the current session) */
     /* ── 接收与安全 ────────────────────────────────────────────────────────
-     * Connection policy. The default for a new install (and for an upgraded
-     * config with no policy key) is manual approval — never open. */
-    std::string auth_mode = "manual";   /* open|password|manual */
+     * Connection policy. New installs default to open (允许任意连接); this is
+     * a deliberate product decision, not a fail-open fallback: an unknown or
+     * corrupt value in config.ini still reads as manual in applyKey(). */
+    std::string auth_mode = "open";     /* open|password|manual */
     std::string auth_salt;              /* 32 hex chars, 16 bytes */
     std::string auth_hash;              /* 64 hex chars — PBKDF2 output, NOT
                                            the password (see auth.h) */

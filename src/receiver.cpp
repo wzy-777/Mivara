@@ -607,10 +607,10 @@ static void dropStatSink(const char *line)
 
 /* ── authorization policy ────────────────────────────────────────────────── */
 
-/* Load config.ini and derive the policy. A missing/unknown mode is manual
- * (fail closed); a malformed password record keeps password mode but marks it
- * unusable so every handshake is refused with HS_ERR_AUTH_CONFIG — never
- * silently downgraded to "open". */
+/* Load config.ini and derive the policy. A missing key follows the AppConfig
+ * default (open); an unknown/corrupt mode is manual (fail closed). A malformed
+ * password record keeps password mode but marks it unusable so every handshake
+ * is refused with HS_ERR_AUTH_CONFIG — never silently downgraded to "open". */
 static RxPolicy loadPolicyFromConfig()
 {
     RxPolicy p;

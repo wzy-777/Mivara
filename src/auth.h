@@ -4,7 +4,8 @@
  * Security model
  * --------------
  * The receive side offers exactly one of three policies (see the PRD):
- *   open      – no password, no prompt (explicitly risky, never the default)
+ *   open      – no password, no prompt (explicitly risky; the default policy
+ *               for a new install, see config.h)
  *   password  – challenge/response with a 4–8 character password (ASCII
  *               letters are case-insensitive)
  *   manual    – a human on the receiver confirms every new connection

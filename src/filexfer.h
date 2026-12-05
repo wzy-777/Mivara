@@ -7,7 +7,7 @@
  * upload/download. Paths on the wire are length-prefixed UTF-8, never STAT or
  * command-line tokens. File data is plaintext; authorization is admission only.
  *
- * The receive-side file_transfer_accept switch is a separate opt-in. The normal
+ * The receive-side file_transfer_accept switch defaults on. The normal
  * open/password/manual policy is still enforced with a new auth purpose (3).
  * The service has its own single-client slot and does not claim the 8081/8084
  * cross-mode lease, so file transfer can coexist with a display session.

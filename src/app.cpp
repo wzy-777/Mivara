@@ -626,7 +626,7 @@ enum BtnId {
     BTN_SET_UPD_PAGE,                   /* 打开下载页 */
     BTN_SET_UPD_IGNORE,                 /* 忽略此版本 / 取消忽略 */
     BTN_UPD_NOTICE,                     /* home-screen update banner */
-    /* 拼接文件投放 (both default off; copy-only) */
+    /* 拼接文件投放 (both default on; copy-only) */
     BTN_SET_FILEDROP_ACCEPT = 7070,     /* 允许对端发送文件 */
     BTN_SET_FILEDROP_SEND,              /* 拖拽到边缘发送文件 */
     BTN_SET_FILEXFER_ACCEPT,            /* 允许文件传输（8086） */
@@ -7906,7 +7906,7 @@ static void renderScreen(int mousex, int mousey)
                 drawText(g_ren, "启动", SET_LC_X, card.y + 20,
                          THEME.textDim, g_fontBS);
                 static const char *labels[6] = {
-                    "启动软件时自动开启接收", "开机自启动",
+                    "自动开启接收", "开机自启动",
                     "允许对端发送文件", "拖拽到边缘发送文件",
                     "允许文件传输", "文件传输窗口默认分离"};
                 const bool on[6] = {g_cfg_edit.auto_receive != 0,
@@ -7929,7 +7929,7 @@ static void renderScreen(int mousex, int mousey)
                               g_font, ALIGN_LEFT);
                     drawToggle(g_ren, SDL_Rect{row.x + row.w - 44, y + 4, 44, 24}, on[i]);
                 }
-                drawText(g_ren, "自动接收只影响下次启动。",
+                drawText(g_ren, "自动开启接收只影响下次启动。",
                          SET_LC_X, SET_TOGGLE_Y0 + 242, THEME.textDim, g_fontS);
                 drawText(g_ren, "开机自启动只负责启动程序。",
                          SET_LC_X, SET_TOGGLE_Y0 + 266, THEME.textDim, g_fontS);
@@ -7937,7 +7937,7 @@ static void renderScreen(int mousex, int mousey)
                          SET_LC_X, SET_TOGGLE_Y0 + 290, THEME.textDim, g_fontS);
                 drawText(g_ren, "文件投放仅用于拼接；文件传输支持双向复制。",
                          SET_LC_X, SET_TOGGLE_Y0 + 326, THEME.warning, g_fontS);
-                drawText(g_ren, "文件传输默认关闭，仍需通过连接授权。",
+                drawText(g_ren, "文件传输仍需通过连接授权。",
                          SET_LC_X, SET_TOGGLE_Y0 + 350, THEME.warning, g_fontS);
             }
             {
@@ -8547,9 +8547,9 @@ static void onButton(int id, bool file_window = false)
         break;
     case BTN_SET_AUTORECV:
         g_cfg_edit.auto_receive = !g_cfg_edit.auto_receive;
-        /* 自动接收 is a next-launch preference only — never toggle the service
-         * from here (PRD: 手动开关只改变当前状态). */
-        g_status_note = "「自动接收」只影响下次启动，本次不会开启或关闭接收";
+        /* 自动开启接收 is a next-launch preference only — never toggle the
+         * service from here (PRD: 手动开关只改变当前状态). */
+        g_status_note = "「自动开启接收」只影响下次启动，本次不会开启或关闭接收";
         break;
     case BTN_SET_FILEDROP_ACCEPT:
         g_cfg_edit.file_drop_accept = !g_cfg_edit.file_drop_accept;
@@ -8557,11 +8557,11 @@ static void onButton(int id, bool file_window = false)
         break;
     case BTN_SET_FILEDROP_SEND:
         g_cfg_edit.file_drop_send = !g_cfg_edit.file_drop_send;
-        g_status_note = "拖拽文件到屏幕边缘即可复制到对端；默认关闭";
+        g_status_note = "拖拽文件到屏幕边缘即可复制到对端";
         break;
     case BTN_SET_FILEXFER_ACCEPT:
         g_cfg_edit.file_transfer_accept = !g_cfg_edit.file_transfer_accept;
-        g_status_note = "允许已授权设备浏览、上传和下载文件；默认关闭";
+        g_status_note = "允许已授权设备浏览、上传和下载文件";
         break;
     case BTN_SET_FILEXFER_DETACH:
         g_cfg_edit.file_transfer_detach = !g_cfg_edit.file_transfer_detach;

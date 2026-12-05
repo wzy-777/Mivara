@@ -584,7 +584,7 @@ bool targetBegin(kvm_sock_t client, const std::string &peer_ip,
 
     const uint32_t hello_feat = ntohl(hello.reserved[1]);
 
-    /* File drop is a separate 8085 service and a separate opt-in. Install its
+    /* File drop is a separate 8085 service, on by default. Install its
      * token before the KVM reply goes out, so a controller that dials 8085
      * immediately cannot race the gate. The guard clears it on every exit. */
     bool drop_ok = (auth &&
