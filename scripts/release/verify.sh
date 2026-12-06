@@ -96,6 +96,20 @@ verify_release() {
     ok "三个 Windows 资产齐全: $ASSETS"
   fi
 
+  # Signed update manifest. Required whenever this release was built with it;
+  # older releases and --no-manifest runs simply do not have it.
+  MANIFEST_CURRENT=0
+  if [ -f dist/latest.json ]; then
+    MANIFEST_CURRENT=1
+    for a in latest.json latest.json.minisig; do
+      [ -n "$(asset_field "$a" 1)" ] \
+        || die "Release 缺少资产: $a（现有: $ASSETS）"
+    done
+    ok "签名更新清单已上传: latest.json + latest.json.minisig"
+  else
+    warn "dist/latest.json 不存在，跳过签名更新清单校验"
+  fi
+
   SUMS_LOCAL_HASH="$(sha256sum dist/SHA256SUMS.txt | awk '{print $1}')"
   SUMS_DIGEST="$(asset_field SHA256SUMS.txt 3)"
   DIGEST_OK=1
@@ -186,6 +200,41 @@ verify_release() {
       warn "本机无法直接下载 SHA256SUMS-linux.txt；服务端摘要已校验，下载复验跳过"
     else
       die "下载已发布的 SHA256SUMS-linux.txt 失败，且服务端没有摘要可校验"
+    fi
+  fi
+
+  if [ "$MANIFEST_CURRENT" = 1 ]; then
+    MANIFEST_DIGEST="$(asset_field latest.json 3)"
+    SIG_DIGEST="$(asset_field latest.json.minisig 3)"
+    MANIFEST_LOCAL_HASH="$(sha256sum dist/latest.json | awk '{print $1}')"
+    SIG_LOCAL_HASH="$(sha256sum dist/latest.json.minisig | awk '{print $1}')"
+    if [ -n "$MANIFEST_DIGEST" ]; then
+      [ "$MANIFEST_DIGEST" = "sha256:$MANIFEST_LOCAL_HASH" ] \
+        || die "latest.json 的服务端摘要不符（$MANIFEST_DIGEST ≠ sha256:$MANIFEST_LOCAL_HASH）"
+    fi
+    if [ -n "$SIG_DIGEST" ]; then
+      [ "$SIG_DIGEST" = "sha256:$SIG_LOCAL_HASH" ] \
+        || die "latest.json.minisig 的服务端摘要不符（$SIG_DIGEST ≠ sha256:$SIG_LOCAL_HASH）"
+    fi
+    if curl_net -fsSL -o "$TMP/latest.json" \
+         "$REPO_URL/releases/download/$TAG/latest.json" &&
+       curl_net -fsSL -o "$TMP/latest.json.minisig" \
+         "$REPO_URL/releases/download/$TAG/latest.json.minisig"; then
+      diff -q "$TMP/latest.json" dist/latest.json >/dev/null \
+        || die "已发布的 latest.json 与本地不一致"
+      diff -q "$TMP/latest.json.minisig" dist/latest.json.minisig >/dev/null \
+        || die "已发布的 latest.json.minisig 与本地不一致"
+      if [ -x "$UPD_SIGN_BIN" ]; then
+        "$UPD_SIGN_BIN" verify "$TMP/latest.json" "$TMP/latest.json.minisig" \
+          || die "线上 latest.json 的签名校验失败"
+        ok "线上 latest.json 签名与本地一致"
+      else
+        ok "线上 latest.json/.minisig 与本地一致（本地未构建签名工具，跳过独立验签）"
+      fi
+    elif [ -n "$MANIFEST_DIGEST" ] && [ -n "$SIG_DIGEST" ]; then
+      warn "本机无法直接下载更新清单；服务端摘要已校验"
+    else
+      die "下载已发布的 latest.json/.minisig 失败，且服务端没有摘要可校验"
     fi
   fi
 

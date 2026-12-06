@@ -226,6 +226,12 @@ void applyKey(AppConfig &cfg, const std::string &key, const std::string &val)
                                   "abcdefghijklmnopqrstuvwxyz0123456789._-") ==
                 std::string::npos)
             cfg.last_update_remote = val;
+    } else if (key == "last_seen_update_version") {
+        if (!val.empty() && val.size() <= 32 &&
+            val.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                                  "abcdefghijklmnopqrstuvwxyz0123456789._-") ==
+                std::string::npos)
+            cfg.last_seen_update_version = val;
     } else if (key == "ignored_version") {
         if (!val.empty() && val.size() <= 32 &&
             val.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -345,6 +351,8 @@ bool configSave(const AppConfig &cfg)
     fprintf(f, "last_update_ok=%lld\n", cfg.last_update_ok);
     fprintf(f, "last_update_fail=%lld\n", cfg.last_update_fail);
     fprintf(f, "last_update_remote=%s\n", cfg.last_update_remote.c_str());
+    fprintf(f, "last_seen_update_version=%s\n",
+            cfg.last_seen_update_version.c_str());
     fprintf(f, "ignored_version=%s\n", cfg.ignored_version.c_str());
     fclose(f);
 

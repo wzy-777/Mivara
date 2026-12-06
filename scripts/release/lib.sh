@@ -53,6 +53,25 @@ require_repo() {
   [ -f makefile ] && [ -d src ] || die "看起来不是 Mivara 仓库根目录: $ROOT"
 }
 
+# Maintainer-only Ed25519 signing tool (never shipped). On Windows make is
+# only reachable through MSYS2 bash; on POSIX the host make is fine.
+SIGN_TOOL_EXE=""
+case "$(uname -s 2>/dev/null)" in
+  MINGW*|MSYS*|CYGWIN*) SIGN_TOOL_EXE=".exe" ;;
+esac
+UPD_SIGN_BIN="$ROOT/bin/upd_sign$SIGN_TOOL_EXE"
+
+build_sign_tool() {
+  step "构建签名工具"
+  if [ -n "$SIGN_TOOL_EXE" ]; then
+    "$MSYS_BASH" -lc "export PATH=/mingw64/bin:/usr/bin:\$PATH; export OS=Windows_NT; cd \"$ROOT\"; make sign-tool" \
+      || die "构建 bin/upd_sign$SIGN_TOOL_EXE 失败"
+  else
+    ( cd "$ROOT" && make sign-tool ) || die "构建 bin/upd_sign 失败"
+  fi
+  [ -x "$UPD_SIGN_BIN" ] || die "签名工具缺失: $UPD_SIGN_BIN"
+}
+
 # ---------------------------------------------------------------------------
 # Version helpers (single source: src/version.h)
 # ---------------------------------------------------------------------------

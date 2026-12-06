@@ -131,7 +131,7 @@ end;
 
 [Files]
 ; binaries + runtime DLL closure (sender_noUAC.exe is a local test artifact, never ship it)
-Source: "..\bin\*"; DestDir: "{app}\bin"; Flags: ignoreversion recursesubdirs; Excludes: "sender_noUAC.exe"
+Source: "..\bin\*"; DestDir: "{app}\bin"; Flags: ignoreversion recursesubdirs; Excludes: "sender_noUAC.exe,upd_sign.exe,upd_test.exe"
 ; helper scripts
 Source: "..\scripts\*"; DestDir: "{app}\scripts"; Flags: ignoreversion
 ; docs — shipped offline so the relative links inside the installed READMEs resolve

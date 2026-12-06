@@ -89,6 +89,7 @@ ifeq ($(UNAME_S),Linux)
     # -lXrandr: receiver's live display-size probe (src/receiver.cpp)
     RECEIVER_LIBS := $(SDL_LIBS) $(NET_LIBS) $(OPT_FLAGS) -lX11 -lXrandr -ldl
     APP_LIBS      := $(SDL_LIBS) $(NET_LIBS) $(OPT_FLAGS)
+    UPD_SIGN_LIBS := -lpthread   # auth.cpp uses std::mutex / std::call_once
     RES_ADMIN     :=
 endif
 
@@ -113,6 +114,7 @@ ifeq ($(UNAME_S),Darwin)
     SENDER_LIBS   := $(NET_LIBS) $(OPT_FLAGS) -framework CoreGraphics -framework CoreFoundation
     RECEIVER_LIBS := $(SDL_LIBS) $(NET_LIBS) $(OPT_FLAGS)
     APP_LIBS      := $(SDL_LIBS) $(NET_LIBS) $(OPT_FLAGS)
+    UPD_SIGN_LIBS :=
     RES_ADMIN     :=
 endif
 
@@ -158,6 +160,8 @@ ifeq ($(OS),Windows_NT)
     #      -lshell32 + -luser32 (tray icon, balloons, exit confirmation)
     APP_LIBS      := $(SDL_LIBS) $(NET_LIBS) $(OPT_FLAGS) -lsetupapi \
                      -lwinhttp -lbcrypt -ladvapi32 -lshell32 -luser32
+    # -lpthread: auth.cpp's std::mutex; -lbcrypt: RtlGenRandom
+    UPD_SIGN_LIBS := -lpthread -lbcrypt
     # requireAdministrator manifest resource for sender + app
     RES_ADMIN := $(BUILDDIR)/admin_rc.o
 endif
@@ -197,6 +201,7 @@ endif
 SENDER_BIN   := $(BINDIR)/sender$(EXE)
 RECEIVER_BIN := $(BINDIR)/receiver$(EXE)
 APP_BIN      := $(BINDIR)/app$(EXE)
+UPD_SIGN_BIN := $(BINDIR)/upd_sign$(EXE)
 
 OBJ_DISCOVER := $(BUILDDIR)/discover.o
 OBJ_GPU      := $(BUILDDIR)/gpu_accelerate.o
@@ -209,6 +214,11 @@ OBJ_APP      := $(BUILDDIR)/app.o
 OBJ_SENDER   := $(BUILDDIR)/sender.o
 OBJ_RECEIVER := $(BUILDDIR)/receiver.o
 OBJ_UPDATE   := $(BUILDDIR)/update.o
+OBJ_UPDATE_MANIFEST := $(BUILDDIR)/update_manifest.o
+OBJ_UPDATE_SIGNATURE := $(BUILDDIR)/update_signature.o
+OBJ_TWEETNACL := $(BUILDDIR)/tweetnacl.o
+OBJ_TWEETNACL_RANDOM := $(BUILDDIR)/tweetnacl_random.o
+OBJ_UPD_SIGN := $(BUILDDIR)/upd_sign.o
 OBJ_THEME    := $(BUILDDIR)/theme.o
 OBJ_KVM_CORE := $(BUILDDIR)/kvm_core.o
 OBJ_KVM_TARGET := $(BUILDDIR)/kvm_target.o
@@ -242,7 +252,7 @@ OBJ_CAPTURE_DDA := $(BUILDDIR)/capture_dda.o
 # PHONY TARGET DECLARATIONS
 # ============================================================================
 
-.PHONY: all clean debug sender receiver app run run-sender run-receiver check install-deps help copy-dlls package-linux
+.PHONY: all clean debug sender receiver app run run-sender run-receiver check install-deps help copy-dlls package-linux sign-tool
 
 # Default Target
 all: $(SENDER_BIN) $(RECEIVER_BIN) $(APP_BIN) $(STITCHCAP_BIN) $(DLL_TARGET)
@@ -283,6 +293,10 @@ $(OBJ_CODEC): CXXFLAGS += $(FFMPEG_CFLAGS)
 # update.o needs libcurl headers on POSIX (empty on Windows)
 $(OBJ_UPDATE): CXXFLAGS += $(CURL_CFLAGS)
 
+# Vendored TweetNaCl (public domain): its macro-heavy C trips -Wsign-compare,
+# but it is otherwise warning-clean. Do not edit the vendored source.
+$(OBJ_TWEETNACL): CFLAGS += -Wno-sign-compare
+
 # Header Change Tracking Maps
 $(OBJ_DISCOVER): $(SRCDIR)/discover.h
 $(OBJ_PORTS): $(SRCDIR)/ports.h
@@ -291,7 +305,12 @@ $(OBJ_VDD): $(SRCDIR)/vdd.h
 $(OBJ_CODEC): $(SRCDIR)/codec.h $(SRCDIR)/proto.h
 $(OBJ_CONFIG): $(SRCDIR)/config.h
 $(OBJ_HISTORY): $(SRCDIR)/history.h
-$(OBJ_UPDATE): $(SRCDIR)/update.h $(SRCDIR)/auth.h $(SRCDIR)/version.h
+$(OBJ_UPDATE): $(SRCDIR)/update.h $(SRCDIR)/update_manifest.h $(SRCDIR)/update_signature.h $(SRCDIR)/update_pubkey.h $(SRCDIR)/auth.h $(SRCDIR)/version.h
+$(OBJ_UPDATE_MANIFEST): $(SRCDIR)/update_manifest.h $(SRCDIR)/update.h
+$(OBJ_UPDATE_SIGNATURE): $(SRCDIR)/update_signature.h $(SRCDIR)/update_pubkey.h $(SRCDIR)/tweetnacl.h
+$(OBJ_TWEETNACL): $(SRCDIR)/tweetnacl.h
+$(OBJ_TWEETNACL_RANDOM): $(SRCDIR)/auth.h
+$(OBJ_UPD_SIGN): $(SRCDIR)/tweetnacl.h $(SRCDIR)/auth.h $(SRCDIR)/update_signature.h $(SRCDIR)/update_pubkey.h
 $(OBJ_THEME): $(SRCDIR)/theme.h
 $(OBJ_KVM): $(SRCDIR)/kvm.h $(SRCDIR)/kvm_core.h $(SRCDIR)/kvm_event_queue.h $(SRCDIR)/kvm_target.h $(SRCDIR)/proto.h $(SRCDIR)/auth.h $(SRCDIR)/drop.h $(SRCDIR)/kvm_ghost_x11.h
 $(OBJ_KVM_CORE): $(SRCDIR)/kvm_core.h $(SRCDIR)/kvm.h $(SRCDIR)/proto.h $(SRCDIR)/auth.h
@@ -329,9 +348,16 @@ $(STITCHCAP_BIN): $(OBJ_STITCHCAP) | $(BINDIR)
 	@echo "Built $(STITCHCAP_BIN)"
 endif
 
-$(APP_BIN): $(OBJ_APP) $(OBJ_DISCOVER) $(OBJ_VDD) $(OBJ_CONFIG) $(OBJ_HISTORY) $(OBJ_UPDATE) $(OBJ_THEME) $(OBJ_AUTH) $(OBJ_TRAY) $(OBJ_FILEXFER) $(RES_ADMIN) | $(BINDIR)
+$(APP_BIN): $(OBJ_APP) $(OBJ_DISCOVER) $(OBJ_VDD) $(OBJ_CONFIG) $(OBJ_HISTORY) $(OBJ_UPDATE) $(OBJ_UPDATE_MANIFEST) $(OBJ_UPDATE_SIGNATURE) $(OBJ_TWEETNACL) $(OBJ_TWEETNACL_RANDOM) $(OBJ_THEME) $(OBJ_AUTH) $(OBJ_TRAY) $(OBJ_FILEXFER) $(RES_ADMIN) | $(BINDIR)
 	$(CXX) $^ -o $@ $(APP_LIBS)
 	@echo "Built $(APP_BIN)"
+
+# Maintainer-only Ed25519 signing tool for the update manifest. Never built
+# by 'all' and never shipped; see scripts/release/manifest.sh.
+sign-tool: $(UPD_SIGN_BIN)
+$(UPD_SIGN_BIN): $(OBJ_UPD_SIGN) $(OBJ_UPDATE_SIGNATURE) $(OBJ_TWEETNACL) $(OBJ_TWEETNACL_RANDOM) $(OBJ_AUTH) | $(BINDIR)
+	$(CXX) $^ -o $@ $(UPD_SIGN_LIBS)
+	@echo "Built $(UPD_SIGN_BIN)"
 
 # Windows: copy the mingw64 runtime DLL closure (incl. FFmpeg) into bin/
 # Resolve the closure with objdump, not ldd: MSYS2's ldd debug-loads each target,
@@ -387,7 +413,7 @@ debug: clean all
 
 clean:
 	rm -rf $(BUILDDIR)
-	rm -f $(SENDER_BIN) $(RECEIVER_BIN) $(APP_BIN) $(STITCHCAP_BIN)
+	rm -f $(SENDER_BIN) $(RECEIVER_BIN) $(APP_BIN) $(STITCHCAP_BIN) $(UPD_SIGN_BIN)
 	@echo "Cleaned"
 
 # ============================================================================
@@ -424,7 +450,10 @@ check:
                drop.cpp drop.h dropshell.cpp dropshell.h stitchcap.cpp filexfer.cpp filexfer.h \
                capture_dda.cpp capture_dda.h \
                config.cpp config.h history.cpp history.h \
-	               update.cpp update.h version.h theme.cpp theme.h \
+	               update.cpp update.h update_manifest.cpp update_manifest.h \
+	               update_signature.cpp update_signature.h update_pubkey.h \
+	               tweetnacl.c tweetnacl.h tweetnacl_random.cpp upd_sign.cpp \
+	               version.h theme.cpp theme.h \
                auth.cpp auth.h tray.cpp tray.h logo_icon.h; do \
         if [ -f $(SRCDIR)/$$f ]; then \
             echo "    OK  $$f"; \

@@ -2649,15 +2649,25 @@ static std::string updateStatusText(const UpdateInfo &ui, SDL_Color &col)
     case UpdateState::Available:
         if (ui.stale) {
             /* Refresh failed, but a previously verified newer release is
-             * still offered. Keep that result visible and downloadable. */
+             * still offered. Keep that result visible; the buttons decide
+             * whether it is installable. */
             col = THEME.warning;
             return "无法刷新：" + updateErrorText(ui.detail) +
                    "（上次发现新版本 " + ui.remote_tag + "）" +
+                   (ui.from_manifest && !ui.installable
+                        ? "（当前平台暂无安装包）" : "") +
+                   (ui.required ? "（必须更新）" : "") +
                    (updateIsIgnored(ui) ? "·已忽略" : "");
+        }
+        if (!ui.installable) {
+            col = THEME.warning;
+            return "发现新版本 " + ui.remote_tag +
+                   "（当前平台暂无安装包，请打开下载页）";
         }
         col = THEME.success;
         return "发现新版本 " + ui.remote_tag +
                (ui.source == "site" ? "（官网）" : "") +
+               (ui.required ? "（必须更新）" : "") +
                (updateIsIgnored(ui) ? "·已忽略" : "");
     case UpdateState::Downloading: {
         col = THEME.text;
@@ -2674,6 +2684,11 @@ static std::string updateStatusText(const UpdateInfo &ui, SDL_Color &col)
         col = THEME.success;
         return "更新包已下载，点击「立即安装」";
     case UpdateState::Failed:
+        if (ui.detail == "manifest_unverified") {
+            col = THEME.danger;
+            return "发现新版本 " + ui.remote_tag +
+                   "，但无法验证更新信息（请打开下载页）";
+        }
         /* A failed refresh must not hide what the last successful check knew:
          * say 「无法刷新」 and show the cached result, keeping the retry and
          * download-page buttons. Only a check with no cache is a failure. */
@@ -2707,9 +2722,10 @@ static std::string updateStatusText(const UpdateInfo &ui, SDL_Color &col)
  * at BODY_X + 20 (180) and stops 16px short of the leftmost button. */
 static int updateTextMaxW(const UpdateInfo &ui)
 {
-    /* A stale Available has no 忽略此版本 button, so it gets the wider row. */
+    /* Stale or non-installable results have no 忽略此版本 button, so they
+     * get the wider row. */
     if (ui.state == UpdateState::Available)
-        return ui.stale ? 380 : 246;                      /* 重试 at x=576 */
+        return (ui.stale || !ui.installable) ? 380 : 246; /* 重试 at x=576 */
     if (ui.state == UpdateState::Failed) return 380;      /* 打开下载页 at x=576 */
     return 514;                                           /* primary only (x=710) */
 }
@@ -6748,22 +6764,28 @@ static void buildButtons()
                 const bool canDl = updateDownloadSupported();
                 UpdateInfo ui = updateGetInfo();
                 const int y = SET_UPD_Y + 44;
-                if (ui.state == UpdateState::Available && !ui.stale)
+                if (ui.state == UpdateState::Available && !ui.stale &&
+                    ui.installable)
                     addButton(442, y, 126, 32,
                               updateIsIgnored(ui) ? "取消忽略" : "忽略此版本",
                               BTN_SET_UPD_IGNORE, BTN_V_SECONDARY);
                 if (ui.state == UpdateState::Failed ||
-                    (ui.state == UpdateState::Available && canDl && !ui.stale))
+                    (ui.state == UpdateState::Available && canDl &&
+                     ui.installable && !ui.stale))
                     addButton(576, y, 126, 32, "打开下载页", BTN_SET_UPD_PAGE,
                               BTN_V_SECONDARY);
-                if (ui.state == UpdateState::Available && ui.stale)
+                if (ui.state == UpdateState::Available &&
+                    (ui.stale || !ui.installable))
                     addButton(576, y, 126, 32, "重试", BTN_SET_UPD_CHECK,
                               BTN_V_SECONDARY);
                 const char *lbl = "检查更新";
                 int id = BTN_SET_UPD_CHECK;
                 if (ui.state == UpdateState::Available) {
-                    if (canDl) { lbl = "下载更新"; id = BTN_SET_UPD_DL; }
-                    else       { lbl = "打开下载页"; id = BTN_SET_UPD_PAGE; }
+                    if (canDl && ui.installable) {
+                        lbl = "下载更新"; id = BTN_SET_UPD_DL;
+                    } else {
+                        lbl = "打开下载页"; id = BTN_SET_UPD_PAGE;
+                    }
                 } else if (ui.state == UpdateState::Downloading) {
                     lbl = "取消下载"; id = BTN_SET_UPD_CANCEL;
                 } else if (ui.state == UpdateState::Downloaded) {
@@ -7651,9 +7673,10 @@ static void renderScreen(int mousex, int mousey)
                               dn ? THEME.successTint : THEME.primaryTint);
                 if (g_hot == BTN_UPD_NOTICE || g_press == BTN_UPD_NOTICE)
                     fillRoundRect(g_ren, r, THEME.radius, withAlpha(WHITE, 0x1F));
+                const std::string note = !ui.installable
+                    ? "（需手动下载）" : (ui.stale ? "（无法刷新）" : "");
                 std::string msg = dn ? ("新版本 " + ui.remote_tag + " 已下载 · 前往设置安装")
-                                     : ("发现新版本 " + ui.remote_tag +
-                                        (ui.stale ? "（无法刷新）" : "") +
+                                     : ("发现新版本 " + ui.remote_tag + note +
                                         " · 前往设置更新");
                 drawTextIn(g_ren, msg, r, dn ? THEME.onSuccessTint : THEME.onPrimaryTint,
                            g_fontBS, ALIGN_CENTER);
@@ -8677,7 +8700,9 @@ static void onButton(int id, bool file_window = false)
     case BTN_HDR_UPDATE: {
         UpdateInfo ui = updateGetInfo();
         if (ui.state == UpdateState::Available) {
-            if (!updateDownloadSupported()) {    /* macOS/unsupported: browser only */
+            if (!updateDownloadSupported() || !ui.installable) {
+                /* macOS, a missing platform asset, or a display-only stale
+                 * result: the browser is the only safe action. */
                 if (!updateOpenReleasePage()) logPush("[gui] 打开浏览器失败");
                 break;
             }
@@ -8734,6 +8759,7 @@ static void onButton(int id, bool file_window = false)
         next.last_update_ok = g_cfg.last_update_ok;
         next.last_update_fail = g_cfg.last_update_fail;
         next.last_update_remote = g_cfg.last_update_remote;
+        next.last_seen_update_version = g_cfg.last_seen_update_version;
         next.ignored_version = g_cfg.ignored_version;
         next.tray_hint_shown = g_cfg.tray_hint_shown;
         if (!configSave(next)) {
@@ -9111,6 +9137,7 @@ int main(int argc, char *argv[])
     configLoad(g_cfg);
     updateSetProxy(g_cfg.update_proxy);   /* POSIX; Windows keeps WinHTTP */
     updateSetCachedResult(g_cfg.last_update_remote);
+    updateSetSeenVersion(g_cfg.last_seen_update_version);
     g_hist = historyLoad();
 
     /* The stored appearance must be applied before the first frame. An
@@ -9601,6 +9628,13 @@ int main(int argc, char *argv[])
                     } else if (!aborted) {
                         g_cfg.last_update_fail = g_cfg.last_update_check;
                     }
+                    /* A valid manifest advances the anti-rollback high-water,
+                     * even when the release is not newer than this build. */
+                    if (!upd.manifest_seen.empty() &&
+                        (g_cfg.last_seen_update_version.empty() ||
+                         updateVersionGreater(upd.manifest_seen,
+                                              g_cfg.last_seen_update_version)))
+                        g_cfg.last_seen_update_version = upd.manifest_seen;
                     if (refresh_failed) {
                         /* Short in-session backoff instead of waiting for the
                          * next launch (or a whole day). */
@@ -9615,13 +9649,17 @@ int main(int argc, char *argv[])
                                 "（沿用上次结果 " + upd.remote_tag + "）" +
                                 (upd.error_log.empty() ? "" : "（" + upd.error_log + "）"));
                     else if (upd.state == UpdateState::Available)
-                        logPush("[gui] 更新检查：发现新版本 " + upd.remote_tag);
+                        logPush("[gui] 更新检查：发现新版本 " + upd.remote_tag +
+                                (upd.required ? "（必须更新）" : ""));
                     else if (upd.state == UpdateState::UpToDate)
                         logPush(std::string("[gui] 更新检查：已是最新版本（v") +
                                 MIVARA_VERSION + "）");
                     else if (!aborted)
                         logPush("[gui] 更新检查失败：" + updateErrorText(upd.detail) +
                                 (upd.error_log.empty() ? "" : "（" + upd.error_log + "）"));
+                    if ((upd.stale || upd.state == UpdateState::Available) &&
+                        !upd.notes.empty())
+                        logPush("[gui] 更新说明：" + upd.notes.substr(0, 500));
                 }
             }
             /* Automatic check: due after 24 h since a SUCCESS, or 30 min after

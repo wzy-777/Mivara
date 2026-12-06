@@ -27,6 +27,13 @@ Mivara（幻屏）的源码以 MIT 许可证发布，详见 [LICENSE](LICENSE)�
 - The POSIX GUI (`app`) links libcurl for the in-app update check and Linux download; Windows uses WinHTTP instead and does not link libcurl. / POSIX 版本的 `app` 链接 libcurl 用于应用内更新检查与 Linux 下载；Windows 使用 WinHTTP，不链接 libcurl。
 - The portable Linux tarball bundles `libcurl.so.4` and its non-system closure (HTTP/2, TLS, LDAP and related libraries) in `lib/`; each remains under its own license. The `.deb` depends on the distribution's `libcurl4` instead of bundling it. / Linux 便携包在 `lib/` 中内置 `libcurl.so.4` 及其非系统依赖闭包（HTTP/2、TLS、LDAP 等库），各库仍适用其各自许可证；`.deb` 不内置，而是依赖发行版的 `libcurl4`。
 
+## TweetNaCl / TweetNaCl
+
+- **License / 许可证**: public domain (released by its authors). / 公有领域（由其作者发布）。
+- **Source / 源码**: <https://tweetnacl.cr.yp.to/> (2014-04-27), vendored verbatim as `src/tweetnacl.c` / `src/tweetnacl.h`. / 以 2014-04-27 版本原样内置为 `src/tweetnacl.c` / `src/tweetnacl.h`。
+- Used only for Ed25519 verification of the signed update manifest (`latest.json`); the signing tool uses the same code and is not shipped. / 仅用于更新清单（`latest.json`）的 Ed25519 验签；签名工具使用同一份代码，不随发布包分发。
+- **Notice / 声明**: [`LICENSES/TweetNaCl`](LICENSES/TweetNaCl). / [`LICENSES/TweetNaCl`](LICENSES/TweetNaCl)。
+
 ## FFmpeg (libavcodec / libavutil / libswscale)
 
 - **License / 许可证**: the release build links the FFmpeg libraries supplied by the build environment. The CI build uses MSYS2's `mingw-w64-x86_64-ffmpeg`, which is configured with `--enable-gpl --enable-version3` and is licensed **GPL-3.0-or-later**; the combined release binary must therefore be distributed under GPL-3.0-or-later terms. The Mivara source itself remains MIT.

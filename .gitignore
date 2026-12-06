@@ -31,3 +31,7 @@ vdd/VDD Control.exe
 vdd/VDD Control.pdb
 vdd/vdd.zip
 
+# update-signing material: the secret key must never be committed
+update-signing.key
+*.minisig
+

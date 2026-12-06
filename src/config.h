@@ -77,6 +77,7 @@ struct AppConfig
     long long last_update_fail = 0;  /* unix seconds of the last FAILED check; a
                                         short automatic retry backoff */
     std::string last_update_remote;  /* tag from the last successful check */
+    std::string last_seen_update_version; /* anti-rollback high-water (bare) */
     std::string ignored_version;     /* e.g. "v0.9.2"; runtime metadata */
 };
 

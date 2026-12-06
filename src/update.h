@@ -34,6 +34,7 @@
 #define MIVARA_UPDATE_H
 
 #include <string>
+#include <vector>
 
 enum class UpdateState {
     Idle,         /* nothing checked yet */
@@ -53,12 +54,28 @@ struct UpdateInfo {
      * release is still downloadable (same tag, hash still verified), but the
      * UI must label it as stale. */
     bool        stale = false;
+    /* True when this result came from a verified latest.json. 'installable'
+     * means the running platform has a signed asset (or a legacy tag-based
+     * download for a pre-manifest release, which this build never offers). */
+    bool        from_manifest = false;
+    bool        installable = false;
+    bool        required = false;     /* current < manifest.min_supported */
     std::string remote_tag;           /* e.g. "v0.9.2" (Available and later) */
     std::string version;              /* e.g. "0.9.2" (Available and later) */
-    std::string source;               /* "github" or "site" (official fallback) */
+    std::string source;               /* "github", "site", or "cache" */
     std::string install_path;         /* absolute installer path (Downloaded) */
     std::string sha256;               /* expected installer hash (Downloaded) */
     std::string detail;               /* failure token (Failed / cancel / stale) */
+    /* Signed-manifest asset for the running platform (Available/Downloading/
+     * Downloaded/Failed-after-download). The download uses these, never a
+     * tag-derived URL/hash. */
+    std::vector<std::string> asset_urls;
+    std::string asset_sha256;
+    long long   asset_size = 0;
+    std::string notes;                /* optional release notes (manifest) */
+    /* Highest manifest version seen by this check; the app persists it for
+     * anti-rollback. Empty for legacy results. */
+    std::string manifest_seen;
     /* Raw transport diagnostic for the last POSIX request (curl code/message,
      * HTTP status, URL, which proxy variable was used). Never shown in the
      * UI; the app writes it to app.log on the GUI thread. Empty on Windows. */
@@ -78,6 +95,12 @@ void updateSetProxy(const std::string &proxy);
  * downloadable. An empty/invalid tag clears the cache. The worker updates it
  * after every successful check; the app persists the value. */
 void updateSetCachedResult(const std::string &tag);
+
+/* Seed the anti-rollback high-water mark (config.ini's
+ * last_seen_update_version). A manifest older than this is rejected as
+ * manifest_rollback. The app persists UpdateInfo::manifest_seen after every
+ * check that sees a valid manifest. */
+void updateSetSeenVersion(const std::string &version);
 
 /* Chinese text for a failure token ("" -> generic). */
 std::string updateErrorText(const std::string &detail);
@@ -102,6 +125,8 @@ bool updateLaunchInstaller();   /* launch the verified installer (Windows:
 
 /* ── pure helpers (also exercised by the -DUPDATE_TEST_MAIN CLI) ─────────── */
 bool updateParseReleaseLocation(const std::string &location, std::string &tag_out);
+/* "1.2.3" / "v1.2.3" with the same tolerant syntax as release tags. */
+bool updateVersionValid(const std::string &version);
 /* Official-site manifest (downloads/latest.txt), line-based: "version=1.2.3"
  * plus optional keys (tag=, page=); anything else is ignored. */
 bool updateParseSiteManifest(const std::string &text, std::string &version_out);

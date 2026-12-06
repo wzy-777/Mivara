@@ -21,6 +21,7 @@
 #   ./release.sh 0.9.3 --yes        # no confirmation prompt (CI-like use)
 #   ./release.sh 0.9.3 --skip-build # reuse dist/ artifacts from a previous run
 #   ./release.sh 0.9.3 --no-linux   # Windows-only release (no Linux packages)
+#   ./release.sh 0.9.3 --no-manifest # emergency: no signed latest.json (new clients refuse to install)
 #   ./release.sh 0.9.3 --no-winget  # do not create/update winget/<ver>/
 #   ./release.sh 0.9.3 --no-winget-pr  # keep winget/<ver>/ but do not submit the PR
 #   ./release.sh 0.9.3 --verify-only   # re-check an already published release
@@ -43,6 +44,7 @@ source "$RELEASE_SCRIPTS_DIR/bump.sh"
 source "$RELEASE_SCRIPTS_DIR/build.sh"
 source "$RELEASE_SCRIPTS_DIR/package.sh"
 source "$RELEASE_SCRIPTS_DIR/linux.sh"
+source "$RELEASE_SCRIPTS_DIR/manifest.sh"
 source "$RELEASE_SCRIPTS_DIR/winget.sh"
 source "$RELEASE_SCRIPTS_DIR/verify.sh"
 
@@ -59,6 +61,7 @@ DRY_RUN=0
 YES=0
 SKIP_BUILD=0
 DO_LINUX=1
+DO_MANIFEST=1
 DO_WINGET=1
 DO_WINGET_PR=1
 VERIFY_DOWNLOAD=auto   # auto | full | none
@@ -73,6 +76,7 @@ while [ $# -gt 0 ]; do
     --yes|-y)         YES=1 ;;
     --skip-build)     SKIP_BUILD=1 ;;
     --no-linux)       DO_LINUX=0 ;;
+    --no-manifest)    DO_MANIFEST=0 ;;
     --no-winget)      DO_WINGET=0 ;;
     --no-winget-pr)   DO_WINGET_PR=0 ;;
     --verify-only)    VERIFY_ONLY=1 ;;
@@ -298,10 +302,23 @@ else
   if [ -f "$NOTES" ]; then linux_strip_notes "$NOTES"; fi
 fi
 
+MANIFEST_ASSETS=()
+if [ "$DO_MANIFEST" = 1 ]; then
+  step "生成并签名更新清单"
+  manifest_stage "$VER" \
+    || die "更新清单生成/签名失败。修复密钥后重跑；--no-manifest 可跳过（新客户端将拒绝安装）"
+  MANIFEST_ASSETS=(dist/latest.json dist/latest.json.minisig)
+else
+  warn "跳过 latest.json（--no-manifest）：新客户端无法验证此版本，只能手动下载"
+fi
+
 step "创建 Release"
 release_assets=("$SETUP" dist/Mivara-Setup.exe dist/SHA256SUMS.txt)
 if [ "${#LINUX_ASSETS[@]}" -gt 0 ]; then
   release_assets+=("${LINUX_ASSETS[@]}")
+fi
+if [ "${#MANIFEST_ASSETS[@]}" -gt 0 ]; then
+  release_assets+=("${MANIFEST_ASSETS[@]}")
 fi
 gh_net release create "$TAG" \
   --title "$TITLE" \

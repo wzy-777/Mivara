@@ -1,10 +1,20 @@
 /**
  * UPDATE.CPP – in-app update check + one-click updater (GUI app only)
  *
- * Design notes (see AGENTS.md / README):
- *  - The check uses the web redirect https://github.com/wzy-777/Mivara/releases/latest
- *    and reads the tag out of the 302 Location header. api.github.com is
- *    deliberately NOT used: unauthenticated requests are limited to 60/h per IP.
+ * Design notes (see AGENTS.md / docs/agents/architecture.md / installer.md):
+ *  - The authoritative check is a signed latest.json (+ .minisig) fetched from
+ *    https://github.com/wzy-777/Mivara/releases/latest/download/latest.json and
+ *    the mirror https://mivara.link/downloads/latest.json. The Ed25519 key is
+ *    pinned in update_pubkey.h and never fetched. The signed manifest names
+ *    this platform's URL(s), SHA-256 and size; nothing is guessed from the tag.
+ *  - Signature, schema, key-id, URL-policy or version-rollback failures are
+ *    fail-closed. The legacy releases/latest 302 + SHA256SUMS*.txt path is
+ *    kept only for clients that predate the manifest and as a diagnostic; a
+ *    manifest-capable build never uses it to authorize an in-app install.
+ *  - Both sources are compile-time constants; a manifest and its signature
+ *    must come from the same source. Two valid manifests for the same version
+ *    must agree on this platform, otherwise manifest_conflict. api.github.com
+ *    is deliberately NOT used (60/h unauthenticated).
  *  - Windows and Linux download the package themselves; macOS (and POSIX
  *    builds on architectures without release artifacts) only checks and hands
  *    the release page to the desktop browser.
@@ -13,44 +23,43 @@
  *    config.ini `update_proxy` value when set, otherwise https_proxy /
  *    HTTPS_PROXY / all_proxy / ALL_PROXY / http_proxy, with no_proxy honored.
  *    TLS verification is never disabled, redirects are HTTPS-only and must
- *    stay on the GitHub allow-list, and curl's error buffer is copied into
- *    UpdateInfo::error_log for app.log.
- *  - Trust chain for the executed installer: HTTPS with TLS verification and
- *    no https->http downgrade on both platforms; the tag is validated down to
- *    a fixed charset before it is used to build a URL or file name; the
- *    download must match the SHA-256 published in the release's
- *    SHA256SUMS.txt / SHA256SUMS-linux.txt (no sums file, or no line for this
- *    architecture => no in-app install), and the hash is re-verified on disk
- *    immediately before the installer is handed over. Windows additionally
- *    requires the final URL after redirects to be on a GitHub-owned host.
- *    The Windows installer is written into %ProgramData%\Mivara\Updates with a
- *    DACL that denies write access to non-administrators, so a
- *    medium-integrity process cannot plant or swap the binary we execute.
- *    Linux stages the package in a 0700 $XDG_CACHE_HOME/mivara/updates and
- *    verifies SHA256SUMS-linux.txt; the detached helper re-checks the package
- *    hash immediately before apt-get/install.sh sees it.
- *  - Only github.com/wzy-777/Mivara and (as the Windows fallback) the official
- *    site mivara.link are ever contacted; only a User-Agent is sent; nothing is
- *    uploaded. A fallback operation is end-to-end: the site manifest names the
- *    version, the mirrored installer must match the site's SHA256SUMS.txt, and
- *    the two sources' versions/hashes are never mixed. The site is tried only
- *    when GitHub fails or is slow (see kSlowCheckMs / kSlowAsset*), and a
- *    hash mismatch never switches sources — it fails closed.
+ *    stay on the GitHub+site allow-list, and curl's error buffer is copied
+ *    into UpdateInfo::error_log for app.log.
+ *  - The verified raw manifest + signature are cached in the updater's private
+ *    directory and re-verified on load. A failed refresh with a cached newer
+ *    release returns Available+stale with the signed asset metadata, so it
+ *    stays downloadable; a tag-only cache is display-only. The app persists
+ *    last_seen_update_version for anti-rollback.
+ *  - Windows installer DACL/path checks are unchanged: the installer is
+ *    written into %ProgramData%\Mivara\Updates with a protected DACL, reparse
+ *    points are rejected, and the hash is re-verified before ShellExecute.
+ *    Linux stages in a private $XDG_CACHE_HOME/mivara/updates and re-checks
+ *    the hash in the detached helper. Only a User-Agent is sent; nothing is
+ *    uploaded.
  *
  * Local diagnostics (never built by the makefile, cf. ports.cpp -DPORTS_MAIN):
+ *   gcc -O2 -c src/tweetnacl.c -o bin/tweetnacl.o
  *   g++ -std=c++17 -DWIN32_LEAN_AND_MEAN -DUPDATE_TEST_MAIN src/update.cpp \
- *       -o bin/upd_test.exe -lwinhttp -lshell32 -lbcrypt -ladvapi32
+ *       src/auth.cpp src/update_manifest.cpp src/update_signature.cpp \
+ *       src/tweetnacl_random.cpp bin/tweetnacl.o -o bin/upd_test.exe \
+ *       -lwinhttp -lshell32 -lbcrypt -ladvapi32 -lpthread
  *   g++ -std=c++17 -DUPDATE_TEST_MAIN src/update.cpp src/auth.cpp \
- *       -o bin/upd_test -lcurl
- *   bin/upd_test.exe unit | check [proxy] | stale <cached> [proxy] | site |
+ *       src/update_manifest.cpp src/update_signature.cpp \
+ *       src/tweetnacl_random.cpp bin/tweetnacl.o -o bin/upd_test \
+ *       -lcurl -lpthread
+ *   bin/upd_test.exe unit | check [proxy] | stale <cached> [proxy] |
+ *                   manifest <json> <sig> | cache <json> <sig> | site |
  *                   download <tag> [asset] | hash <file>
  *   (`site` probes the Windows fallback manifest endpoint only; POSIX reads
  *   https_proxy/http_proxy from the environment unless a config-style proxy
  *   argument is given, e.g. "direct" or http://127.0.0.1:7890. `stale` seeds
  *   the cached release and expects the refresh to fail, exercising the
- *   Available+stale path.)
+ *   Available+stale path. `manifest` verifies a local latest.json/.minisig
+ *   pair with the pinned key and prints the selected platform asset.)
  */
 #include "update.h"
+#include "update_manifest.h"
+#include "update_signature.h"
 #include "auth.h"      /* incremental SHA-256 (POSIX downloads + hash CLI) */
 #include "version.h"
 
@@ -61,6 +70,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <fstream>
+#include <iterator>
 #include <mutex>
 #include <string>
 #include <system_error>
@@ -112,18 +123,35 @@ const char *const kSumsName    = "SHA256SUMS.txt";
 const long long   kMaxAsset    = 512LL * 1024 * 1024;     /* sanity cap */
 const long long   kMaxSums     = 64LL * 1024;
 
-/* Official-site fallback (Windows). The site repo's scripts/sync-downloads.sh
- * mirrors Mivara-Setup.exe + SHA256SUMS.txt under /downloads/ and writes
- * /downloads/latest.txt with the release's version. */
-#ifdef _WIN32
-#  ifndef MIVARA_SITE_HOST
-#    define MIVARA_SITE_HOST "mivara.link"
-#  endif
+/* Official site. Its sync script mirrors the installer, SHA256SUMS.txt,
+ * latest.txt (legacy Windows fallback) and, from phase 2 on, the signed
+ * latest.json + latest.json.minisig under /downloads/. */
+#ifndef MIVARA_SITE_HOST
+#  define MIVARA_SITE_HOST "mivara.link"
+#endif
 const char *const kSiteHost     = MIVARA_SITE_HOST;
+#ifdef _WIN32
 const wchar_t *const kSiteHostW = L"" MIVARA_SITE_HOST;
+#endif
 const char *const kSiteManifest = "/downloads/latest.txt";
 const char *const kSiteAsset    = "/downloads/Mivara-Setup.exe";
 const char *const kSiteSums     = "/downloads/SHA256SUMS.txt";
+
+/* Signed update manifest. GitHub's releases/latest/download/<asset> resolves
+ * the latest release asset; the site mirrors the same bytes. */
+const char *const kManifestName        = "latest.json";
+const char *const kManifestSigName     = "latest.json.minisig";
+const char *const kManifestGithubPath  = "/wzy-777/Mivara/releases/latest/download/latest.json";
+const char *const kManifestGithubSigPath = "/wzy-777/Mivara/releases/latest/download/latest.json.minisig";
+const char *const kManifestSitePath    = "/downloads/latest.json";
+const char *const kManifestSiteSigPath = "/downloads/latest.json.minisig";
+const char *const kManifestGithubUrl   = "https://github.com/wzy-777/Mivara/releases/latest/download/latest.json";
+const char *const kManifestGithubSigUrl = "https://github.com/wzy-777/Mivara/releases/latest/download/latest.json.minisig";
+const char *const kManifestSiteUrl     = "https://mivara.link/downloads/latest.json";
+const char *const kManifestSiteSigUrl  = "https://mivara.link/downloads/latest.json.minisig";
+const long long   kMaxManifest         = 64LL * 1024;
+const long long   kMaxSignature        = 4LL * 1024;
+#ifdef _WIN32
 /* GitHub is considered "too slow" (and the site is preferred) past these. */
 const long long   kSlowCheckMs  = 8000;
 const long long   kSlowAssetMs  = 10000;   /* transfer window ...            */
@@ -147,6 +175,18 @@ UpdateInfo        s_info;
 std::string       s_source = "github"; /* source of the current operation */
 std::string       s_proxy;             /* POSIX updater proxy ("" = env) */
 std::string       s_cachedTag;         /* last successfully checked release */
+std::string       s_seenVersion;       /* anti-rollback high-water (bare) */
+/* Asset metadata is carried from the manifest check into the download
+ * worker so a cancelled/failed download can be retried without losing the
+ * signed URLs/hash. Guarded by s_mtx. */
+std::vector<std::string> s_dl_urls;
+std::string       s_dl_sha;
+long long         s_dl_size = 0;
+bool              s_dl_from_manifest = false;
+bool              s_dl_installable = false;
+bool              s_dl_required = false;
+std::string       s_dl_notes;
+std::string       s_dl_seen;
 
 /* Raw diagnostic of the last POSIX request. Only the worker thread touches
  * it; finishState() copies it into UpdateInfo::error_log for the UI/log. */
@@ -253,15 +293,37 @@ bool validTagChars(const std::string &tag)
     return true;
 }
 
-/* GitHub serves releases from github.com and *.githubusercontent.com only.
- * Shared by WinHTTP (final URL after redirects) and the POSIX libcurl layer
- * (every redirect hop before it is requested). */
-bool hostAllowed(const std::string &h)
+/* Log URL without its query: release-asset redirects carry short-lived
+ * signed parameters, and app.log should not accumulate them. */
+std::string logUrl(const std::string &u)
 {
-    if (h == "github.com") return true;
-    const std::string suf = ".githubusercontent.com";
-    return h.size() > suf.size() && h.compare(h.size() - suf.size(), suf.size(), suf) == 0;
+    const size_t q = u.find('?');
+    return (q == std::string::npos) ? u : u.substr(0, q) + "?...";
 }
+
+#ifdef _WIN32
+/* Combined allow-list for manifest-driven URLs (GitHub + the official site).
+ * The individual GitHub/site predicates live in update_manifest.cpp so the
+ * parser and the transport cannot disagree. */
+bool updateHostAllowed(const std::string &h)
+{
+    return updateGithubHostAllowed(h) || updateSiteHostAllowed(h);
+}
+bool hostAllowed(const std::string &h) { return updateGithubHostAllowed(h); }
+bool siteHostAllowed(const std::string &h) { return updateSiteHostAllowed(h); }
+
+/* Split a validated https URL into host + request path (query kept, fragment
+ * dropped). Used by the WinHTTP manifest-asset download. */
+bool splitHttpsUrl(const std::string &url, std::string &host, std::string &path)
+{
+    if (!updateUrlAllowed(url, &host)) return false;
+    const size_t slash = url.find('/', 8);
+    path = slash == std::string::npos ? std::string("/") : url.substr(slash);
+    const size_t frag = path.find('#');
+    if (frag != std::string::npos) path.resize(frag);
+    return true;
+}
+#endif
 
 /* Update the failure text of the current state without publishing a
  * completion (used for launch failures, where no operation finished). */
@@ -293,21 +355,45 @@ void cancelActiveRequest()
 
 void finishState(UpdateState st, const std::string &detail, bool isDl,
                  const std::string &tag, const std::string &path = "",
-                 const std::string &sha = "", bool stale = false)
+                 const std::string &sha = "", bool stale = false,
+                 const UpdateInfo *extra = nullptr)
 {
+    UpdateInfo out;
+    out.state = st;
+    out.is_download = isDl;
+    out.stale = stale;
+    out.remote_tag = tag;
+    out.version = stripV(tag);
+    out.install_path = path;
+    out.sha256 = sha;
+    out.detail = detail;
+    out.error_log = t_httpLog;
+    if (extra) {
+        out.from_manifest = extra->from_manifest;
+        out.installable = extra->installable;
+        out.required = extra->required;
+        out.asset_urls = extra->asset_urls;
+        out.asset_sha256 = extra->asset_sha256;
+        out.asset_size = extra->asset_size;
+        out.notes = extra->notes;
+        out.manifest_seen = extra->manifest_seen;
+    }
     {
         std::lock_guard<std::mutex> lk(s_mtx);
-        s_info = UpdateInfo{};
-        s_info.state = st;
-        s_info.is_download = isDl;
-        s_info.stale = stale;
-        s_info.remote_tag = tag;
-        s_info.version = stripV(tag);
-        s_info.source = s_source;
-        s_info.install_path = path;
-        s_info.sha256 = sha;
-        s_info.detail = detail;
-        s_info.error_log = t_httpLog;
+        out.source = s_source;
+        /* A download completion keeps the signed asset metadata captured by
+         * startWorker, so 取消/失败 can retry without a new check. */
+        if (isDl) {
+            out.from_manifest = s_dl_from_manifest;
+            out.installable = s_dl_installable;
+            out.required = s_dl_required;
+            out.asset_urls = s_dl_urls;
+            out.asset_sha256 = s_dl_sha;
+            out.asset_size = s_dl_size;
+            out.notes = s_dl_notes;
+            out.manifest_seen = s_dl_seen;
+        }
+        s_info = out;
     }
     s_percent = -1;
     s_running = false;
@@ -338,6 +424,20 @@ void setCachedTag(const std::string &tag)
 {
     std::lock_guard<std::mutex> lk(s_mtx);
     s_cachedTag = validTagChars(tag) ? tag : std::string();
+}
+
+std::string seenVersion()
+{
+    std::lock_guard<std::mutex> lk(s_mtx);
+    return s_seenVersion;
+}
+void setSeenVersionIfHigher(const std::string &version)
+{
+    if (version.empty()) return;
+    std::lock_guard<std::mutex> lk(s_mtx);
+    if (s_seenVersion.empty() ||
+        updateVersionGreater(version, s_seenVersion))
+        s_seenVersion = stripV(version);
 }
 
 #ifdef _WIN32
@@ -393,13 +493,6 @@ const char *mapNetError(unsigned long e)
 }
 
 const char *abortOr(const char *e) { return s_abort ? "aborted" : e; }
-
-/* The official fallback site: exactly the apex and its www alias (which 301s
- * to the apex). A lookalike such as mivara.link.evil.com is rejected. */
-bool siteHostAllowed(const std::string &h)
-{
-    return h == kSiteHost || h == std::string("www.") + kSiteHost;
-}
 
 /* Open + send one GET to https://<host><path>. Redirect handling is explicit:
  * the check needs the raw 302, the downloads follow but must land on an
@@ -1047,31 +1140,11 @@ std::string noProxyValue()
     return (v && *v) ? std::string(v) : std::string();
 }
 
-/* Log URL without its query: release-asset redirects carry short-lived
- * signed parameters, and app.log should not accumulate them. */
-std::string logUrl(const std::string &u)
-{
-    const size_t q = u.find('?');
-    return (q == std::string::npos) ? u : u.substr(0, q) + "?...";
-}
-
-/* HTTPS only, no userinfo, host on GitHub's allow-list. The host is
- * lowercased because DNS names are case-insensitive. */
+/* HTTPS only, no userinfo, host on the GitHub+site allow-list (shared with
+ * the manifest parser). */
 bool urlAllowed(const std::string &url, std::string &host)
 {
-    if (url.compare(0, 8, "https://") != 0) return false;
-    const char *auth = url.c_str() + 8;
-    size_t al = 0;
-    while (auth[al] && auth[al] != '/' && auth[al] != '?' && auth[al] != '#' &&
-           al < 255)
-        al++;
-    const std::string authority(auth, al);
-    if (authority.empty() || authority.find('@') != std::string::npos)
-        return false;
-    const size_t colon = authority.rfind(':');
-    host = lower(colon == std::string::npos ? authority
-                                            : authority.substr(0, colon));
-    return hostAllowed(host);
+    return updateUrlAllowed(url, &host);
 }
 
 const char *mapHttpStatus(long status)
@@ -1810,6 +1883,7 @@ void sweepLinuxUpdates()
         const bool ours = (name.rfind("Mivara-linux-", 0) == 0) ||
                           (name.rfind("mivara_", 0) == 0) ||
                           (name.rfind(".sums-", 0) == 0) ||
+                          (name.rfind(".manifest-", 0) == 0) ||
                           name == "install-update.sh";
         if (!ours) continue;
         const std::string p = dir + "/" + name;
@@ -1823,6 +1897,421 @@ void sweepLinuxUpdates()
 #endif /* MIVARA_LINUX_UPDATER */
 
 #endif /* _WIN32 */
+
+/* ── signed manifest check ─────────────────────────────────────────────── */
+struct ManifestSource {
+    const char *name;
+    const char *json_path;
+    const char *sig_path;
+    const char *json_url;
+    const char *sig_url;
+    bool        site;
+};
+
+const ManifestSource kManifestSources[] = {
+    {"github", kManifestGithubPath, kManifestGithubSigPath,
+     kManifestGithubUrl, kManifestGithubSigUrl, false},
+    {"site", kManifestSitePath, kManifestSiteSigPath,
+     kManifestSiteUrl, kManifestSiteSigUrl, true},
+};
+
+struct ManifestCheck {
+    bool          ok = false;
+    UpdateManifest manifest;
+    std::string   source;
+    std::string   json;
+    std::string   sig;
+    std::string   err = "manifest_missing";
+    std::string   log;
+};
+
+/* Platform key used in latest.json. x86_64/aarch64 tar and deb layouts map to
+ * the fixed keys the release script generates; macOS has no in-app asset. */
+std::string manifestPlatformKey()
+{
+#ifdef _WIN32
+    return "windows-x86_64";
+#elif defined(MIVARA_LINUX_UPDATER)
+    if (isDebLayout(exePathReal()))
+        return std::string("linux-") + kDebArch + "-deb";
+    return std::string("linux-") + kLinuxArch;
+#else
+    return std::string();
+#endif
+}
+
+bool fetchManifestPart(const ManifestSource &src, bool signature,
+                       std::string &body, const char **err)
+{
+#ifdef _WIN32
+    const std::wstring host = src.site ? kSiteHostW : L"github.com";
+    return fetchSmallFrom(host, updateHostAllowed,
+                          signature ? src.sig_path : src.json_path, body, err);
+#else
+    HttpReply reply;
+    long long got = 0;
+    std::string sha;
+    const std::string ua = std::string("Mivara-UpdateCheck/") + MIVARA_VERSION;
+    return httpGet(signature ? src.sig_url : src.json_url, true, 4000, 8000,
+                   signature ? kMaxSignature : kMaxManifest, -1, false, &body,
+                   sha, got, reply, ua, err);
+#endif
+}
+
+bool manifestHardError(const std::string &err)
+{
+    return err == "signature_missing" || err == "signature_bad" ||
+           err == "signature_invalid" || err == "signature_key" ||
+           err == "signature_unsupported" || err == "signature_no_key" ||
+           err == "manifest_bad" || err == "manifest_rollback" ||
+           err == "manifest_conflict";
+}
+
+bool transientManifestError(const char *err)
+{
+    if (!err) return false;
+    return !strcmp(err, "net_timeout") || !strcmp(err, "net_connect") ||
+           !strcmp(err, "net_dns") || !strcmp(err, "net_reset") ||
+           !strcmp(err, "proxy_dns") || !strcmp(err, "proxy_connect") ||
+           !strcmp(err, "proxy_auth") || !strcmp(err, "net_other");
+}
+
+/* Fetch + verify + parse one source. A manifest and its signature must come
+ * from the same source and are never mixed. */
+bool fetchAndCheckManifest(const ManifestSource &src, ManifestCheck &out)
+{
+    std::string json, sig;
+    const char *e = nullptr;
+    if (!fetchManifestPart(src, false, json, &e)) {
+        out.err = (e && !strcmp(e, "not_found")) ? "manifest_missing"
+                                                 : (e ? e : "manifest_missing");
+        out.log = std::string(src.name) + ":manifest=" + out.err + "[" +
+                  t_httpLog + "]; ";
+        return false;
+    }
+    if (!fetchManifestPart(src, true, sig, &e)) {
+        out.err = (e && !strcmp(e, "not_found")) ? "signature_missing"
+                                                 : (e ? e : "signature_missing");
+        out.log = std::string(src.name) + ":signature=" + out.err + "[" +
+                  t_httpLog + "]; ";
+        return false;
+    }
+    if (!updateSignatureVerify(json, sig, &e)) {
+        out.err = e ? e : "signature_invalid";
+        out.log = std::string(src.name) + ":verify=" + out.err + "[" +
+                  t_httpLog + "]; ";
+        return false;
+    }
+    UpdateManifest m;
+    std::string why;
+    if (!updateManifestParse(json, m, why)) {
+        out.err = "manifest_bad";
+        out.log = std::string(src.name) + ":parse=" + why + "[" + t_httpLog +
+                  "]; ";
+        return false;
+    }
+    const std::string seen = seenVersion();
+    if (!seen.empty() && updateVersionGreater(seen, m.version)) {
+        out.err = "manifest_rollback";
+        out.log = std::string(src.name) + ":rollback(seen=" + seen + "); ";
+        return false;
+    }
+    out.ok = true;
+    out.manifest = std::move(m);
+    out.source = src.name;
+    out.json = std::move(json);
+    out.sig = std::move(sig);
+    out.log = std::string(src.name) + ":ok; ";
+    return true;
+}
+
+bool sameManifestAsset(const UpdateManifest &a, const UpdateManifest &b,
+                       const std::string &platform)
+{
+    UpdateManifestAsset aa, bb;
+    const bool ha = !platform.empty() && updateManifestAsset(a, platform, aa);
+    const bool hb = !platform.empty() && updateManifestAsset(b, platform, bb);
+    if (ha != hb) return false;
+    if (!ha) return true;
+    return aa.sha256 == bb.sha256 && aa.size == bb.size && aa.urls == bb.urls;
+}
+
+/* Try GitHub then the official site. A valid manifest from either is enough;
+ * two valid manifests must agree on the running platform. Failure returns an
+ * error token with security errors taking precedence over network errors. */
+bool checkManifestSources(ManifestCheck &best, std::string &err)
+{
+    ManifestCheck hits[2];
+    int n = 0;
+    std::string log, hard_err, net_err;
+    for (const ManifestSource &src : kManifestSources) {
+        ManifestCheck r;
+        if (fetchAndCheckManifest(src, r)) {
+            if (n < 2) hits[n++] = std::move(r);
+        } else {
+            if (manifestHardError(r.err)) {
+                if (hard_err.empty()) hard_err = r.err;
+            } else if (net_err.empty()) {
+                net_err = r.err;
+            }
+            log += r.log;
+        }
+    }
+    if (n > 0) {
+        const std::string hit_logs =
+            hits[0].log + (n == 2 ? hits[1].log : std::string());
+        best = std::move(hits[0]);
+        if (n == 2) {
+            const UpdateManifest &a = hits[0].manifest;
+            const UpdateManifest &b = hits[1].manifest;
+            if (updateVersionGreater(b.version, a.version))
+                best = std::move(hits[1]);
+            else if (updateVersionGreater(a.version, b.version))
+                best = std::move(hits[0]);
+            else {
+                const std::string pk = manifestPlatformKey();
+                UpdateManifestAsset aa, bb;
+                const bool ha = !pk.empty() && updateManifestAsset(a, pk, aa);
+                const bool hb = !pk.empty() && updateManifestAsset(b, pk, bb);
+                if (ha && hb && !sameManifestAsset(a, b, pk)) {
+                    err = "manifest_conflict";
+                    t_httpLog = log + "conflict; ";
+                    return false;
+                }
+                /* Same version: prefer the copy that names this platform. */
+                best = (!ha && hb) ? std::move(hits[1]) : std::move(hits[0]);
+            }
+        }
+        /* Collect both source logs for diagnostics. */
+        best.log = log + hit_logs;
+        err.clear();
+        t_httpLog = best.log;
+        return true;
+    }
+    err = !hard_err.empty() ? hard_err : (!net_err.empty() ? net_err
+                                                           : "manifest_missing");
+    t_httpLog = log;
+    return false;
+}
+
+void finishManifestAvailable(const ManifestCheck &r, bool stale, const char *err)
+{
+    const UpdateManifest &m = r.manifest;
+    UpdateInfo extra;
+    extra.from_manifest = true;
+    extra.manifest_seen = m.version;
+    extra.required = !m.min_supported.empty() &&
+                     updateVersionGreater(m.min_supported, MIVARA_VERSION);
+    extra.notes = m.notes;
+
+    UpdateManifestAsset asset;
+    const std::string platform = manifestPlatformKey();
+    const bool have = !platform.empty() &&
+                      updateManifestAsset(m, platform, asset);
+    extra.installable = have;
+    if (have) {
+        extra.asset_urls = asset.urls;
+        extra.asset_sha256 = asset.sha256;
+        extra.asset_size = asset.size;
+    }
+
+    setSeenVersionIfHigher(m.version);
+    setSource(r.source);
+    const std::string detail = stale
+        ? (err ? err : "manifest_bad")
+        : (have ? std::string() : std::string("no_arch_asset"));
+    finishState(UpdateState::Available, detail, false, m.tag, "", "", stale,
+                &extra);
+}
+
+void finishManifestUpToDate(const ManifestCheck &r)
+{
+    UpdateInfo extra;
+    extra.from_manifest = true;
+    extra.manifest_seen = r.manifest.version;
+    extra.notes = r.manifest.notes;
+    setSeenVersionIfHigher(r.manifest.version);
+    setSource(r.source);
+    finishState(UpdateState::UpToDate, "", false, "", "", "", false, &extra);
+}
+
+/* ── signed-manifest cache (best effort) ───────────────────────────────────
+ * The raw bytes and signature are stored in the updater's private directory
+ * and re-verified on load, so a local tamper cannot turn into a trusted
+ * asset. The cache is what keeps the phase-1 "stale release remains
+ * downloadable" behavior without trusting tag-derived URLs. */
+
+#ifdef _WIN32
+bool writeCacheFileW(const std::wstring &path, const std::string &data)
+{
+    const std::wstring tmp = path + L".tmp";
+    HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD wrote = 0;
+    const bool ok = WriteFile(f, data.data(), (DWORD)data.size(), &wrote,
+                              nullptr) && wrote == (DWORD)data.size();
+    FlushFileBuffers(f);
+    CloseHandle(f);
+    if (!ok) { DeleteFileW(tmp.c_str()); return false; }
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return lockDownPath(path);
+}
+
+bool readCacheFileW(const std::wstring &path, std::string &out, size_t max)
+{
+    const DWORD attr = GetFileAttributesW(path.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) ||
+        (attr & FILE_ATTRIBUTE_REPARSE_POINT))
+        return false;
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                           nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(f, &sz) || sz.QuadPart <= 0 ||
+        sz.QuadPart > (LONGLONG)max) {
+        CloseHandle(f);
+        return false;
+    }
+    out.resize((size_t)sz.QuadPart);
+    DWORD got = 0;
+    const bool ok = ReadFile(f, &out[0], (DWORD)out.size(), &got, nullptr) &&
+                    got == out.size();
+    CloseHandle(f);
+    return ok;
+}
+
+bool saveManifestCache(const std::string &json, const std::string &sig)
+{
+    std::wstring dir;
+    const char *e = nullptr;
+    if (!ensureUpdatesDir(dir, &e)) return false;
+    return writeCacheFileW(dir + L"\\latest.json", json) &&
+           writeCacheFileW(dir + L"\\latest.json.minisig", sig);
+}
+
+bool loadManifestCache(std::string &json, std::string &sig)
+{
+    std::wstring dir;
+    const char *e = nullptr;
+    if (!ensureUpdatesDir(dir, &e)) return false;
+    return readCacheFileW(dir + L"\\latest.json", json, kMaxManifest) &&
+           readCacheFileW(dir + L"\\latest.json.minisig", sig, kMaxSignature);
+}
+#elif defined(MIVARA_LINUX_UPDATER)
+bool saveManifestCache(const std::string &json, const std::string &sig)
+{
+    std::string dir;
+    const char *e = nullptr;
+    if (!ensureLinuxUpdatesDir(dir, &e)) return false;
+    auto put = [&](const char *name, const std::string &data, size_t max) {
+        if (data.empty() || data.size() > max) return false;
+        const std::string tmp = dir + "/.manifest-" +
+                                std::to_string((long)getpid()) + "-" + name;
+        const int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC |
+                                            O_NOFOLLOW, 0600);
+        if (fd < 0) return false;
+        size_t off = 0;
+        bool ok = true;
+        while (off < data.size()) {
+            const ssize_t w = write(fd, data.data() + off, data.size() - off);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                ok = false;
+                break;
+            }
+            off += (size_t)w;
+        }
+        if (close(fd) != 0) ok = false;
+        if (!ok) { unlink(tmp.c_str()); return false; }
+        if (rename(tmp.c_str(), (dir + "/" + name).c_str()) != 0) {
+            unlink(tmp.c_str());
+            return false;
+        }
+        return true;
+    };
+    return put(kManifestName, json, kMaxManifest) &&
+           put(kManifestSigName, sig, kMaxSignature);
+}
+
+bool loadManifestCache(std::string &json, std::string &sig)
+{
+    std::string dir;
+    const char *e = nullptr;
+    if (!ensureLinuxUpdatesDir(dir, &e)) return false;
+    auto get = [&](const char *name, std::string &out, size_t max) {
+        const std::string p = dir + "/" + name;
+        const int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) return false;
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+            (size_t)st.st_size > max) {
+            close(fd);
+            return false;
+        }
+        out.resize((size_t)st.st_size);
+        size_t off = 0;
+        while (off < out.size()) {
+            const ssize_t n = read(fd, &out[off], out.size() - off);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                close(fd);
+                return false;
+            }
+            if (n == 0) break;
+            off += (size_t)n;
+        }
+        close(fd);
+        return off == out.size();
+    };
+    return get(kManifestName, json, kMaxManifest) &&
+           get(kManifestSigName, sig, kMaxSignature);
+}
+#else
+bool saveManifestCache(const std::string &json, const std::string &sig)
+{
+    (void)json;
+    (void)sig;
+    return false;
+}
+bool loadManifestCache(std::string &json, std::string &sig)
+{
+    (void)json;
+    (void)sig;
+    return false;
+}
+#endif
+
+bool loadCachedManifest(ManifestCheck &out, std::string &err)
+{
+    std::string json, sig;
+    if (!loadManifestCache(json, sig)) { err = "manifest_missing"; return false; }
+    const char *e = nullptr;
+    if (!updateSignatureVerify(json, sig, &e)) {
+        err = e ? e : "signature_invalid";
+        return false;
+    }
+    UpdateManifest m;
+    std::string why;
+    if (!updateManifestParse(json, m, why)) { err = "manifest_bad"; return false; }
+    const std::string seen = seenVersion();
+    if (!seen.empty() && updateVersionGreater(seen, m.version)) {
+        err = "manifest_rollback";
+        return false;
+    }
+    out.ok = true;
+    out.manifest = std::move(m);
+    out.source = "cache";
+    out.json = std::move(json);
+    out.sig = std::move(sig);
+    out.log = "cache:ok; ";
+    return true;
+}
 
 /* ── worker bodies ───────────────────────────────────────────────────────── */
 /* One retry, only for errors that are demonstrably transient: measured on this
@@ -1838,18 +2327,18 @@ bool transientNetError(const char *err)
 
 void workerCheck()
 {
-    using Clock = std::chrono::steady_clock;
-    const Clock::time_point started = Clock::now();
     t_httpLog.clear();
-
-    std::string tag;
-    const char *err = nullptr;
+    ManifestCheck best;
+    std::string err;
     bool ok = false;
     for (int attempt = 0; attempt < 2; attempt++) {
-        if (s_abort) { finishState(UpdateState::Failed, "aborted", false, ""); return; }
-        err = nullptr;
-        ok = checkLatest(tag, &err);
-        if (ok || !transientNetError(err)) break;
+        if (s_abort) {
+            finishState(UpdateState::Failed, "aborted", false, "");
+            return;
+        }
+        err.clear();
+        ok = checkManifestSources(best, err);
+        if (ok || !transientManifestError(err.c_str())) break;
         if (attempt == 0) {
 #ifdef _WIN32
             Sleep(500);
@@ -1858,65 +2347,62 @@ void workerCheck()
 #endif
         }
     }
-#ifdef _WIN32
-    const long long githubMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-        Clock::now() - started).count();
-    const bool githubSlow = ok && githubMs > kSlowCheckMs;
-#else
-    (void)started;
-    const bool githubSlow = false;
-#endif
 
-    /* GitHub unreachable, or too slow to be worth a download: ask the
-     * official site. Pick the newer of the two when both answered; prefer the
-     * site when the versions are equal but GitHub was slow. */
-    bool siteOk = false;
-    std::string siteVersion;
-#ifdef _WIN32
-    const char *siteErr = nullptr;
-    siteOk = (!ok || githubSlow) && siteCheck(siteVersion, &siteErr);
-#else
-    (void)siteVersion;
-#endif
-
-    if (siteOk) {
-        bool useSite = !ok;
-        if (ok) {
-            const bool siteNewer = updateVersionGreater(siteVersion, tag);
-            const bool equal = !siteNewer && !updateVersionGreater(tag, siteVersion);
-            useSite = siteNewer || (equal && githubSlow);
-        }
-        if (useSite) {
-            tag = siteVersion;
-            ok = true;
-            setSource("site");
-        } else {
-            setSource("github");
-        }
-    } else {
-        setSource("github");
-    }
-
-    if (!ok) {
-        /* A failed refresh must not hide a newer release we already know
-         * about: report it as Available+stale so the UI can keep offering
-         * the download (same tag, hash still verified). */
-        const std::string cached = cachedTag();
-        if (!cached.empty() && updateVersionGreater(cached, MIVARA_VERSION)) {
-            t_httpLog += "; using cached release " + cached;
-            finishState(UpdateState::Available, err ? err : "internal", false,
-                        cached, "", "", true);
-        } else {
-            finishState(UpdateState::Failed, err ? err : "internal", false, "");
-        }
+    if (ok) {
+        const bool newer =
+            updateVersionGreater(best.manifest.version, MIVARA_VERSION);
+        setCachedTag(newer ? best.manifest.tag : std::string());
+        /* Keep the verified bytes so a later refresh failure can still offer
+         * this release without trusting tag-derived metadata. */
+        saveManifestCache(best.json, best.sig);
+        t_httpLog = best.log;
+        if (newer)
+            finishManifestAvailable(best, false, nullptr);
+        else
+            finishManifestUpToDate(best);
         return;
     }
-    const bool newer = updateVersionGreater(tag, MIVARA_VERSION);
-    setCachedTag(newer ? tag : std::string());
-    if (newer)
-        finishState(UpdateState::Available, "", false, tag);
+
+    if (s_abort) {
+        finishState(UpdateState::Failed, "aborted", false, "");
+        return;
+    }
+
+    const std::string manifest_log = t_httpLog;
+
+    /* Last known good manifest: re-verified from the private cache. */
+    ManifestCheck cached;
+    std::string cache_err;
+    if (loadCachedManifest(cached, cache_err) &&
+        updateVersionGreater(cached.manifest.version, MIVARA_VERSION)) {
+        t_httpLog = manifest_log + " cache:ok; source_error=" + err;
+        finishManifestAvailable(cached, true, err.c_str());
+        return;
+    }
+
+    /* A tag from an earlier check has no signed asset metadata: display it
+     * as stale, but 打开下载页 is the only action. */
+    const std::string tag_only = cachedTag();
+    const std::string seen = seenVersion();
+    if (!tag_only.empty() && updateVersionGreater(tag_only, MIVARA_VERSION) &&
+        (seen.empty() || !updateVersionGreater(seen, tag_only))) {
+        t_httpLog = manifest_log + " cache=tag-only " + tag_only;
+        finishState(UpdateState::Available, err, false, tag_only, "", "", true);
+        return;
+    }
+
+    /* The legacy 302 check is a diagnostic only: it can tell the user a newer
+     * release exists, but it never authorizes an in-app install. */
+    std::string legacy_tag;
+    const char *legacy_err = nullptr;
+    const bool legacy_ok = checkLatest(legacy_tag, &legacy_err);
+    t_httpLog = manifest_log + "; legacy=" +
+                (legacy_ok ? legacy_tag : (legacy_err ? legacy_err : "?"));
+    if (legacy_ok && updateVersionGreater(legacy_tag, MIVARA_VERSION))
+        finishState(UpdateState::Failed, "manifest_unverified", false,
+                    legacy_tag);
     else
-        finishState(UpdateState::UpToDate, "", false, "");
+        finishState(UpdateState::Failed, err, false, "");
 }
 
 #ifdef _WIN32
@@ -1947,6 +2433,61 @@ void workerDownload(std::string tag)
     }
 
     const std::wstring fileW = dir + L"\\Mivara-Setup-" + u82w(stripV(tag)) + L".exe";
+
+    /* Signed-manifest path: the URL/hash/size come from the verified
+     * manifest, never from tag guessing or a same-origin sums file. */
+    const UpdateInfo ui = updateGetInfo();
+    if (ui.from_manifest) {
+        if (!ui.installable || ui.asset_urls.empty() ||
+            !isHex64(ui.asset_sha256) || ui.asset_size <= 0) {
+            finishState(UpdateState::Failed, "no_arch_asset", true, tag);
+            return;
+        }
+        std::string lastErr = "net_other";
+        std::string mismatchErr;
+        std::string dl_log;
+        for (const std::string &url : ui.asset_urls) {
+            if (s_abort) {
+                finishState(UpdateState::Failed, "aborted", true, tag);
+                return;
+            }
+            std::string host, path;
+            if (!splitHttpsUrl(url, host, path)) {
+                lastErr = "bad_response";
+                dl_log += "url=" + logUrl(url) + " err=bad_url; ";
+                continue;
+            }
+            std::string sha;
+            long long got = 0;
+            const char *e = nullptr;
+            const bool dl = fetchAssetToFileFrom(u82w(host), updateHostAllowed,
+                                                 path, fileW, sha, got, &e);
+            dl_log += "url=" + logUrl(url) + " err=" +
+                      (dl ? "ok" : (e ? e : "?")) + "; ";
+            if (dl && got == ui.asset_size &&
+                lower(sha) == lower(ui.asset_sha256)) {
+                t_httpLog = dl_log;
+                finishState(UpdateState::Downloaded, "", true, tag,
+                            w2u8(fileW), lower(ui.asset_sha256));
+                return;
+            }
+            if (dl) {
+                if (mismatchErr.empty())
+                    mismatchErr = (got != ui.asset_size) ? "size_mismatch"
+                                                         : "hash_mismatch";
+            } else if (e) {
+                lastErr = e;
+                if (!strcmp(e, "file_io") || !strcmp(e, "too_big")) break;
+            }
+            DeleteFileW(fileW.c_str());
+        }
+        DeleteFileW(fileW.c_str());
+        t_httpLog = dl_log;
+        finishState(UpdateState::Failed,
+                    !mismatchErr.empty() ? mismatchErr : lastErr, true, tag);
+        return;
+    }
+
     const bool siteFirst = (currentSource() == "site");
     std::string lastErr = "internal";
 
@@ -2027,6 +2568,57 @@ void workerDownload(std::string tag)
     }
 
     const std::string assetName = linuxAssetName();
+
+    /* Signed-manifest path: URL/hash/size come from the verified manifest. */
+    const UpdateInfo ui = updateGetInfo();
+    if (ui.from_manifest) {
+        if (!ui.installable || ui.asset_urls.empty() ||
+            !isHex64(ui.asset_sha256) || ui.asset_size <= 0) {
+            finishState(UpdateState::Failed, "no_arch_asset", true, tag);
+            return;
+        }
+        const std::string file = dir + "/" + assetName;
+        std::string lastErr = "net_other";
+        std::string mismatchErr;
+        std::string dl_log;
+        for (const std::string &url : ui.asset_urls) {
+            if (s_abort) {
+                finishState(UpdateState::Available, "cancelled", true, tag);
+                return;
+            }
+            std::string sha;
+            long long got = 0;
+            const char *e = nullptr;
+            dl_log += "url=" + logUrl(url) + " ";
+            const bool dl = fetchLinuxAssetToFile(url, file, sha, got, &e);
+            dl_log += t_httpLog + "; ";
+            if (dl && got == ui.asset_size &&
+                lower(sha) == lower(ui.asset_sha256)) {
+                t_httpLog = dl_log;
+                finishState(UpdateState::Downloaded, "", true, tag, file,
+                            lower(ui.asset_sha256));
+                return;
+            }
+            if (dl) {
+                if (mismatchErr.empty())
+                    mismatchErr = (got != ui.asset_size) ? "size_mismatch"
+                                                         : "hash_mismatch";
+            } else if (e) {
+                lastErr = e;
+                if (!strcmp(e, "file_io") || !strcmp(e, "too_big")) break;
+            }
+            unlink(file.c_str());
+        }
+        unlink(file.c_str());
+        t_httpLog = dl_log;
+        if (s_abort)
+            finishState(UpdateState::Available, "cancelled", true, tag);
+        else
+            finishState(UpdateState::Failed,
+                        !mismatchErr.empty() ? mismatchErr : lastErr, true, tag);
+        return;
+    }
+
     const std::string sumsUrl = linuxDownloadUrl(tag, kLinuxSumsName);
     const std::string assetUrl = linuxDownloadUrl(tag, assetName);
 
@@ -2110,6 +2702,7 @@ bool startWorker(bool download, const std::string &tag,
     s_launched = false;
     {
         std::lock_guard<std::mutex> lk(s_mtx);
+        const UpdateInfo prev = s_info;
         s_info = UpdateInfo{};
         s_info.state = download ? UpdateState::Downloading : UpdateState::Checking;
         s_info.is_download = download;
@@ -2119,6 +2712,33 @@ bool startWorker(bool download, const std::string &tag,
          * GitHub and may switch. */
         s_source = download ? (source.empty() ? "github" : source) : "github";
         s_info.source = s_source;
+        if (download) {
+            s_dl_urls = prev.asset_urls;
+            s_dl_sha = prev.asset_sha256;
+            s_dl_size = prev.asset_size;
+            s_dl_from_manifest = prev.from_manifest;
+            s_dl_installable = prev.installable;
+            s_dl_required = prev.required;
+            s_dl_notes = prev.notes;
+            s_dl_seen = prev.manifest_seen;
+            s_info.from_manifest = s_dl_from_manifest;
+            s_info.installable = s_dl_installable;
+            s_info.required = s_dl_required;
+            s_info.asset_urls = s_dl_urls;
+            s_info.asset_sha256 = s_dl_sha;
+            s_info.asset_size = s_dl_size;
+            s_info.notes = s_dl_notes;
+            s_info.manifest_seen = s_dl_seen;
+        } else {
+            s_dl_urls.clear();
+            s_dl_sha.clear();
+            s_dl_size = 0;
+            s_dl_from_manifest = false;
+            s_dl_installable = false;
+            s_dl_required = false;
+            s_dl_notes.clear();
+            s_dl_seen.clear();
+        }
     }
     try {
         s_worker.th = std::thread(threadMain, download, tag);
@@ -2129,6 +2749,18 @@ bool startWorker(bool download, const std::string &tag,
             s_info.state = UpdateState::Failed;
             s_info.is_download = download;
             s_info.detail = "internal";
+            if (download) {
+                s_info.remote_tag = tag;
+                s_info.version = stripV(tag);
+                s_info.from_manifest = s_dl_from_manifest;
+                s_info.installable = s_dl_installable;
+                s_info.required = s_dl_required;
+                s_info.asset_urls = s_dl_urls;
+                s_info.asset_sha256 = s_dl_sha;
+                s_info.asset_size = s_dl_size;
+                s_info.notes = s_dl_notes;
+                s_info.manifest_seen = s_dl_seen;
+            }
         }
         s_running = false;
         s_done = true;   /* still deliver the failure through updateTake() */
@@ -2169,6 +2801,17 @@ std::string updateErrorText(const std::string &detail)
     if (detail == "http_429")       return "请求过于频繁（429）";
     if (detail == "http_4xx")       return "服务器返回错误（4xx）";
     if (detail == "http_5xx")       return "服务器暂时不可用（5xx）";
+    if (detail == "manifest_missing") return "未找到更新清单（请打开下载页）";
+    if (detail == "manifest_bad")   return "更新清单格式异常";
+    if (detail == "manifest_unverified") return "无法验证更新信息（请打开下载页）";
+    if (detail == "manifest_rollback") return "更新清单版本回退（已拒绝）";
+    if (detail == "manifest_conflict") return "两个更新源的清单不一致（已拒绝）";
+    if (detail == "signature_missing") return "未找到更新签名";
+    if (detail == "signature_bad")  return "更新签名格式异常";
+    if (detail == "signature_invalid") return "更新签名校验失败";
+    if (detail == "signature_key")  return "更新签名密钥不匹配";
+    if (detail == "signature_unsupported") return "更新签名算法不支持";
+    if (detail == "signature_no_key") return "未配置更新签名公钥";
     if (detail == "bad_response")   return "服务器响应异常";
     if (detail == "bad_version")    return "版本号格式异常";
     if (detail == "not_found")      return "下载地址不存在（请用浏览器下载）";
@@ -2198,6 +2841,14 @@ void updateSetCachedResult(const std::string &tag)
     setCachedTag(tag);
 }
 
+void updateSetSeenVersion(const std::string &version)
+{
+    const std::string v = stripV(version);
+    std::lock_guard<std::mutex> lk(s_mtx);
+    s_seenVersion = (updateVersionValid(v) && validTagChars(v))
+                        ? v : std::string();
+}
+
 bool updateCheckStart()
 {
     return startWorker(false, std::string());
@@ -2211,6 +2862,9 @@ bool updateDownloadStart()
      * restarts the download for the same tag instead of forcing a re-check. */
     const bool retry = (ui.state == UpdateState::Failed && ui.is_download);
     if (ui.state != UpdateState::Available && !retry) return false;
+    /* Only a verified manifest asset (or a preserved download retry) may be
+     * downloaded. A legacy tag with no signed metadata is display-only. */
+    if (!ui.installable) return false;
     if (!validTagChars(ui.remote_tag)) return false;
     return startWorker(true, ui.remote_tag, ui.source);
 #else
@@ -2430,6 +3084,12 @@ bool updateVersionGreater(const std::string &remote_tag, const std::string &curr
     return cmpVersion(stripV(remote_tag), current) > 0;
 }
 
+bool updateVersionValid(const std::string &version)
+{
+    int parts[4], n = 0;
+    return parseVersion(stripV(version), parts, n);
+}
+
 bool updateParseSha256Sums(const std::string &text, const std::string &filename,
                            std::string &hex_out)
 {
@@ -2572,6 +3232,55 @@ int main(int argc, char **argv)
         expect(!strcmp(mapHttpStatus(429), "http_429"), "http 429 token");
         expect(!strcmp(mapHttpStatus(503), "http_5xx"), "http 5xx token");
         expect(!strcmp(mapHttpStatus(418), "http_4xx"), "http 4xx token");
+        expect(updateUrlAllowed("https://mivara.link/downloads/latest.json"),
+               "manifest site url allowed");
+        const std::string manifest =
+            "{\"schema\":1,\"version\":\"0.13.0\",\"tag\":\"v0.13.0\","
+            "\"min_supported\":\"0.11.0\","
+            "\"platforms\":{\"linux-x86_64\":{"
+            "\"urls\":[\"https://github.com/x/y\"],"
+            "\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+            "\"size\":123}}}";
+        UpdateManifest mm;
+        std::string why;
+        expect(updateManifestParse(manifest, mm, why) && mm.version == "0.13.0" &&
+                   mm.platforms.size() == 1,
+               "manifest valid");
+        expect(!updateManifestParse("{}", mm, why), "manifest empty");
+        expect(!updateManifestParse("{\"schema\":1,\"schema\":1}", mm, why),
+               "manifest duplicate key");
+        expect(!updateManifestParse(
+                   "{\"schema\":1,\"version\":\"0.13.0\",\"tag\":\"v0.13.0\","
+                   "\"platforms\":{\"x\":{\"urls\":[\"http://github.com/x\"],"
+                   "\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+                   "\"size\":1}}}",
+                   mm, why),
+               "manifest http url");
+        expect(!updateManifestParse(
+                   "{\"schema\":1,\"version\":\"0.13.0\",\"tag\":\"v0.13.0\","
+                   "\"platforms\":{\"x\":{\"urls\":[\"https://evil.com/x\"],"
+                   "\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+                   "\"size\":1}}}",
+                   mm, why),
+               "manifest foreign host");
+        expect(!updateManifestParse(
+                   "{\"schema\":1,\"version\":\"0.13.0\",\"tag\":\"v0.13.0\","
+                   "\"platforms\":{\"x\":{\"urls\":[\"https://github.com/x\"],"
+                   "\"sha256\":\"abc\",\"size\":1}}}",
+                   mm, why),
+               "manifest bad hash");
+        expect(!updateManifestParse(manifest + "x", mm, why), "manifest trailing");
+        {
+            std::string badmin = manifest;
+            const std::string from = "\"min_supported\":\"0.11.0\"";
+            const size_t p = badmin.find(from);
+            expect(p != std::string::npos, "manifest min fixture");
+            if (p != std::string::npos) {
+                badmin.replace(p, from.size(), "\"min_supported\":\"0.14.0\"");
+                expect(!updateManifestParse(badmin, mm, why),
+                       "manifest min > version");
+            }
+        }
 #endif
         std::string sv;
         expect(updateParseSiteManifest("version=0.12.5\n", sv) && sv == "0.12.5", "site manifest version");
@@ -2599,6 +3308,53 @@ int main(int argc, char **argv)
         if (argc > 2) updateSetProxy(argv[2]);
         updateCheckStart();
         return waitForCheckResult();
+    }
+    if (mode == "cache" && argc > 3) {
+        auto read = [](const char *path, std::string &out, size_t max) {
+            std::ifstream f(path, std::ios::binary);
+            if (!f) return false;
+            out.assign(std::istreambuf_iterator<char>(f),
+                       std::istreambuf_iterator<char>());
+            return f.good() && out.size() <= max;
+        };
+        std::string json, sig;
+        if (!read(argv[2], json, kMaxManifest) ||
+            !read(argv[3], sig, kMaxSignature)) {
+            std::printf("cannot read %s / %s\n", argv[2], argv[3]);
+            return 2;
+        }
+        const bool saved = saveManifestCache(json, sig);
+        std::printf("cache saved=%d\n", (int)saved);
+        return saved ? 0 : 1;
+    }
+    if (mode == "manifest" && argc > 3) {
+        auto read = [](const char *path, std::string &out, size_t max) {
+            std::ifstream f(path, std::ios::binary);
+            if (!f) return false;
+            out.assign(std::istreambuf_iterator<char>(f),
+                       std::istreambuf_iterator<char>());
+            return f.good() && out.size() <= max;
+        };
+        std::string json, sig;
+        if (!read(argv[2], json, kMaxManifest) ||
+            !read(argv[3], sig, kMaxSignature)) {
+            std::printf("cannot read %s / %s\n", argv[2], argv[3]);
+            return 2;
+        }
+        const char *err = nullptr;
+        const bool verified = updateSignatureVerify(json, sig, &err);
+        UpdateManifest m;
+        std::string why;
+        const bool parsed = updateManifestParse(json, m, why);
+        std::printf("verify=%d err=%s parse=%d why=%s version=%s tag=%s platforms=%zu\n",
+                    (int)verified, err ? err : "-", (int)parsed, why.c_str(),
+                    m.version.c_str(), m.tag.c_str(), m.platforms.size());
+        UpdateManifestAsset a;
+        const std::string pk = manifestPlatformKey();
+        if (parsed && !pk.empty() && updateManifestAsset(m, pk, a))
+            std::printf("asset[%s] urls=%zu sha=%s size=%lld\n", pk.c_str(),
+                        a.urls.size(), a.sha256.c_str(), a.size);
+        return verified && parsed ? 0 : 1;
     }
     if (mode == "stale" && argc > 2) {
         /* `stale <cached-tag> [proxy]`: seed the display cache and force a
@@ -2740,6 +3496,7 @@ int main(int argc, char **argv)
         return 0;
     }
     std::printf("usage: %s unit|check [proxy]|stale <cached> [proxy]|"
+                "manifest <json> <sig>|cache <json> <sig>|"
                 "download <tag> [asset]|helper deb|tar|hash <file>\n",
                 argv[0]);
     return 2;
