@@ -1180,13 +1180,15 @@ static void showLegacyPeerError()
  * QUERY THIS RECEIVER'S DISPLAY SIZE
  *
  * The handshake workers answer the zero-dimension probe from dispCacheGet(),
- * so the cache must stay fresh while the receiver is idle. On Linux, read
- * XRandR's live state: SDL caches SDL_GetCurrentDisplayMode() until the video
- * subsystem is re-initialised, so a long-lived SDL cannot see a hot-plug or
- * mode change — but re-initialising SDL once per second churned the NVIDIA
- * GLX driver and crashed it after ~20 h idle on Jetson (SIGSEGV inside
- * libnvidia-glcore). Windows and macOS keep the SDL probe: the per-monitor
- * DPI hint is required there and no repeat-init crash has been observed.
+ * so the cache must stay fresh while the receiver is idle. SDL caches
+ * SDL_GetCurrentDisplayMode() until the video subsystem is re-initialised, so
+ * a long-lived SDL cannot see a hot-plug or mode change — but re-initialising
+ * SDL once per second churned the NVIDIA GLX driver and crashed it after
+ * ~20 h idle on Jetson (SIGSEGV inside libnvidia-glcore). Linux therefore
+ * reads XRandR and Windows reads the primary display's DEVMODE; both read
+ * live state and initialise no driver. macOS keeps the SDL probe: the
+ * per-monitor DPI hint is required there and no repeat-init crash has been
+ * observed.
  * ══════════════════════════════════════════════════════════════════════════ */
 #ifdef __linux__
 /* Prefer the primary output's CRTC, matching SDL's display 0. Fall back to
@@ -1277,26 +1279,118 @@ static bool x11DisplaySize(int &out_w, int &out_h)
 }
 #endif
 
+#ifdef _WIN32
+/* Find the primary monitor's GDI device name, matching SDL display 0 (SDL
+ * adds the primary display first). GetMonitorInfo's rect is DPI-virtualised
+ * for an unaware process, but MONITORINFOF_PRIMARY and szDevice are not. */
+struct PrimaryDisplayName
+{
+    char device[CCHDEVICENAME] = {};
+    bool found = false;
+};
+
+static BOOL CALLBACK primaryDisplayProc(HMONITOR hmon, HDC, LPRECT, LPARAM lp)
+{
+    auto *out = (PrimaryDisplayName *)lp;
+    MONITORINFOEXA mi = {};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoA(hmon, (MONITORINFO *)&mi) &&
+        (mi.dwFlags & MONITORINFOF_PRIMARY)) {
+        std::memcpy(out->device, mi.szDevice, CCHDEVICENAME);
+        out->found = true;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* GetProcAddress returns the generic FARPROC; memcpy into the typed pointer
+ * avoids the -Wcast-function-type noise a direct cast triggers. */
+template <typename Fn>
+static Fn loadUser32Proc(const char *name)
+{
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (!user32) return nullptr;
+    FARPROC raw = GetProcAddress(user32, name);
+    Fn fn = nullptr;
+    static_assert(sizeof(fn) == sizeof(raw), "function pointer size");
+    std::memcpy(&fn, &raw, sizeof(fn));
+    return fn;
+}
+
+/* Declare per-monitor v2 DPI awareness once at start-up. The old SDL probe
+ * did this implicitly (SDL_Init applied SDL_HINT_WINDOWS_DPI_AWARENESS); the
+ * native probe never initialises SDL, so do it explicitly. Besides the
+ * session window, the 8081 approval MessageBox must not be OS-scaled at
+ * non-100 % scaling. Resolved dynamically so old SDK headers are not a build
+ * dependency (same pattern as kvm.cpp/drop.cpp). */
+static void declareDpiAwareness()
+{
+    SDL_SetHint(SDL_HINT_WINDOWS_DPI_AWARENESS, "permonitorv2");
+    typedef BOOL (WINAPI *SetCtxFn)(void *);
+    auto set_ctx = loadUser32Proc<SetCtxFn>("SetProcessDpiAwarenessContext");
+    /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 == -4. A failed call means
+     * a manifest or an Explorer compatibility override already fixed the
+     * process awareness; leave it alone. */
+    if (set_ctx && set_ctx((void *)(intptr_t)-4)) return;
+    typedef BOOL (WINAPI *SetAwareFn)(void);
+    auto set_aware = loadUser32Proc<SetAwareFn>("SetProcessDPIAware");
+    if (set_aware) set_aware();
+}
+
+/* DEVMODE's dmPelsWidth/dmPelsHeight are the one pair of display dimensions
+ * Windows does NOT DPI-virtualise (SDL relies on this too), so this probe
+ * needs no DPI awareness. The session window and the approval prompt still
+ * do; main() calls declareDpiAwareness() before any thread starts. */
+static bool win32DisplaySize(int &out_w, int &out_h)
+{
+    PrimaryDisplayName primary;
+    EnumDisplayMonitors(nullptr, nullptr, primaryDisplayProc,
+                        (LPARAM)&primary);
+
+    DEVMODEA dm = {};
+    dm.dmSize = sizeof(dm);
+    BOOL ok = FALSE;
+    if (primary.found)
+        ok = EnumDisplaySettingsExA(primary.device, ENUM_CURRENT_SETTINGS,
+                                    &dm, 0);
+    /* A session with no primary monitor (RDP/headless) still has a current
+     * display; NULL means the current display device. */
+    if (!ok)
+        ok = EnumDisplaySettingsA(nullptr, ENUM_CURRENT_SETTINGS, &dm);
+    if (!ok || dm.dmPelsWidth == 0 || dm.dmPelsHeight == 0) return false;
+
+    int w = (int)dm.dmPelsWidth;
+    int h = (int)dm.dmPelsHeight;
+    /* Mode dimensions are always unrotated; apply the orientation so a
+     * portrait display reports its visible pixel size, like XRandR above. */
+    if (dm.dmDisplayOrientation == DMDO_90 ||
+        dm.dmDisplayOrientation == DMDO_270)
+        std::swap(w, h);
+    out_w = w;
+    out_h = h;
+    return true;
+}
+#endif
+
 static void queryMyDisplaySize()
 {
-#ifdef __linux__
+#if defined(__linux__)
     int w = 0, h = 0;
     if (x11DisplaySize(w, h)) {
         MY_DISPLAY_WIDTH = w;
         MY_DISPLAY_HEIGHT = h;
         dispCacheSet(w, h);
     }
+#elif defined(_WIN32)
+    int w = 0, h = 0;
+    if (win32DisplaySize(w, h)) {
+        MY_DISPLAY_WIDTH = w;
+        MY_DISPLAY_HEIGHT = h;
+        dispCacheSet(w, h);
+    }
 #else
-    /* Ask SDL for physical pixels. Without this the process stays DPI
-     * virtualised (the receiver has no dpiAware manifest), so at 150 %
-     * scaling SDL_GetCurrentDisplayMode reports 1280x720 for a 1920x1080
-     * panel. The sender would then match the virtual display to the wrong
-     * size and the stream would be upscaled. The hint must be set before
-     * SDL_Init; queryMyDisplaySize() is the first SDL call in the process. */
-#ifdef _WIN32
-    SDL_SetHint(SDL_HINT_WINDOWS_DPI_AWARENESS, "permonitorv2");
-#endif
-    /* Temporarily init SDL just to get display bounds */
+    /* macOS: ask SDL for physical pixels. SDL is initialised only for the
+     * query and torn down again; the receiver has no DPI manifest there. */
     if (SDL_Init(SDL_INIT_VIDEO) < 0)
         return;
     SDL_DisplayMode dm = {};
@@ -2688,6 +2782,12 @@ int main(int argc, char* argv[])
     if (hOut != INVALID_HANDLE_VALUE && GetConsoleMode(hOut, &conMode))
         SetConsoleMode(hOut, conMode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
     SetConsoleOutputCP(65001);
+    /* The receiver has no dpiAware manifest. Without this the session window
+     * and the 8081 approval prompt are created against a virtualised desktop
+     * (a 1920x1080 panel reads as 1280x720 at 150 %), so the stream would be
+     * upscaled. The display-size probe itself does not need awareness
+     * (dmPels* are never virtualised). */
+    declareDpiAwareness();
 #else
     struct sigaction sa = {};
     sa.sa_handler = sigHandler;
@@ -2898,8 +2998,8 @@ int main(int argc, char* argv[])
             /* Keep the display-size cache honest while the receiver is idle:
              * a monitor change or dock replug must not leave the sender
              * sizing its virtual display from a stale cache. The platform
-             * query reads live state (XRandR on Linux; SDL on Windows/macOS);
-             * once per second is enough. */
+             * query reads live state (XRandR on Linux, DEVMODE on Windows,
+             * SDL on macOS); once per second is enough. */
             static int64_t last_disp = 0;
             const int64_t now = steadyMs();
             if (now - last_disp >= 1000) {
