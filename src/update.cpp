@@ -8,6 +8,13 @@
  *  - Windows and Linux download the package themselves; macOS (and POSIX
  *    builds on architectures without release artifacts) only checks and hands
  *    the release page to the desktop browser.
+ *  - Windows uses WinHTTP (with its automatic/system proxy). POSIX uses
+ *    libcurl in-process (no popen/PATH dependency); the proxy is the
+ *    config.ini `update_proxy` value when set, otherwise https_proxy /
+ *    HTTPS_PROXY / all_proxy / ALL_PROXY / http_proxy, with no_proxy honored.
+ *    TLS verification is never disabled, redirects are HTTPS-only and must
+ *    stay on the GitHub allow-list, and curl's error buffer is copied into
+ *    UpdateInfo::error_log for app.log.
  *  - Trust chain for the executed installer: HTTPS with TLS verification and
  *    no https->http downgrade on both platforms; the tag is validated down to
  *    a fixed charset before it is used to build a URL or file name; the
@@ -33,11 +40,18 @@
  * Local diagnostics (never built by the makefile, cf. ports.cpp -DPORTS_MAIN):
  *   g++ -std=c++17 -DWIN32_LEAN_AND_MEAN -DUPDATE_TEST_MAIN src/update.cpp \
  *       -o bin/upd_test.exe -lwinhttp -lshell32 -lbcrypt -ladvapi32
- *   g++ -std=c++17 -DUPDATE_TEST_MAIN src/update.cpp -o bin/upd_test
- *   bin/upd_test.exe unit | check | site | download <tag> [asset] | hash <file>
- *   (`site` probes the Windows fallback manifest endpoint only)
+ *   g++ -std=c++17 -DUPDATE_TEST_MAIN src/update.cpp src/auth.cpp \
+ *       -o bin/upd_test -lcurl
+ *   bin/upd_test.exe unit | check [proxy] | stale <cached> [proxy] | site |
+ *                   download <tag> [asset] | hash <file>
+ *   (`site` probes the Windows fallback manifest endpoint only; POSIX reads
+ *   https_proxy/http_proxy from the environment unless a config-style proxy
+ *   argument is given, e.g. "direct" or http://127.0.0.1:7890. `stale` seeds
+ *   the cached release and expects the refresh to fail, exercising the
+ *   Available+stale path.)
  */
 #include "update.h"
+#include "auth.h"      /* incremental SHA-256 (POSIX downloads + hash CLI) */
 #include "version.h"
 
 #include <atomic>
@@ -68,6 +82,7 @@
 #  include <shlobj.h>
 #  include <winhttp.h>
 #else
+#  include <curl/curl.h>
 #  include <cerrno>
 #  include <climits>
 #  include <dirent.h>
@@ -127,9 +142,15 @@ const char *const kDebArch   = "arm64";
 #endif
 
 /* ── worker state (single worker thread; UI polls) ───────────────────────── */
-std::mutex        s_mtx;              /* guards s_info + s_source */
+std::mutex        s_mtx;              /* guards s_info/s_source/s_proxy/s_cachedTag */
 UpdateInfo        s_info;
 std::string       s_source = "github"; /* source of the current operation */
+std::string       s_proxy;             /* POSIX updater proxy ("" = env) */
+std::string       s_cachedTag;         /* last successfully checked release */
+
+/* Raw diagnostic of the last POSIX request. Only the worker thread touches
+ * it; finishState() copies it into UpdateInfo::error_log for the UI/log. */
+thread_local std::string t_httpLog;
 std::atomic<bool> s_running{false};
 std::atomic<bool> s_done{false};
 std::atomic<bool> s_abort{false};
@@ -232,6 +253,16 @@ bool validTagChars(const std::string &tag)
     return true;
 }
 
+/* GitHub serves releases from github.com and *.githubusercontent.com only.
+ * Shared by WinHTTP (final URL after redirects) and the POSIX libcurl layer
+ * (every redirect hop before it is requested). */
+bool hostAllowed(const std::string &h)
+{
+    if (h == "github.com") return true;
+    const std::string suf = ".githubusercontent.com";
+    return h.size() > suf.size() && h.compare(h.size() - suf.size(), suf.size(), suf) == 0;
+}
+
 /* Update the failure text of the current state without publishing a
  * completion (used for launch failures, where no operation finished). */
 #if defined(_WIN32) || defined(MIVARA_LINUX_UPDATER)
@@ -262,19 +293,21 @@ void cancelActiveRequest()
 
 void finishState(UpdateState st, const std::string &detail, bool isDl,
                  const std::string &tag, const std::string &path = "",
-                 const std::string &sha = "")
+                 const std::string &sha = "", bool stale = false)
 {
     {
         std::lock_guard<std::mutex> lk(s_mtx);
         s_info = UpdateInfo{};
         s_info.state = st;
         s_info.is_download = isDl;
+        s_info.stale = stale;
         s_info.remote_tag = tag;
         s_info.version = stripV(tag);
         s_info.source = s_source;
         s_info.install_path = path;
         s_info.sha256 = sha;
         s_info.detail = detail;
+        s_info.error_log = t_httpLog;
     }
     s_percent = -1;
     s_running = false;
@@ -288,10 +321,23 @@ void setSource(const std::string &src)
     std::lock_guard<std::mutex> lk(s_mtx);
     s_source = src;
 }
-std::string currentSource()
+#ifdef _WIN32
+std::string currentSource()   /* the Windows download worker picks a source */
 {
     std::lock_guard<std::mutex> lk(s_mtx);
     return s_source;
+}
+#endif
+
+std::string cachedTag()
+{
+    std::lock_guard<std::mutex> lk(s_mtx);
+    return s_cachedTag;
+}
+void setCachedTag(const std::string &tag)
+{
+    std::lock_guard<std::mutex> lk(s_mtx);
+    s_cachedTag = validTagChars(tag) ? tag : std::string();
 }
 
 #ifdef _WIN32
@@ -347,14 +393,6 @@ const char *mapNetError(unsigned long e)
 }
 
 const char *abortOr(const char *e) { return s_abort ? "aborted" : e; }
-
-/* GitHub serves releases from github.com and *.githubusercontent.com only. */
-bool hostAllowed(const std::string &h)
-{
-    if (h == "github.com") return true;
-    const std::string suf = ".githubusercontent.com";
-    return h.size() > suf.size() && h.compare(h.size() - suf.size(), suf.size(), suf) == 0;
-}
 
 /* The official fallback site: exactly the apex and its www alias (which 301s
  * to the apex). A lookalike such as mivara.link.evil.com is rejected. */
@@ -832,27 +870,485 @@ std::string assetPathFor(const std::string &tag)
 
 #else /* ── POSIX ────────────────────────────────────────────────────────────── */
 
-/* One curl invocation, compile-time constant command (no user data, no shell
- * interpolation). curl honours http_proxy/https_proxy itself. */
+/* ── in-process HTTP (libcurl) ─────────────────────────────────────────────
+ * The check and every Linux download share this layer. Invariants:
+ *  - HTTPS only, certificate and host verification always on;
+ *  - redirects are followed manually, at most kMaxRedirects hops, and the
+ *    next URL is validated before it is requested. A body from an
+ *    off-allow-list hop is therefore never read, matching the WinHTTP path;
+ *  - connect/total deadlines, a body-size cap and a write sink that hashes
+ *    while streaming (no sha256sum subprocess);
+ *  - the multi interface is polled every 100 ms so 取消下载/退出 stays
+ *    responsive. curl_multi_poll() is avoided on purpose: macOS 10.15 ships
+ *    libcurl 7.64, while curl_multi_wait() has existed since 7.28.
+ */
+
+const int kMaxRedirects = 10;
+
+struct CurlCtx {
+    std::string      *body = nullptr;
+    int               fd = -1;
+    MivaraSha256Ctx  *sha = nullptr;
+    long long         max = 0;
+    long long         got = 0;
+    bool              discard = false;   /* redirect/proxy body */
+    bool              too_big = false;
+    bool              io_error = false;
+    long              status = 0;
+    std::string       location;
+    long long         content_len = -1;
+};
+
+struct HttpReply {
+    long        status = 0;
+    std::string location;
+    long long   content_len = -1;
+};
+
+bool curlReady()
+{
+    static std::once_flag once;
+    static bool ok = false;
+    std::call_once(once, [] {
+        ok = curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK;
+    });
+    return ok;
+}
+
+std::string trimCopy(const std::string &s)
+{
+    size_t a = s.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return std::string();
+    size_t b = s.find_last_not_of(" \t\r\n");
+    return s.substr(a, b - a + 1);
+}
+
+size_t curlWriteCb(char *ptr, size_t size, size_t nmemb, void *ud)
+{
+    CurlCtx *c = (CurlCtx *)ud;
+    const size_t n = size * nmemb;
+    if (c->max > 0 && c->got + (long long)n > c->max) {
+        c->too_big = true;
+        return 0;
+    }
+    if (c->discard) {
+        c->got += (long long)n;
+        return n;
+    }
+    if (c->fd >= 0) {
+        size_t off = 0;
+        while (off < n) {
+            const ssize_t w = write(c->fd, ptr + off, n - off);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                c->io_error = true;
+                return 0;
+            }
+            off += (size_t)w;
+        }
+    }
+    if (c->body) c->body->append(ptr, n);
+    if (c->sha) mivaraSha256Update(c->sha, ptr, n);
+    c->got += (long long)n;
+    return n;
+}
+
+size_t curlHeaderCb(char *buf, size_t size, size_t nitems, void *ud)
+{
+    CurlCtx *c = (CurlCtx *)ud;
+    const size_t n = size * nitems;
+    const std::string line(buf, n);
+    if (line.compare(0, 5, "HTTP/") == 0) {
+        const size_t sp = line.find(' ');
+        c->status = (sp == std::string::npos)
+                        ? 0 : strtol(line.c_str() + sp + 1, nullptr, 10);
+        c->content_len = -1;
+        /* Redirect (and proxy CONNECT) bodies are not the response we want. */
+        c->discard = (c->status != 200);
+        return n;
+    }
+    if (line.size() > 9 && lower(line.substr(0, 9)) == "location:")
+        c->location = trimCopy(line.substr(9));
+    else if (line.size() > 15 && lower(line.substr(0, 15)) == "content-length:")
+        c->content_len = strtoll(trimCopy(line.substr(15)).c_str(), nullptr, 10);
+    return n;
+}
+
+int curlProgressCb(void *ud, curl_off_t dltotal, curl_off_t dlnow,
+                   curl_off_t, curl_off_t)
+{
+    (void)ud;
+    if (s_abort) return 1;
+    if (dltotal > 0) s_percent = (int)(dlnow * 100 / dltotal);
+    return 0;
+}
+
+/* Proxy values: empty and "direct" are valid; otherwise a URL with a known
+ * scheme, or host:port (curl treats it as an HTTP proxy). Whitespace and
+ * control characters are rejected: a typo must be reported, never silently
+ * turned into a direct connection. */
+bool proxyValueValid(const std::string &v)
+{
+    if (v.empty() || v == "direct") return true;
+    if (v.size() > 256) return false;
+    for (unsigned char ch : v)
+        if (ch <= 0x20 || ch == 0x7f) return false;
+    const size_t p = v.find("://");
+    if (p != std::string::npos) {
+        const std::string scheme = lower(v.substr(0, p));
+        return scheme == "http" || scheme == "https" || scheme == "socks4" ||
+               scheme == "socks4a" || scheme == "socks5" || scheme == "socks5h";
+    }
+    return v.find(':') != std::string::npos;
+}
+
+std::string proxySetting()
+{
+    std::lock_guard<std::mutex> lk(s_mtx);
+    return s_proxy;
+}
+
+/* Effective proxy for one operation. source records where it came from (for
+ * the diagnostic; the value itself is never logged). Empty proxy = direct. */
+bool resolveProxy(std::string &proxy, std::string &source)
+{
+    const std::string cfg = proxySetting();
+    if (!cfg.empty()) {
+        source = "config";
+        if (!proxyValueValid(cfg)) return false;
+        if (cfg != "direct") proxy = cfg;
+        return true;
+    }
+    /* https_proxy is the variable libcurl itself would use for an HTTPS URL.
+     * http_proxy is accepted as an explicit fallback (curl does not do that
+     * on its own; many desktops only export http_proxy). Uppercase HTTP_PROXY
+     * is deliberately not read, matching curl's CGI-safety rule. */
+    static const char *const kNames[] = {
+        "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "http_proxy",
+    };
+    for (const char *name : kNames) {
+        const char *v = getenv(name);
+        if (!v || !*v) continue;
+        source = name;
+        if (!proxyValueValid(v)) return false;
+        proxy = v;
+        return true;
+    }
+    source = "none";
+    proxy.clear();
+    return true;
+}
+
+std::string noProxyValue()
+{
+    const char *v = getenv("no_proxy");
+    if (v && *v) return v;
+    v = getenv("NO_PROXY");
+    return (v && *v) ? std::string(v) : std::string();
+}
+
+/* Log URL without its query: release-asset redirects carry short-lived
+ * signed parameters, and app.log should not accumulate them. */
+std::string logUrl(const std::string &u)
+{
+    const size_t q = u.find('?');
+    return (q == std::string::npos) ? u : u.substr(0, q) + "?...";
+}
+
+/* HTTPS only, no userinfo, host on GitHub's allow-list. The host is
+ * lowercased because DNS names are case-insensitive. */
+bool urlAllowed(const std::string &url, std::string &host)
+{
+    if (url.compare(0, 8, "https://") != 0) return false;
+    const char *auth = url.c_str() + 8;
+    size_t al = 0;
+    while (auth[al] && auth[al] != '/' && auth[al] != '?' && auth[al] != '#' &&
+           al < 255)
+        al++;
+    const std::string authority(auth, al);
+    if (authority.empty() || authority.find('@') != std::string::npos)
+        return false;
+    const size_t colon = authority.rfind(':');
+    host = lower(colon == std::string::npos ? authority
+                                            : authority.substr(0, colon));
+    return hostAllowed(host);
+}
+
+const char *mapHttpStatus(long status)
+{
+    if (status == 404) return "not_found";
+    if (status == 403) return "http_403";
+    if (status == 407) return "proxy_auth";
+    if (status == 429) return "http_429";
+    if (status >= 500 && status <= 599) return "http_5xx";
+    if (status >= 400 && status <= 499) return "http_4xx";
+    return "bad_response";
+}
+
+const char *mapCurlError(CURLcode rc, bool viaProxy)
+{
+    switch (rc) {
+    case CURLE_UNSUPPORTED_PROTOCOL:
+    case CURLE_URL_MALFORMAT:
+        return viaProxy ? "proxy_config" : "bad_response";
+    case CURLE_COULDNT_RESOLVE_PROXY: return "proxy_dns";
+    case CURLE_COULDNT_RESOLVE_HOST:  return "net_dns";
+    case CURLE_COULDNT_CONNECT:       return viaProxy ? "proxy_connect" : "net_connect";
+    case CURLE_OPERATION_TIMEDOUT:    return "net_timeout";
+    case CURLE_SSL_CONNECT_ERROR:
+    case CURLE_SSL_CERTPROBLEM:
+    case CURLE_PEER_FAILED_VERIFICATION:
+    case CURLE_SSL_CACERT_BADFILE:    return "net_tls";
+    case CURLE_TOO_MANY_REDIRECTS:    return "redirect_too_many";
+    case CURLE_GOT_NOTHING:
+    case CURLE_SEND_ERROR:
+    case CURLE_RECV_ERROR:
+    case CURLE_PARTIAL_FILE:          return "net_reset";
+    case CURLE_ABORTED_BY_CALLBACK:   return "aborted";
+    case CURLE_WRITE_ERROR:           return "file_io";
+    case CURLE_FILESIZE_EXCEEDED:     return "too_big";
+#if LIBCURL_VERSION_NUM >= 0x074A00
+    case CURLE_PROXY:                 return viaProxy ? "proxy_auth" : "net_other";
+#endif
+    default:                          return "net_other";
+    }
+}
+
+/* CURLOPT_PROTOCOLS/REDIR_PROTOCOLS are deprecated from 7.85 in favour of
+ * the _STR forms; using whichever the build's headers provide keeps -Wall
+ * quiet on new distros and still builds on macOS's older libcurl. */
+void setHttpsOnly(CURL *e)
+{
+#if LIBCURL_VERSION_NUM >= 0x075500
+    curl_easy_setopt(e, CURLOPT_PROTOCOLS_STR, "https");
+    curl_easy_setopt(e, CURLOPT_REDIR_PROTOCOLS_STR, "https");
+#else
+    curl_easy_setopt(e, CURLOPT_PROTOCOLS, (long)CURLPROTO_HTTPS);
+    curl_easy_setopt(e, CURLOPT_REDIR_PROTOCOLS, (long)CURLPROTO_HTTPS);
+#endif
+}
+
+/* One request, no redirect following. Returns false on a transport error or
+ * when the total deadline passed; the caller inspects ctx.status otherwise. */
+bool curlOnce(const std::string &url, long connectMs, long timeoutMs,
+              long long maxBody, CurlCtx &ctx, const std::string &ua,
+              const std::string &proxy, const std::string &noProxy,
+              CURLcode &rcOut, int &multiErr, std::string &errBuf)
+{
+    CURL *e = curl_easy_init();
+    if (!e) { rcOut = CURLE_FAILED_INIT; return false; }
+
+    char errbuf[CURL_ERROR_SIZE] = {0};
+    curl_easy_setopt(e, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(e, CURLOPT_HTTPGET, 1L);
+    curl_easy_setopt(e, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(e, CURLOPT_CONNECTTIMEOUT_MS, connectMs);
+    curl_easy_setopt(e, CURLOPT_TIMEOUT_MS, timeoutMs);
+    curl_easy_setopt(e, CURLOPT_FOLLOWLOCATION, 0L);
+    setHttpsOnly(e);
+    curl_easy_setopt(e, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(e, CURLOPT_SSL_VERIFYHOST, 2L);
+    curl_easy_setopt(e, CURLOPT_USERAGENT, ua.c_str());
+    curl_easy_setopt(e, CURLOPT_ERRORBUFFER, errbuf);
+    curl_easy_setopt(e, CURLOPT_WRITEFUNCTION, curlWriteCb);
+    curl_easy_setopt(e, CURLOPT_WRITEDATA, &ctx);
+    curl_easy_setopt(e, CURLOPT_HEADERFUNCTION, curlHeaderCb);
+    curl_easy_setopt(e, CURLOPT_HEADERDATA, &ctx);
+    curl_easy_setopt(e, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(e, CURLOPT_XFERINFOFUNCTION, curlProgressCb);
+    curl_easy_setopt(e, CURLOPT_XFERINFODATA, &ctx);
+    /* "" explicitly disables proxying, including libcurl's own env lookup. */
+    curl_easy_setopt(e, CURLOPT_PROXY, proxy.c_str());
+    curl_easy_setopt(e, CURLOPT_NOPROXY, noProxy.c_str());
+    if (maxBody > 0)
+        curl_easy_setopt(e, CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)maxBody);
+    if (maxBody == kMaxAsset) {
+        /* A stalled asset transfer should fail with a timeout well before the
+         * 600 s total budget; 1 B/s for 30 s means the link is dead. */
+        curl_easy_setopt(e, CURLOPT_LOW_SPEED_LIMIT, 1L);
+        curl_easy_setopt(e, CURLOPT_LOW_SPEED_TIME, 30L);
+    }
+
+    CURLM *m = curl_multi_init();
+    if (!m) {
+        curl_easy_cleanup(e);
+        rcOut = CURLE_FAILED_INIT;
+        return false;
+    }
+    curl_multi_add_handle(m, e);
+    multiErr = CURLM_OK;
+
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point deadline =
+        Clock::now() + std::chrono::milliseconds(timeoutMs);
+    bool done = false;
+    CURLcode rc = CURLE_OK;
+    for (;;) {
+        if (s_abort) { rc = CURLE_ABORTED_BY_CALLBACK; break; }
+        int running = 0;
+        const CURLMcode mc = curl_multi_perform(m, &running);
+        if (mc != CURLM_OK) {
+            multiErr = (int)mc;
+            rc = CURLE_FAILED_INIT;
+            break;
+        }
+        if (!running) { done = true; break; }
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              deadline - Clock::now()).count();
+        if (left <= 0) { rc = CURLE_OPERATION_TIMEDOUT; break; }
+        const int waitMs = left > 100 ? 100 : (int)left;
+        const CURLMcode mw = curl_multi_wait(m, nullptr, 0, waitMs, nullptr);
+        if (mw != CURLM_OK) {
+            multiErr = (int)mw;
+            rc = CURLE_FAILED_INIT;
+            break;
+        }
+    }
+    if (done) {
+        int msgs = 0;
+        CURLMsg *msg = nullptr;
+        while ((msg = curl_multi_info_read(m, &msgs)) != nullptr) {
+            if (msg->msg == CURLMSG_DONE) { rc = msg->data.result; break; }
+        }
+    }
+    curl_multi_remove_handle(m, e);
+    curl_multi_cleanup(m);
+    curl_easy_cleanup(e);
+    rcOut = rc;
+    if (!done) return false;
+    errBuf.assign(errbuf);
+    return rc == CURLE_OK;
+}
+
+/* Shared GET. follow=false returns the raw 3xx (the check reads Location);
+ * follow=true walks validated redirects and only returns on a 200. */
+bool httpGet(const std::string &url, bool follow, long connectMs, long totalMs,
+             long long maxBody, int fd, bool hash, std::string *bodyOut,
+             std::string &shaHex, long long &got, HttpReply &reply,
+             const std::string &ua, const char **err)
+{
+    t_httpLog.clear();
+    got = 0;
+    if (bodyOut) bodyOut->clear();
+    if (!curlReady()) {
+        *err = "internal";
+        t_httpLog = "curl_global_init failed";
+        return false;
+    }
+    std::string proxy, proxySrc;
+    if (!resolveProxy(proxy, proxySrc)) {
+        *err = "proxy_config";
+        t_httpLog = "invalid proxy setting (" + proxySrc + ")";
+        return false;
+    }
+    const std::string noProxy = noProxyValue();
+    const bool viaProxy = !proxy.empty();
+
+    MivaraSha256Ctx sha;
+    if (hash) mivaraSha256Init(&sha);
+
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point deadline =
+        Clock::now() + std::chrono::milliseconds(totalMs);
+    std::string current = url;
+    for (int hop = 0; hop <= kMaxRedirects; hop++) {
+        std::string host;
+        if (!urlAllowed(current, host)) {
+            *err = (hop == 0) ? "bad_response" : "redirect_bad";
+            t_httpLog = "url not allowed: " + logUrl(current);
+            return false;
+        }
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              deadline - Clock::now()).count();
+        if (left <= 0) {
+            *err = "net_timeout";
+            t_httpLog = "total timeout; url=" + logUrl(current);
+            return false;
+        }
+
+        CurlCtx ctx;
+        ctx.body = bodyOut;
+        ctx.fd = fd;
+        ctx.sha = hash ? &sha : nullptr;
+        ctx.max = maxBody;
+
+        CURLcode rc = CURLE_OK;
+        int multiErr = CURLM_OK;
+        std::string errbuf;
+        const bool ok = curlOnce(current, connectMs, (long)left, maxBody, ctx,
+                                 ua, proxy, noProxy, rc, multiErr, errbuf);
+        if (!ok) {
+            if (ctx.too_big) *err = "too_big";
+            else if (ctx.io_error) *err = "file_io";
+            else if (s_abort) *err = "aborted";
+            else *err = mapCurlError(rc, viaProxy);
+            t_httpLog = "curl=" + std::to_string((int)rc) +
+                        (errbuf.empty() ? "" : " (" + errbuf + ")");
+            if (multiErr != CURLM_OK)
+                t_httpLog += "; multi=" + std::to_string(multiErr);
+            t_httpLog += "; proxy=" + proxySrc + "; url=" + logUrl(current);
+            if (ctx.too_big) t_httpLog += "; body too large";
+            if (ctx.io_error) t_httpLog += "; write failed";
+            return false;
+        }
+
+        reply.status = ctx.status;
+        reply.location = ctx.location;
+        reply.content_len = ctx.content_len;
+        t_httpLog = "status=" + std::to_string(ctx.status) +
+                    "; url=" + logUrl(current) + "; proxy=" + proxySrc;
+        if (ctx.content_len > 0)
+            t_httpLog += "; bytes=" + std::to_string(ctx.got);
+
+        if (ctx.status >= 300 && ctx.status <= 399) {
+            if (!follow) { got = ctx.got; return true; }
+            if (ctx.location.empty()) { *err = "bad_response"; return false; }
+            /* Relative redirects are not emitted by our endpoints; refusing
+             * them keeps the "validate before requesting" guarantee simple. */
+            std::string nextHost;
+            if (!urlAllowed(ctx.location, nextHost)) {
+                *err = "redirect_bad";
+                t_httpLog += "; bad redirect: " + logUrl(ctx.location);
+                return false;
+            }
+            current = ctx.location;
+            continue;
+        }
+        if (ctx.status != 200) { *err = mapHttpStatus(ctx.status); return false; }
+
+        got = ctx.got;
+        if (hash) {
+            uint8_t out[32];
+            mivaraSha256Final(&sha, out);
+            shaHex = mivaraHexEncode(out, 32);
+        }
+        return true;
+    }
+    *err = "redirect_too_many";
+    return false;
+}
+
 bool checkLatest(std::string &tag_out, const char **err)
 {
-    std::string cmd = std::string("curl -sS --proto '=https' --connect-timeout 4 --max-time 8 ")
-                    + "-o /dev/null -w '%{redirect_url}' -A 'Mivara-UpdateCheck/" MIVARA_VERSION "' "
-                    + kLatestUrl + " 2>/dev/null";
-    FILE *p = popen(cmd.c_str(), "r");
-    if (!p) { *err = "no_curl"; return false; }
-    char buf[1024] = {0};
-    size_t n = fread(buf, 1, sizeof(buf) - 1, p);
-    int rc = pclose(p);
-    if (rc == 127 || rc == 32512) { *err = "no_curl"; return false; }
-    if (rc != 0) { *err = "net_other"; return false; }
-    std::string out(buf, n);
-    while (!out.empty() && (out.back() == '\n' || out.back() == '\r' ||
-                            out.back() == ' ' || out.back() == '\t'))
-        out.pop_back();
-    if (out.empty()) { *err = "bad_response"; return false; }
-    if (out.compare(0, strlen(kTagPrefix), kTagPrefix) != 0) { *err = "bad_response"; return false; }
-    if (!updateParseReleaseLocation(out, tag_out)) { *err = "bad_version"; return false; }
+    HttpReply reply;
+    long long got = 0;
+    std::string sha;
+    if (!httpGet(kLatestUrl, false, 4000, 8000, kMaxSums, -1, false, nullptr,
+                 sha, got, reply,
+                 std::string("Mivara-UpdateCheck/") + MIVARA_VERSION, err))
+        return false;
+    if (reply.status != 301 && reply.status != 302 && reply.status != 303) {
+        *err = "bad_response";
+        return false;
+    }
+    if (reply.location.compare(0, strlen(kTagPrefix), kTagPrefix) != 0) {
+        *err = "bad_response";
+        return false;
+    }
+    if (!updateParseReleaseLocation(reply.location, tag_out)) {
+        *err = "bad_version";
+        return false;
+    }
     return true;
 }
 
@@ -880,53 +1376,26 @@ std::string findTool(const char *name)
     return std::string();
 }
 
-/* Run argv[0] with stdout captured (bounded) and stderr discarded. */
-bool runCapture(const char *const argv[], std::string &out, int &status)
-{
-    int fds[2];
-    if (pipe(fds) != 0) return false;
-    const pid_t pid = fork();
-    if (pid < 0) { close(fds[0]); close(fds[1]); return false; }
-    if (pid == 0) {
-        close(fds[0]);
-        if (dup2(fds[1], STDOUT_FILENO) < 0) _exit(127);
-        const int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) { (void)dup2(devnull, STDERR_FILENO); close(devnull); }
-        close(fds[1]);
-        execv(argv[0], const_cast<char *const *>(argv));
-        _exit(127);
-    }
-    close(fds[1]);
-    out.clear();
-    char buf[4096];
-    for (;;) {
-        const ssize_t n = read(fds[0], buf, sizeof(buf));
-        if (n > 0) {
-            if (out.size() < 64 * 1024) out.append(buf, (size_t)n);
-            continue;
-        }
-        if (n < 0 && errno == EINTR) continue;
-        break;
-    }
-    close(fds[0]);
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    return true;
-}
-
+/* In-process SHA-256 (auth.cpp); no sha256sum/PATH dependency. */
 bool sha256FilePosix(const std::string &path, std::string &hex_out)
 {
-    const std::string sum = findTool("sha256sum");
-    if (sum.empty()) return false;
-    const char *argv[] = { sum.c_str(), path.c_str(), nullptr };
-    std::string out;
-    int status = 0;
-    if (!runCapture(argv, out, status)) return false;
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return false;
-    if (out.size() < 64) return false;
-    const std::string h = out.substr(0, 64);
-    if (!isHex64(h)) return false;
-    hex_out = lower(h);
-    return true;
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return false;
+    MivaraSha256Ctx c;
+    mivaraSha256Init(&c);
+    unsigned char buf[64 * 1024];
+    for (;;) {
+        const ssize_t n = read(fd, buf, sizeof(buf));
+        if (n > 0) { mivaraSha256Update(&c, buf, (size_t)n); continue; }
+        if (n < 0 && errno == EINTR) continue;
+        const bool ok = (n == 0);
+        close(fd);
+        if (!ok) return false;
+        uint8_t out[32];
+        mivaraSha256Final(&c, out);
+        hex_out = mivaraHexEncode(out, 32);
+        return true;
+    }
 }
 
 std::string exePathReal()
@@ -1063,153 +1532,63 @@ bool ensureLinuxUpdatesDir(std::string &dirOut, const char **err)
     return true;
 }
 
-/* Download one https URL to a file. Polls the child so 取消下载 and exit do
- * not have to wait for curl's own timeout. Returns 0 on success. */
-int curlDownload(const std::string &url, const std::string &dest,
-                 long long maxSize, const char **err)
+/* Small in-memory GET (SHA256SUMS-linux.txt): no temporary file and no
+ * shell-out. */
+bool fetchLinuxSmall(const std::string &url, std::string &body, const char **err)
 {
-    const std::string curl = findTool("curl");
-    if (curl.empty()) { *err = "no_curl"; return -1; }
-    unlink(dest.c_str());
-    const std::string maxStr = std::to_string(maxSize);
-    const std::string ua = "Mivara-Updater/" MIVARA_VERSION;
-    std::vector<std::string> args = {
-        curl,
-        "-fsSL",
-        "--proto", "=https",
-        "--proto-redir", "=https",
-        "--connect-timeout", "10",
-        "--max-time", "600",
-        "--max-filesize", maxStr,
-        "-A", ua,
-        "-o", dest,
-        "-w", "%{http_code}",
-        url,
-    };
-    std::vector<char *> argv;
-    argv.reserve(args.size() + 1);
-    for (std::string &a : args) argv.push_back(&a[0]);
-    argv.push_back(nullptr);
-
-    int fds[2];
-    if (pipe(fds) != 0) { *err = "file_io"; return -1; }
-    const pid_t pid = fork();
-    if (pid < 0) { close(fds[0]); close(fds[1]); *err = "file_io"; return -1; }
-    if (pid == 0) {
-        close(fds[0]);
-        if (dup2(fds[1], STDOUT_FILENO) < 0) _exit(127);
-        const int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) { (void)dup2(devnull, STDERR_FILENO); close(devnull); }
-        close(fds[1]);
-        execv(curl.c_str(), argv.data());
-        _exit(127);
-    }
-    close(fds[1]);
-    int status = 0;
-    bool aborted = false;
-    for (;;) {
-        const pid_t r = waitpid(pid, &status, WNOHANG);
-        if (r == pid) break;
-        if (r < 0 && errno != EINTR) {
-            (void)kill(pid, SIGKILL);
-            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-            close(fds[0]);
-            unlink(dest.c_str());
-            *err = "internal";
-            return -1;
-        }
-        if (s_abort) {
-            aborted = true;
-            (void)kill(pid, SIGTERM);
-            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-            break;
-        }
-        const struct timespec ts = {0, 100 * 1000 * 1000};
-        nanosleep(&ts, nullptr);
-    }
-    std::string http;
-    char buf[64];
-    for (;;) {
-        const ssize_t n = read(fds[0], buf, sizeof(buf));
-        if (n > 0) { http.append(buf, (size_t)n); continue; }
-        if (n < 0 && errno == EINTR) continue;
-        break;
-    }
-    close(fds[0]);
-    if (aborted) { unlink(dest.c_str()); *err = "aborted"; return -1; }
-    if (!WIFEXITED(status)) { unlink(dest.c_str()); *err = "net_other"; return -1; }
-    const int rc = WEXITSTATUS(status);
-    if (rc != 0) {
-        unlink(dest.c_str());
-        switch (rc) {
-        case 22: *err = "not_found"; break;      /* -f: HTTP >= 400 */
-        case 23: *err = "file_io"; break;
-        case 28: *err = "net_timeout"; break;
-        case 35: case 60: *err = "net_tls"; break;
-        case 6:  *err = "net_dns"; break;
-        case 7:  *err = "net_connect"; break;
-        case 63: *err = "too_big"; break;
-        case 127: *err = "no_curl"; break;
-        default: *err = "net_other"; break;
-        }
-        return -1;
-    }
-    while (!http.empty() && (http.back() == '\n' || http.back() == '\r' ||
-                             http.back() == ' ' || http.back() == '\t'))
-        http.pop_back();
-    if (http != "200") {
-        unlink(dest.c_str());
-        *err = "bad_response";
-        return -1;
-    }
-    return 0;
-}
-
-bool fetchLinuxSmall(const std::string &dir, const std::string &url,
-                     std::string &body, const char **err)
-{
-    const std::string tmp = dir + "/.sums-" + std::to_string((long)getpid());
-    if (curlDownload(url, tmp, kMaxSums, err) != 0) {
-        unlink(tmp.c_str());
+    HttpReply reply;
+    long long got = 0;
+    std::string sha;
+    if (!httpGet(url, true, 4000, 8000, kMaxSums, -1, false, &body, sha, got,
+                 reply, std::string("Mivara-Updater/") + MIVARA_VERSION, err))
         return false;
-    }
-    struct stat st;
-    if (lstat(tmp.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
-        st.st_size <= 0 || st.st_size > kMaxSums) {
-        unlink(tmp.c_str());
+    if (body.empty() || body.size() > (size_t)kMaxSums) {
         *err = "bad_response";
         return false;
     }
-    FILE *f = std::fopen(tmp.c_str(), "rb");
-    if (!f) { unlink(tmp.c_str()); *err = "file_io"; return false; }
-    body.clear();
-    char buf[4096];
-    size_t n = 0;
-    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) body.append(buf, n);
-    const bool readErr = std::ferror(f) != 0;
-    std::fclose(f);
-    unlink(tmp.c_str());
-    if (readErr) { *err = "file_io"; return false; }
     return true;
 }
 
+/* Stream an asset into our private updates directory while hashing it. The
+ * file is created O_EXCL|O_NOFOLLOW 0600, so a pre-planted symlink or file in
+ * the (user-owned, 0700) directory cannot redirect the write. */
 bool fetchLinuxAssetToFile(const std::string &url, const std::string &file,
                            std::string &shaHex, long long &got, const char **err)
 {
-    if (curlDownload(url, file, kMaxAsset, err) != 0) return false;
-    struct stat st;
-    if (lstat(file.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
-        st.st_size <= 0 || st.st_size > kMaxAsset) {
+    unlink(file.c_str());
+    const int fd = open(file.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW,
+                        0600);
+    if (fd < 0) { *err = "file_io"; return false; }
+
+    HttpReply reply;
+    long long bytes = 0;
+    std::string sha;
+    const bool ok = httpGet(url, true, 10000, 600000, kMaxAsset, fd, true,
+                            nullptr, sha, bytes, reply,
+                            std::string("Mivara-Updater/") + MIVARA_VERSION, err);
+    const int closed = close(fd);
+    if (!ok || closed != 0) {
+        unlink(file.c_str());
+        if (ok) *err = "file_io";
+        return false;
+    }
+    if (reply.content_len <= 0) {
         unlink(file.c_str());
         *err = "bad_response";
         return false;
     }
-    got = (long long)st.st_size;
-    if (!sha256FilePosix(file, shaHex)) {
+    if (bytes != reply.content_len || bytes > kMaxAsset) {
         unlink(file.c_str());
-        *err = "file_io";
+        *err = "size_mismatch";
         return false;
     }
+    if (!isHex64(sha)) {
+        unlink(file.c_str());
+        *err = "internal";
+        return false;
+    }
+    shaHex = sha;
+    got = bytes;
     return true;
 }
 
@@ -1461,6 +1840,7 @@ void workerCheck()
 {
     using Clock = std::chrono::steady_clock;
     const Clock::time_point started = Clock::now();
+    t_httpLog.clear();
 
     std::string tag;
     const char *err = nullptr;
@@ -1518,10 +1898,22 @@ void workerCheck()
     }
 
     if (!ok) {
-        finishState(UpdateState::Failed, err ? err : "internal", false, "");
+        /* A failed refresh must not hide a newer release we already know
+         * about: report it as Available+stale so the UI can keep offering
+         * the download (same tag, hash still verified). */
+        const std::string cached = cachedTag();
+        if (!cached.empty() && updateVersionGreater(cached, MIVARA_VERSION)) {
+            t_httpLog += "; using cached release " + cached;
+            finishState(UpdateState::Available, err ? err : "internal", false,
+                        cached, "", "", true);
+        } else {
+            finishState(UpdateState::Failed, err ? err : "internal", false, "");
+        }
         return;
     }
-    if (updateVersionGreater(tag, MIVARA_VERSION))
+    const bool newer = updateVersionGreater(tag, MIVARA_VERSION);
+    setCachedTag(newer ? tag : std::string());
+    if (newer)
         finishState(UpdateState::Available, "", false, tag);
     else
         finishState(UpdateState::UpToDate, "", false, "");
@@ -1542,6 +1934,7 @@ bool sourceRetryWorthy(const char *err)
 void workerDownload(std::string tag)
 {
     const char *err = nullptr;
+    t_httpLog.clear();
 
     if (!validTagChars(tag)) {
         finishState(UpdateState::Failed, "bad_version", true, tag);
@@ -1621,6 +2014,7 @@ void workerDownload(std::string tag)
 void workerDownload(std::string tag)
 {
     const char *err = nullptr;
+    t_httpLog.clear();
 
     if (!validTagChars(tag)) {
         finishState(UpdateState::Failed, "bad_version", true, tag);
@@ -1644,7 +2038,7 @@ void workerDownload(std::string tag)
     for (int attempt = 0; attempt < 2; attempt++) {
         if (s_abort) { finishState(UpdateState::Available, "cancelled", true, tag); return; }
         err = nullptr;
-        sumsOk = fetchLinuxSmall(dir, sumsUrl, sums, &err);
+        sumsOk = fetchLinuxSmall(sumsUrl, sums, &err);
         if (sumsOk || !transientNetError(err)) break;
         if (attempt == 0) usleep(500000);
     }
@@ -1757,29 +2151,51 @@ bool updateDownloadSupported()
 
 std::string updateErrorText(const std::string &detail)
 {
-    if (detail == "winhttp_init")  return "初始化失败";
-    if (detail == "net_dns")       return "DNS 解析失败";
-    if (detail == "net_connect")   return "无法连接 github.com";
-    if (detail == "net_timeout")   return "请求超时";
-    if (detail == "net_slow")      return "下载速度过慢";
-    if (detail == "net_tls")       return "安全连接失败";
-    if (detail == "net_other")     return "网络错误";
-    if (detail == "bad_response")  return "服务器响应异常";
-    if (detail == "bad_version")   return "版本号格式异常";
-    if (detail == "not_found")     return "下载地址不存在（请用浏览器下载）";
-    if (detail == "no_sums")       return "未找到校验文件（请用浏览器下载）";
-    if (detail == "no_arch_asset") return "当前架构暂无安装包（请用浏览器下载）";
-    if (detail == "size_mismatch") return "下载不完整";
-    if (detail == "hash_mismatch") return "校验失败，安装包已删除";
-    if (detail == "too_big")       return "响应数据过大";
-    if (detail == "file_io")       return "文件读写失败";
-    if (detail == "launch_failed") return "启动安装程序失败，请重试";
-    if (detail == "no_curl")       return "未找到 curl";
-    if (detail == "no_pkexec")     return "未找到 pkexec，无法提权安装";
-    if (detail == "no_apt")        return "未找到 apt-get，无法安装";
-    if (detail == "no_tar")        return "未找到 tar，无法解压安装包";
-    if (detail == "aborted")       return "已取消";
+    if (detail == "winhttp_init")   return "初始化失败";
+    if (detail == "net_dns")        return "DNS 解析失败";
+    if (detail == "net_connect")    return "无法连接服务器";
+    if (detail == "net_timeout")    return "请求超时";
+    if (detail == "net_slow")       return "下载速度过慢";
+    if (detail == "net_tls")        return "安全连接失败";
+    if (detail == "net_reset")      return "连接被重置";
+    if (detail == "net_other")      return "网络错误";
+    if (detail == "proxy_dns")      return "代理服务器地址解析失败";
+    if (detail == "proxy_connect")  return "无法连接代理服务器";
+    if (detail == "proxy_auth")     return "代理服务器需要认证";
+    if (detail == "proxy_config")   return "代理设置无效";
+    if (detail == "redirect_bad")   return "重定向地址不安全";
+    if (detail == "redirect_too_many") return "重定向次数过多";
+    if (detail == "http_403")       return "服务器拒绝访问（403）";
+    if (detail == "http_429")       return "请求过于频繁（429）";
+    if (detail == "http_4xx")       return "服务器返回错误（4xx）";
+    if (detail == "http_5xx")       return "服务器暂时不可用（5xx）";
+    if (detail == "bad_response")   return "服务器响应异常";
+    if (detail == "bad_version")    return "版本号格式异常";
+    if (detail == "not_found")      return "下载地址不存在（请用浏览器下载）";
+    if (detail == "no_sums")        return "未找到校验文件（请用浏览器下载）";
+    if (detail == "no_arch_asset")  return "当前架构暂无安装包（请用浏览器下载）";
+    if (detail == "size_mismatch")  return "下载不完整";
+    if (detail == "hash_mismatch")  return "校验失败，安装包已删除";
+    if (detail == "too_big")        return "响应数据过大";
+    if (detail == "file_io")        return "文件读写失败";
+    if (detail == "launch_failed")  return "启动安装程序失败，请重试";
+    if (detail == "no_curl")        return "未找到 curl";
+    if (detail == "no_pkexec")      return "未找到 pkexec，无法提权安装";
+    if (detail == "no_apt")         return "未找到 apt-get，无法安装";
+    if (detail == "no_tar")         return "未找到 tar，无法解压安装包";
+    if (detail == "aborted")        return "已取消";
     return "内部错误";
+}
+
+void updateSetProxy(const std::string &proxy)
+{
+    std::lock_guard<std::mutex> lk(s_mtx);
+    s_proxy = proxy;
+}
+
+void updateSetCachedResult(const std::string &tag)
+{
+    setCachedTag(tag);
 }
 
 bool updateCheckStart()
@@ -2070,6 +2486,40 @@ static void expect(bool ok, const char *what)
     std::printf("%s  %s\n", ok ? "PASS" : "FAIL", what);
     if (!ok) s_fail++;
 }
+#ifdef MIVARA_LINUX_UPDATER
+/* Used by the Linux download branches, which run on this thread. The worker
+ * path (check) carries the log through UpdateInfo::error_log instead. */
+static void printHttpLog()
+{
+    if (!t_httpLog.empty()) std::printf("error_log=%s\n", t_httpLog.c_str());
+}
+#endif
+
+/* Wait for the worker and print one completion. Returns 0 fresh success,
+ * 1 failure, 2 timeout, 3 Available+stale (the refresh failed but a cached
+ * newer release is still offered). */
+static int waitForCheckResult()
+{
+    for (int i = 0; i < 200; ++i) {
+        UpdateInfo ui;
+        if (updateTake(ui)) {
+            std::printf("state=%d tag=%s version=%s source=%s stale=%d detail=%s\n",
+                        (int)ui.state, ui.remote_tag.c_str(), ui.version.c_str(),
+                        ui.source.c_str(), (int)ui.stale, ui.detail.c_str());
+            if (!ui.error_log.empty())
+                std::printf("error_log=%s\n", ui.error_log.c_str());
+            if (ui.stale) return 3;
+            return ui.state == UpdateState::Failed ? 1 : 0;
+        }
+#ifdef _WIN32
+        Sleep(100);
+#else
+        usleep(100000);
+#endif
+    }
+    std::printf("timeout\n");
+    return 2;
+}
 int main(int argc, char **argv)
 {
     std::string mode = (argc > 1) ? argv[1] : "unit";
@@ -2095,6 +2545,34 @@ int main(int argc, char **argv)
         expect(updateVersionGreater("v1.0", "0.9.9"), "1.0 > 0.9.9");
         expect(updateVersionGreater("v0.10.0", "0.9.1"), "0.10.0 > 0.9.1");
         expect(!updateVersionGreater("v0.8.9", "0.9.1"), "older is not greater");
+#ifndef _WIN32
+        std::string host;
+        expect(urlAllowed("https://github.com/x", host) && host == "github.com",
+               "redirect github https");
+        expect(urlAllowed("https://release-assets.githubusercontent.com/x", host),
+               "redirect githubusercontent https");
+        expect(!urlAllowed("http://github.com/x", host), "redirect http rejected");
+        expect(!urlAllowed("https://github.com.evil.com/x", host),
+               "redirect lookalike rejected");
+        expect(!urlAllowed("https://github.com:443@evil.com/x", host),
+               "redirect userinfo rejected");
+        expect(!urlAllowed("https://evil.com/github.com", host),
+               "redirect foreign host rejected");
+        expect(!urlAllowed("/relative", host), "redirect relative rejected");
+        expect(proxyValueValid(""), "proxy empty");
+        expect(proxyValueValid("direct"), "proxy direct");
+        expect(proxyValueValid("http://127.0.0.1:7890"), "proxy http");
+        expect(proxyValueValid("socks5h://127.0.0.1:1080"), "proxy socks5h");
+        expect(proxyValueValid("127.0.0.1:7890"), "proxy host:port");
+        expect(!proxyValueValid("http://bad host:1"), "proxy whitespace rejected");
+        expect(!proxyValueValid("ftp://127.0.0.1:21"), "proxy scheme rejected");
+        expect(!strcmp(mapHttpStatus(404), "not_found"), "http 404 token");
+        expect(!strcmp(mapHttpStatus(403), "http_403"), "http 403 token");
+        expect(!strcmp(mapHttpStatus(407), "proxy_auth"), "http 407 token");
+        expect(!strcmp(mapHttpStatus(429), "http_429"), "http 429 token");
+        expect(!strcmp(mapHttpStatus(503), "http_5xx"), "http 5xx token");
+        expect(!strcmp(mapHttpStatus(418), "http_4xx"), "http 4xx token");
+#endif
         std::string sv;
         expect(updateParseSiteManifest("version=0.12.5\n", sv) && sv == "0.12.5", "site manifest version");
         expect(updateParseSiteManifest("version=v0.12.5\r\ntag=v0.12.5\r\n", sv) && sv == "0.12.5", "site manifest v + crlf");
@@ -2116,23 +2594,20 @@ int main(int argc, char **argv)
         return s_fail;
     }
     if (mode == "check") {
+        /* `check [proxy]` exercises the config path without the GUI;
+         * "direct" and a URL behave exactly as config.ini's update_proxy. */
+        if (argc > 2) updateSetProxy(argv[2]);
         updateCheckStart();
-        for (int i = 0; i < 200; ++i) {
-            UpdateInfo ui;
-            if (updateTake(ui)) {
-                std::printf("state=%d tag=%s version=%s source=%s detail=%s\n", (int)ui.state,
-                            ui.remote_tag.c_str(), ui.version.c_str(),
-                            ui.source.c_str(), ui.detail.c_str());
-                return ui.state == UpdateState::Failed ? 1 : 0;
-            }
-#ifdef _WIN32
-            Sleep(100);
-#else
-            usleep(100000);
-#endif
-        }
-        std::printf("timeout\n");
-        return 2;
+        return waitForCheckResult();
+    }
+    if (mode == "stale" && argc > 2) {
+        /* `stale <cached-tag> [proxy]`: seed the display cache and force a
+         * failed refresh (normally with a dead proxy) to exercise the
+         * Available+stale path. */
+        updateSetCachedResult(argv[2]);
+        if (argc > 3) updateSetProxy(argv[3]);
+        updateCheckStart();
+        return waitForCheckResult() == 3 ? 0 : 1;
     }
 #ifdef _WIN32
     if (mode == "site") {
@@ -2210,8 +2685,9 @@ int main(int argc, char **argv)
         const std::string sumsUrl = linuxDownloadUrl(tag, kLinuxSumsName);
         const std::string assetUrl = linuxDownloadUrl(tag, asset);
         std::string sums, expect;
-        if (!fetchLinuxSmall(dir, sumsUrl, sums, &err)) {
+        if (!fetchLinuxSmall(sumsUrl, sums, &err)) {
             std::printf("sums failed: %s\n", err ? err : "-");
+            printHttpLog();
             return 1;
         }
         if (!updateParseSha256Sums(sums, asset, expect)) {
@@ -2224,6 +2700,7 @@ int main(int argc, char **argv)
         long long got = 0;
         if (!fetchLinuxAssetToFile(assetUrl, file, sha, got, &err)) {
             std::printf("download failed: %s\n", err ? err : "-");
+            printHttpLog();
             return 1;
         }
         const bool match = lower(sha) == lower(expect);
@@ -2262,7 +2739,8 @@ int main(int argc, char **argv)
         std::printf("%s\n", hex.c_str());
         return 0;
     }
-    std::printf("usage: %s unit|check|download <tag> [asset]|helper deb|tar|hash <file>\n",
+    std::printf("usage: %s unit|check [proxy]|stale <cached> [proxy]|"
+                "download <tag> [asset]|helper deb|tar|hash <file>\n",
                 argv[0]);
     return 2;
 }

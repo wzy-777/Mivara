@@ -48,13 +48,36 @@ enum class UpdateState {
 struct UpdateInfo {
     UpdateState state = UpdateState::Idle;
     bool        is_download = false;  /* completion came from the download stage */
+    /* state=Available only because the refresh failed: 'remote_tag' is the
+     * last successfully checked release, 'detail' the refresh error. The
+     * release is still downloadable (same tag, hash still verified), but the
+     * UI must label it as stale. */
+    bool        stale = false;
     std::string remote_tag;           /* e.g. "v0.9.2" (Available and later) */
     std::string version;              /* e.g. "0.9.2" (Available and later) */
     std::string source;               /* "github" or "site" (official fallback) */
     std::string install_path;         /* absolute installer path (Downloaded) */
     std::string sha256;               /* expected installer hash (Downloaded) */
-    std::string detail;               /* failure token (Failed / cancel) */
+    std::string detail;               /* failure token (Failed / cancel / stale) */
+    /* Raw transport diagnostic for the last POSIX request (curl code/message,
+     * HTTP status, URL, which proxy variable was used). Never shown in the
+     * UI; the app writes it to app.log on the GUI thread. Empty on Windows. */
+    std::string error_log;
 };
+
+/* Proxy for the updater's in-process HTTP layer.
+ * POSIX: empty = follow https_proxy/HTTPS_PROXY/all_proxy/ALL_PROXY/http_proxy
+ * (and no_proxy), "direct" = never use a proxy, otherwise a proxy URL such as
+ * "http://127.0.0.1:7890" or "socks5h://127.0.0.1:1080".
+ * Windows keeps WinHTTP's system/automatic proxy; this value is ignored there.
+ * Safe to call before the worker starts; a running operation keeps its copy. */
+void updateSetProxy(const std::string &proxy);
+
+/* Seed the last known good release (config.ini's last_update_remote) so a
+ * failed refresh can report Available+stale and keep that release
+ * downloadable. An empty/invalid tag clears the cache. The worker updates it
+ * after every successful check; the app persists the value. */
+void updateSetCachedResult(const std::string &tag);
 
 /* Chinese text for a failure token ("" -> generic). */
 std::string updateErrorText(const std::string &detail);

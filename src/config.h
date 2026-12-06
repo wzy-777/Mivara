@@ -67,7 +67,16 @@ struct AppConfig
                                            the password (see auth.h) */
     int auth_iter = 120000;             /* PBKDF2-HMAC-SHA256 iterations */
     int tray_hint_shown = 0;            /* one-time "still running in tray" hint */
+    /* Updater proxy (POSIX only; Windows keeps WinHTTP's system proxy).
+     * empty = follow https_proxy/HTTPS_PROXY/all_proxy/ALL_PROXY/http_proxy
+     * (and no_proxy); "direct" = never use a proxy; otherwise a proxy URL
+     * such as http://127.0.0.1:7890 or socks5h://127.0.0.1:1080. */
+    std::string update_proxy;
     long long last_update_check = 0; /* unix seconds of the last attempt (runtime metadata) */
+    long long last_update_ok = 0;    /* unix seconds of the last SUCCESSFUL check */
+    long long last_update_fail = 0;  /* unix seconds of the last FAILED check; a
+                                        short automatic retry backoff */
+    std::string last_update_remote;  /* tag from the last successful check */
     std::string ignored_version;     /* e.g. "v0.9.2"; runtime metadata */
 };
 

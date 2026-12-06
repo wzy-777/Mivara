@@ -29,7 +29,10 @@
 #
 # Requirements (Debian/Ubuntu host): g++ make pkg-config libx11-dev
 # libxrandr-dev libsdl2-dev libsdl2-ttf-dev libavcodec-dev libavutil-dev libswscale-dev
-# libxi-dev libxfixes-dev patchelf dpkg-dev; runtime libxtst6 (stitch target, loaded with dlopen).
+# libxi-dev libxfixes-dev libcurl4-openssl-dev patchelf dpkg-dev; runtime libxtst6
+# (stitch target, loaded with dlopen).
+# libcurl is part of the non-system runtime closure: the portable tar bundles
+# it, and dpkg-shlibdeps adds libcurl4 to the .deb's Depends.
 # Run `make install-deps` first for the compiler libs.
 # ============================================================================
 

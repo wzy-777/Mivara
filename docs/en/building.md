@@ -46,6 +46,7 @@ make install-deps          # Linux/macOS/MSYS2 automatic install
 | libXtst (runtime) | XTest injection for the Linux stitch target (loaded with `dlopen`; the dev package is not needed) |
 | libXi-dev / libXfixes-dev | XInput2 / cursor hiding for the Linux stitch controller |
 | SDL2 / SDL2_ttf | Receiver rendering + GUI (CJK fonts) |
+| libcurl (development package) | In-process HTTPS for the update check/download (Linux/macOS; Windows uses WinHTTP) |
 | **FFmpeg** (libavcodec/libavutil/libswscale) | H.264/H.265/AV1 encode/decode (MSYS2: `mingw-w64-x86_64-ffmpeg`) |
 
 ## Building

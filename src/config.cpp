@@ -198,12 +198,34 @@ void applyKey(AppConfig &cfg, const std::string &key, const std::string &val)
         cfg.auth_iter = clampInt(v, 1, 10000000);    /* validated on use */
     } else if (key == "tray_hint_shown") {
         cfg.tray_hint_shown = (val == "1") ? 1 : 0;
+    } else if (key == "update_proxy") {
+        /* Keep the raw value (bounded, no control characters): the updater
+         * validates it and reports `proxy_config` instead of silently
+         * connecting directly. */
+        if (val.size() <= 256 && val.find_first_of("\r\n\t") == std::string::npos)
+            cfg.update_proxy = val;
     } else if (key == "last_update_check") {
         /* runtime metadata: reject garbage and future clock skew */
         long long v = strtoll(val.c_str(), nullptr, 10);
         long long now = (long long)time(nullptr);
         if (v < 0 || v > now) v = 0;
         cfg.last_update_check = v;
+    } else if (key == "last_update_ok") {
+        long long v = strtoll(val.c_str(), nullptr, 10);
+        long long now = (long long)time(nullptr);
+        if (v < 0 || v > now) v = 0;
+        cfg.last_update_ok = v;
+    } else if (key == "last_update_fail") {
+        long long v = strtoll(val.c_str(), nullptr, 10);
+        long long now = (long long)time(nullptr);
+        if (v < 0 || v > now) v = 0;
+        cfg.last_update_fail = v;
+    } else if (key == "last_update_remote") {
+        if (val.size() <= 32 &&
+            val.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                                  "abcdefghijklmnopqrstuvwxyz0123456789._-") ==
+                std::string::npos)
+            cfg.last_update_remote = val;
     } else if (key == "ignored_version") {
         if (!val.empty() && val.size() <= 32 &&
             val.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -314,7 +336,15 @@ bool configSave(const AppConfig &cfg)
         fprintf(f, "auth_hash=%s\n", cfg.auth_hash.c_str());
     fprintf(f, "auth_iter=%d\n", cfg.auth_iter);
     fprintf(f, "tray_hint_shown=%d\n", cfg.tray_hint_shown ? 1 : 0);
+    /* POSIX updater only; Windows keeps WinHTTP's system proxy. */
+    fputs("# update_proxy (Linux/macOS): empty = follow "
+          "https_proxy/all_proxy/http_proxy; direct = never use a proxy; "
+          "e.g. http://127.0.0.1:7890\n", f);
+    fprintf(f, "update_proxy=%s\n", cfg.update_proxy.c_str());
     fprintf(f, "last_update_check=%lld\n", cfg.last_update_check);
+    fprintf(f, "last_update_ok=%lld\n", cfg.last_update_ok);
+    fprintf(f, "last_update_fail=%lld\n", cfg.last_update_fail);
+    fprintf(f, "last_update_remote=%s\n", cfg.last_update_remote.c_str());
     fprintf(f, "ignored_version=%s\n", cfg.ignored_version.c_str());
     fclose(f);
 

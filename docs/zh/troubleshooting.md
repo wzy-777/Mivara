@@ -16,7 +16,7 @@
 | "MttVDD is installed, but no virtual monitor was exposed" | 驱动存在但无法启用或没有暴露显示器 | 检查设备管理器中的 Root\MttVDD 状态和 `vdd\install_log.txt`；详见[虚拟显示器驱动](virtual-display.md) |
 | 扩展模式黑屏 / 无画面 | 两端握手不一致（模式值 0=镜像 1=扩展） | 接收端与发送端使用同版本二进制 |
 | 断开后虚拟屏仍在「设置 → 屏幕」 | 旧版本只做 CCD 分离，或未以管理员运行 | 已修复：退出时禁用 Root\MttVDD 设备（需管理员权限运行 sender/app）。若日志出现 disable 失败，可在设备管理器手动禁用「Virtual Display Driver」。驱动说明见[虚拟显示器驱动](virtual-display.md) |
-| 「检查更新」失败（DNS 解析失败 / 请求超时 / 安全连接失败） | 检查只访问 `github.com`，直连不稳定时（企业网络或大陆网络常见）会失败，属预期降级 | 点设置页「打开下载页」用浏览器（走系统代理/VPN）手动下载安装；安装新版本前建议先在应用内「退出」，确保虚拟显示器正确卸载 |
+| 「检查更新」失败（DNS 解析失败 / 请求超时 / 安全连接失败 / 无法连接代理服务器等） | 检查只访问 `github.com`；直连不稳定时（企业网络或大陆网络常见）会失败。Linux/macOS 的更新走 libcurl，可读环境变量或 `config.ini` 的 `update_proxy`；若上次检查成功发现过新版本，界面会显示「无法刷新」并保留该版本可下载；原始 curl 诊断写入 `app.log` | 在 `~/.config/mivara/config.ini` 写入 `update_proxy=http://127.0.0.1:7890`（`direct` 表示强制直连，空表示跟随 `https_proxy` 等环境变量）后重启应用；Windows 使用系统代理。也可点「打开下载页」用浏览器（走系统代理/VPN）手动下载；安装新版本前建议先在应用内「退出」，确保虚拟显示器正确卸载 |
 | 点「下载更新」提示「未找到校验文件」 | 该 Release 未附带 `SHA256SUMS.txt` / `SHA256SUMS-linux.txt`（应用内安装要求有哈希锚点，缺失时不做应用内安装） | 用「打开下载页」手动下载安装即可 |
 | 点「下载更新」提示「当前架构暂无安装包」 | 该 Release 没有当前架构（如 aarch64）的固定名包 | 用「打开下载页」选择对应架构；或等待该架构的发布产物 |
 | Linux 点「立即安装」后应用退出但没有重启 | 提权安装被取消（pkexec 密码框）、apt 锁被占用或发行版依赖不满足 | 查看 `~/.cache/mivara/updates/install.log`，按日志手动执行 `sudo apt install ~/.cache/mivara/updates/Mivara-linux-*.deb`，便携包则解压后运行 `./install.sh` |

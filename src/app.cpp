@@ -1068,8 +1068,14 @@ static bool   g_ui_dirty = true;            /* state changed since last paint */
 static Uint32 g_last_frame_ms = 0;          /* SDL_GetTicks() of last paint  */
 
 /* update check (the worker + state live in update.cpp; the UI polls) */
-static bool   g_upd_auto_checked = false;   /* at most one auto check per launch */
+static bool   g_upd_auto_checked = false;   /* automatic check armed/scheduled */
 static Uint32 g_upd_auto_at = 0;            /* SDL_GetTicks() deadline for it */
+/* A successful check suppresses the next automatic one for 24 h; a failed
+ * attempt only backs off for 30 min, so a transient network blip at launch
+ * does not hide updates for a whole day. */
+static const long long kUpdAutoOkSec = 86400;
+static const long long kUpdAutoFailSec = 30 * 60;
+static const Uint32    kUpdAutoRetryMs = 30u * 60u * 1000u;
 static bool   g_upd_installing = false;     /* installer hand-over already begun */
 static bool   g_upd_auto_install = false;   /* header button asked for the whole
                                              * download→install run */
@@ -2617,9 +2623,9 @@ static bool updateIsIgnored(const UpdateInfo &ui)
 }
 
 /** True while the header update button has something to say: a release is
- * waiting (or ignored — then it stays away), it is being fetched, or it is on
- * disk ready to install. A failed check/download does NOT resurrect it; that
- * lives in the 更新 card, which is where the retry labels are. */
+ * waiting (fresh, or stale from a failed refresh), being fetched, or on disk
+ * ready to install. Ignored releases stay away. A failed check with no cached
+ * release does NOT resurrect it; that lives in the 更新 card instead. */
 static bool updateBadgeVisible(const UpdateInfo &ui)
 {
     switch (ui.state) {
@@ -2641,6 +2647,14 @@ static std::string updateStatusText(const UpdateInfo &ui, SDL_Color &col)
         col = THEME.success;
         return "已是最新版本";
     case UpdateState::Available:
+        if (ui.stale) {
+            /* Refresh failed, but a previously verified newer release is
+             * still offered. Keep that result visible and downloadable. */
+            col = THEME.warning;
+            return "无法刷新：" + updateErrorText(ui.detail) +
+                   "（上次发现新版本 " + ui.remote_tag + "）" +
+                   (updateIsIgnored(ui) ? "·已忽略" : "");
+        }
         col = THEME.success;
         return "发现新版本 " + ui.remote_tag +
                (ui.source == "site" ? "（官网）" : "") +
@@ -2660,6 +2674,21 @@ static std::string updateStatusText(const UpdateInfo &ui, SDL_Color &col)
         col = THEME.success;
         return "更新包已下载，点击「立即安装」";
     case UpdateState::Failed:
+        /* A failed refresh must not hide what the last successful check knew:
+         * say 「无法刷新」 and show the cached result, keeping the retry and
+         * download-page buttons. Only a check with no cache is a failure. */
+        if (!ui.is_download && g_cfg.last_update_ok > 0) {
+            col = THEME.warning;
+            std::string s = "无法刷新：" + updateErrorText(ui.detail);
+            if (!g_cfg.last_update_remote.empty() &&
+                updateVersionGreater(g_cfg.last_update_remote, MIVARA_VERSION))
+                s += "（上次发现新版本 " + g_cfg.last_update_remote +
+                     (g_cfg.ignored_version == g_cfg.last_update_remote
+                          ? "，已忽略" : "") + "）";
+            else
+                s += "（上次检查为最新）";
+            return s;
+        }
         col = THEME.danger;
         return (ui.is_download ? "下载失败：" : "检查失败：") + updateErrorText(ui.detail);
     case UpdateState::Idle:
@@ -2678,8 +2707,10 @@ static std::string updateStatusText(const UpdateInfo &ui, SDL_Color &col)
  * at BODY_X + 20 (180) and stops 16px short of the leftmost button. */
 static int updateTextMaxW(const UpdateInfo &ui)
 {
-    if (ui.state == UpdateState::Available) return 246;   /* 忽略此版本 at x=442 */
-    if (ui.state == UpdateState::Failed)    return 380;   /* 打开下载页 at x=576 */
+    /* A stale Available has no 忽略此版本 button, so it gets the wider row. */
+    if (ui.state == UpdateState::Available)
+        return ui.stale ? 380 : 246;                      /* 重试 at x=576 */
+    if (ui.state == UpdateState::Failed) return 380;      /* 打开下载页 at x=576 */
     return 514;                                           /* primary only (x=710) */
 }
 
@@ -6717,13 +6748,16 @@ static void buildButtons()
                 const bool canDl = updateDownloadSupported();
                 UpdateInfo ui = updateGetInfo();
                 const int y = SET_UPD_Y + 44;
-                if (ui.state == UpdateState::Available)
+                if (ui.state == UpdateState::Available && !ui.stale)
                     addButton(442, y, 126, 32,
                               updateIsIgnored(ui) ? "取消忽略" : "忽略此版本",
                               BTN_SET_UPD_IGNORE, BTN_V_SECONDARY);
                 if (ui.state == UpdateState::Failed ||
-                    (ui.state == UpdateState::Available && canDl))
+                    (ui.state == UpdateState::Available && canDl && !ui.stale))
                     addButton(576, y, 126, 32, "打开下载页", BTN_SET_UPD_PAGE,
+                              BTN_V_SECONDARY);
+                if (ui.state == UpdateState::Available && ui.stale)
+                    addButton(576, y, 126, 32, "重试", BTN_SET_UPD_CHECK,
                               BTN_V_SECONDARY);
                 const char *lbl = "检查更新";
                 int id = BTN_SET_UPD_CHECK;
@@ -7618,7 +7652,9 @@ static void renderScreen(int mousex, int mousey)
                 if (g_hot == BTN_UPD_NOTICE || g_press == BTN_UPD_NOTICE)
                     fillRoundRect(g_ren, r, THEME.radius, withAlpha(WHITE, 0x1F));
                 std::string msg = dn ? ("新版本 " + ui.remote_tag + " 已下载 · 前往设置安装")
-                                     : ("发现新版本 " + ui.remote_tag + " · 前往设置更新");
+                                     : ("发现新版本 " + ui.remote_tag +
+                                        (ui.stale ? "（无法刷新）" : "") +
+                                        " · 前往设置更新");
                 drawTextIn(g_ren, msg, r, dn ? THEME.onSuccessTint : THEME.onPrimaryTint,
                            g_fontBS, ALIGN_CENTER);
             }
@@ -8695,6 +8731,9 @@ static void onButton(int id, bool file_window = false)
         const bool stitch_drop_changed =
             next.file_drop_send != g_cfg.file_drop_send;
         next.last_update_check = g_cfg.last_update_check;
+        next.last_update_ok = g_cfg.last_update_ok;
+        next.last_update_fail = g_cfg.last_update_fail;
+        next.last_update_remote = g_cfg.last_update_remote;
         next.ignored_version = g_cfg.ignored_version;
         next.tray_hint_shown = g_cfg.tray_hint_shown;
         if (!configSave(next)) {
@@ -8703,6 +8742,7 @@ static void onButton(int id, bool file_window = false)
             break;
         }
         g_cfg = next;
+        updateSetProxy(g_cfg.update_proxy);   /* no-op unless config.ini changed */
         g_status_note.clear();
         g_status_tone = StatusTone::Success;
         /* 授权方式：保存设置只做策略热更新。接收的启动/停止由「允许其他设备连接」
@@ -9069,6 +9109,8 @@ int main(int argc, char *argv[])
     }
 
     configLoad(g_cfg);
+    updateSetProxy(g_cfg.update_proxy);   /* POSIX; Windows keeps WinHTTP */
+    updateSetCachedResult(g_cfg.last_update_remote);
     g_hist = historyLoad();
 
     /* The stored appearance must be applied before the first frame. An
@@ -9535,28 +9577,79 @@ int main(int argc, char *argv[])
                     }
                     else if (upd.state == UpdateState::Failed) {
                         g_upd_auto_install = false;
-                        logPush("[gui] 更新下载失败：" + updateErrorText(upd.detail));
+                        logPush("[gui] 更新下载失败：" + updateErrorText(upd.detail) +
+                                (upd.error_log.empty() ? "" : "（" + upd.error_log + "）"));
                     }
                 } else {
-                    /* every finished check refreshes the 24 h throttle */
                     g_cfg.last_update_check = (long long)std::time(nullptr);
+                    const bool aborted = (upd.state == UpdateState::Failed &&
+                                          upd.detail == "aborted");
+                    const bool refresh_failed = upd.stale ||
+                        (upd.state == UpdateState::Failed && !aborted);
+                    if (upd.stale) {
+                        /* A failed refresh with a cached release: keep the
+                         * last good result (and its tag downloadable) and
+                         * only record the failure time. */
+                        g_cfg.last_update_fail = g_cfg.last_update_check;
+                    } else if (upd.state == UpdateState::Available ||
+                               upd.state == UpdateState::UpToDate) {
+                        g_cfg.last_update_ok = g_cfg.last_update_check;
+                        g_cfg.last_update_fail = 0;
+                        g_cfg.last_update_remote =
+                            (upd.state == UpdateState::Available) ? upd.remote_tag
+                                                                  : std::string();
+                    } else if (!aborted) {
+                        g_cfg.last_update_fail = g_cfg.last_update_check;
+                    }
+                    if (refresh_failed) {
+                        /* Short in-session backoff instead of waiting for the
+                         * next launch (or a whole day). */
+                        g_upd_auto_checked = false;
+                        g_upd_auto_at = SDL_GetTicks() + kUpdAutoRetryMs;
+                    } else {
+                        g_upd_auto_checked = true;   /* cancel any pending retry */
+                    }
                     configSave(g_cfg);
-                    if (upd.state == UpdateState::Available)
+                    if (upd.stale)
+                        logPush("[gui] 更新检查失败：" + updateErrorText(upd.detail) +
+                                "（沿用上次结果 " + upd.remote_tag + "）" +
+                                (upd.error_log.empty() ? "" : "（" + upd.error_log + "）"));
+                    else if (upd.state == UpdateState::Available)
                         logPush("[gui] 更新检查：发现新版本 " + upd.remote_tag);
                     else if (upd.state == UpdateState::UpToDate)
                         logPush(std::string("[gui] 更新检查：已是最新版本（v") +
                                 MIVARA_VERSION + "）");
-                    else
-                        logPush("[gui] 更新检查失败：" + updateErrorText(upd.detail));
+                    else if (!aborted)
+                        logPush("[gui] 更新检查失败：" + updateErrorText(upd.detail) +
+                                (upd.error_log.empty() ? "" : "（" + upd.error_log + "）"));
                 }
             }
-            /* one delayed automatic check per launch (default on, 24 h throttle;
-             * manual checks are never throttled) */
+            /* Automatic check: due after 24 h since a SUCCESS, or 30 min after
+             * a FAILURE (manual checks themselves are never throttled). A
+             * failed check schedules an in-session retry in 30 min; if a
+             * previous session failed recently, this launch waits out the
+             * remainder instead of skipping the whole launch. */
             if (!g_upd_auto_checked && g_cfg.auto_check_update &&
                 SDL_GetTicks() >= g_upd_auto_at) {
-                g_upd_auto_checked = true;
-                if ((long long)std::time(nullptr) - g_cfg.last_update_check >= 86400)
+                const long long now = (long long)std::time(nullptr);
+                const bool ok_fresh =
+                    g_cfg.last_update_ok > 0 &&
+                    now - g_cfg.last_update_ok < kUpdAutoOkSec;
+                const bool fail_fresh =
+                    !ok_fresh && g_cfg.last_update_fail > 0 &&
+                    now - g_cfg.last_update_fail < kUpdAutoFailSec;
+                if (ok_fresh) {
+                    g_upd_auto_checked = true;
+                } else if (fail_fresh) {
+                    long long wait = kUpdAutoFailSec -
+                                     (now - g_cfg.last_update_fail);
+                    if (wait <= 0) wait = 1;
+                    if (wait > kUpdAutoFailSec) wait = kUpdAutoFailSec;
+                    g_upd_auto_at = SDL_GetTicks() + (Uint32)(wait * 1000);
+                } else {
+                    g_upd_auto_checked = true;
                     updateCheckStart();
+                }
             }
         }
 

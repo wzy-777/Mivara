@@ -71,6 +71,15 @@ ifeq ($(UNAME_S),Linux)
 
     CXXFLAGS += -D_REENTRANT -D_FILE_OFFSET_BITS=64
     NET_LIBS := -lpthread
+    # libcurl: in-process HTTPS for the POSIX updater (update.cpp). Windows
+    # keeps WinHTTP, so these stay empty there.
+    ifneq ($(shell pkg-config --exists libcurl 2>/dev/null && echo 1),)
+        CURL_CFLAGS := $(shell pkg-config --cflags libcurl)
+        CURL_LIBS   := $(shell pkg-config --libs   libcurl)
+    else
+        CURL_CFLAGS :=
+        CURL_LIBS   := -lcurl
+    endif
     # GCC 6/7/8 keep std::filesystem in a separate library.
     GCC_MAJOR := $(shell $(CXX) -dumpversion | cut -d. -f1)
     ifneq ($(filter 6 7 8,$(GCC_MAJOR)),)
@@ -97,6 +106,10 @@ ifeq ($(UNAME_S),Darwin)
 
     CXXFLAGS += -D_FILE_OFFSET_BITS=64
     NET_LIBS := -lpthread
+    # System libcurl from the SDK (Homebrew's curl is keg-only, so it is not
+    # found through -L$(BREW_PREFIX)/lib and needs no package).
+    CURL_CFLAGS :=
+    CURL_LIBS   := -lcurl
     SENDER_LIBS   := $(NET_LIBS) $(OPT_FLAGS) -framework CoreGraphics -framework CoreFoundation
     RECEIVER_LIBS := $(SDL_LIBS) $(NET_LIBS) $(OPT_FLAGS)
     APP_LIBS      := $(SDL_LIBS) $(NET_LIBS) $(OPT_FLAGS)
@@ -164,6 +177,9 @@ endif
 # sender + receiver link the codec stack (app stays FFmpeg-free)
 SENDER_LIBS   += $(FFMPEG_LIBS)
 RECEIVER_LIBS += $(FFMPEG_LIBS)
+
+# app links libcurl on POSIX (empty on Windows: WinHTTP is in APP_LIBS above)
+APP_LIBS += $(CURL_LIBS)
 
 # Windows: copy the mingw64 runtime DLL closure into bin/ (wired into 'all')
 ifeq ($(OS),Windows_NT)
@@ -264,6 +280,9 @@ $(OBJ_APP) $(OBJ_RECEIVER) $(OBJ_THEME): CXXFLAGS += $(SDL_CFLAGS)
 # codec.o needs FFmpeg headers
 $(OBJ_CODEC): CXXFLAGS += $(FFMPEG_CFLAGS)
 
+# update.o needs libcurl headers on POSIX (empty on Windows)
+$(OBJ_UPDATE): CXXFLAGS += $(CURL_CFLAGS)
+
 # Header Change Tracking Maps
 $(OBJ_DISCOVER): $(SRCDIR)/discover.h
 $(OBJ_PORTS): $(SRCDIR)/ports.h
@@ -272,7 +291,7 @@ $(OBJ_VDD): $(SRCDIR)/vdd.h
 $(OBJ_CODEC): $(SRCDIR)/codec.h $(SRCDIR)/proto.h
 $(OBJ_CONFIG): $(SRCDIR)/config.h
 $(OBJ_HISTORY): $(SRCDIR)/history.h
-$(OBJ_UPDATE): $(SRCDIR)/update.h $(SRCDIR)/version.h
+$(OBJ_UPDATE): $(SRCDIR)/update.h $(SRCDIR)/auth.h $(SRCDIR)/version.h
 $(OBJ_THEME): $(SRCDIR)/theme.h
 $(OBJ_KVM): $(SRCDIR)/kvm.h $(SRCDIR)/kvm_core.h $(SRCDIR)/kvm_event_queue.h $(SRCDIR)/kvm_target.h $(SRCDIR)/proto.h $(SRCDIR)/auth.h $(SRCDIR)/drop.h $(SRCDIR)/kvm_ghost_x11.h
 $(OBJ_KVM_CORE): $(SRCDIR)/kvm_core.h $(SRCDIR)/kvm.h $(SRCDIR)/proto.h $(SRCDIR)/auth.h
@@ -444,6 +463,19 @@ check:
         fi; \
     fi
 	@echo "========================================="
+	@echo "  libcurl (POSIX updater, app only):"
+	@if [ "$(PLATFORM)" = "windows" ]; then \
+        echo "    N/A  Windows uses WinHTTP"; \
+    elif pkg-config --exists libcurl 2>/dev/null; then \
+        echo "    OK  libcurl $$(pkg-config --modversion libcurl)"; \
+    elif [ "$(PLATFORM)" = "macos" ]; then \
+        echo "    OK  system libcurl (macOS SDK)"; \
+    elif [ -f /usr/include/curl/curl.h ] || [ -f /usr/include/*/curl/curl.h ]; then \
+        echo "    OK  libcurl headers (no pkg-config)"; \
+    else \
+        echo "    NOT FOUND  libcurl headers  <-- required for the update check"; \
+    fi
+	@echo "========================================="
 
 # Linux release packages: portable rebuild + tar.gz + .deb + SHA256SUMS.
 # Deliberately has no prerequisites: the script runs "make clean" itself so a
@@ -461,14 +493,15 @@ install-deps:
 	@if command -v apt-get >/dev/null 2>&1; then \
         sudo apt-get update && \
         sudo apt-get install -y g++ make libx11-dev libxrandr-dev libsdl2-dev libsdl2-ttf-dev \
-            libavcodec-dev libavutil-dev libswscale-dev libxtst6 libxi-dev libxfixes-dev; \
+            libavcodec-dev libavutil-dev libswscale-dev libxtst6 libxi-dev libxfixes-dev \
+            libcurl4-openssl-dev; \
 	elif command -v dnf >/dev/null 2>&1; then \
         sudo dnf install -y gcc-c++ make libX11-devel libXrandr-devel SDL2-devel SDL2_ttf-devel \
-            ffmpeg-free-devel libXtst libXi-devel libXfixes-devel || sudo dnf install -y gcc-c++ make libX11-devel libXrandr-devel \
-            SDL2-devel SDL2_ttf-devel ffmpeg-devel libXtst libXi-devel libXfixes-devel; \
+            ffmpeg-free-devel libXtst libXi-devel libXfixes-devel libcurl-devel || sudo dnf install -y gcc-c++ make libX11-devel libXrandr-devel \
+            SDL2-devel SDL2_ttf-devel ffmpeg-devel libXtst libXi-devel libXfixes-devel libcurl-devel; \
 	elif command -v yum >/dev/null 2>&1; then \
         sudo yum install -y gcc-c++ make libX11-devel libXrandr-devel SDL2-devel SDL2_ttf-devel \
-            ffmpeg-devel libXtst libXi-devel libXfixes-devel; \
+            ffmpeg-devel libXtst libXi-devel libXfixes-devel libcurl-devel; \
 	elif command -v pacman >/dev/null 2>&1; then \
         if [ -n "$$MINGW_PACKAGE_PREFIX" ]; then \
             pacman -S --needed --noconfirm \
@@ -478,7 +511,7 @@ install-deps:
                 "$${MINGW_PACKAGE_PREFIX}-SDL2_ttf" \
                 "$${MINGW_PACKAGE_PREFIX}-ffmpeg"; \
         else \
-            sudo pacman -S --needed --noconfirm gcc make libx11 libxrandr sdl2 sdl2_ttf ffmpeg libxtst libxi libxfixes; \
+            sudo pacman -S --needed --noconfirm gcc make libx11 libxrandr sdl2 sdl2_ttf ffmpeg libxtst libxi libxfixes curl; \
         fi; \
 	elif command -v brew >/dev/null 2>&1; then \
         brew install sdl2 sdl2_ttf ffmpeg; \
@@ -492,6 +525,7 @@ install-deps:
         echo "  libSDL2-dev"; \
         echo "  libSDL2-ttf-dev  (GUI launcher)"; \
         echo "  libavcodec-dev libavutil-dev libswscale-dev  (H.264/H.265/AV1)"; \
+        echo "  libcurl-dev  (POSIX in-app update check)"; \
     fi
 	@echo "Done"
 
