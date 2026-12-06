@@ -101,6 +101,11 @@ typedef int plat_sock_t;
 #define ACCEPT_LEN_T socklen_t
 #endif
 
+#ifdef __linux__
+#include <X11/Xlib.h>
+#include <X11/extensions/Xrandr.h>
+#endif
+
 /* ── GPU Operation constants (must match gpu_accelerate.h) ──────────────── */
 #ifndef GPU_OP_COMPRESS
 #define GPU_OP_PING 0xFF
@@ -1172,10 +1177,116 @@ static void showLegacyPeerError()
 }
 
 /* ══════════════════════════════════════════════════════════════════════════
- * QUERY THIS RECEIVER'S DISPLAY SIZE via SDL2
+ * QUERY THIS RECEIVER'S DISPLAY SIZE
+ *
+ * The handshake workers answer the zero-dimension probe from dispCacheGet(),
+ * so the cache must stay fresh while the receiver is idle. On Linux, read
+ * XRandR's live state: SDL caches SDL_GetCurrentDisplayMode() until the video
+ * subsystem is re-initialised, so a long-lived SDL cannot see a hot-plug or
+ * mode change — but re-initialising SDL once per second churned the NVIDIA
+ * GLX driver and crashed it after ~20 h idle on Jetson (SIGSEGV inside
+ * libnvidia-glcore). Windows and macOS keep the SDL probe: the per-monitor
+ * DPI hint is required there and no repeat-init crash has been observed.
  * ══════════════════════════════════════════════════════════════════════════ */
+#ifdef __linux__
+/* Prefer the primary output's CRTC, matching SDL's display 0. Fall back to
+ * the first connected output, then the first active CRTC, then the root
+ * window size (pre-RandR X servers). Returns false when there is no X
+ * display at all (headless launch). */
+static bool x11DisplaySize(int &out_w, int &out_h)
+{
+    Display *dpy = XOpenDisplay(nullptr);
+    if (!dpy) return false;
+
+    bool ok = false;
+    Window root = DefaultRootWindow(dpy);
+    int event_base = 0, error_base = 0;
+    int major = 0, minor = 0;
+    XRRScreenResources *res = nullptr;
+    if (XRRQueryExtension(dpy, &event_base, &error_base) &&
+        XRRQueryVersion(dpy, &major, &minor)) {
+        /* XRRGetScreenResourcesCurrent is RandR 1.3; the round-trip version
+         * is the only option on a 1.2 server. */
+        if (major > 1 || (major == 1 && minor >= 3))
+            res = XRRGetScreenResourcesCurrent(dpy, root);
+        else
+            res = XRRGetScreenResources(dpy, root);
+    }
+
+    RRCrtc crtc = None;
+    if (res) {
+        if (major > 1 || (major == 1 && minor >= 3)) {
+            RROutput primary = XRRGetOutputPrimary(dpy, root);
+            if (primary != None) {
+                XRROutputInfo *oi = XRRGetOutputInfo(dpy, res, primary);
+                if (oi) {
+                    if (oi->crtc != None) crtc = oi->crtc;
+                    XRRFreeOutputInfo(oi);
+                }
+            }
+        }
+        for (int i = 0; crtc == None && i < res->noutput; i++) {
+            XRROutputInfo *oi = XRRGetOutputInfo(dpy, res, res->outputs[i]);
+            if (!oi) continue;
+            if (oi->connection == RR_Connected && oi->crtc != None)
+                crtc = oi->crtc;
+            XRRFreeOutputInfo(oi);
+        }
+        for (int i = 0; crtc == None && i < res->ncrtc; i++) {
+            XRRCrtcInfo *ci = XRRGetCrtcInfo(dpy, res, res->crtcs[i]);
+            if (!ci) continue;
+            if (ci->mode != None && ci->width > 0 && ci->height > 0)
+                crtc = res->crtcs[i];
+            XRRFreeCrtcInfo(ci);
+        }
+    }
+
+    if (crtc != None) {
+        XRRCrtcInfo *ci = XRRGetCrtcInfo(dpy, res, crtc);
+        if (ci) {
+            /* Mode dimensions are always unrotated; apply the CRTC rotation
+             * so a portrait display reports its visible pixel size. */
+            int w = (int)ci->width, h = (int)ci->height;
+            for (int i = 0; i < res->nmode; i++) {
+                if (res->modes[i].id == ci->mode) {
+                    w = (int)res->modes[i].width;
+                    h = (int)res->modes[i].height;
+                    break;
+                }
+            }
+            if (ci->rotation & (RR_Rotate_90 | RR_Rotate_270))
+                std::swap(w, h);
+            if (w > 0 && h > 0) {
+                out_w = w;
+                out_h = h;
+                ok = true;
+            }
+            XRRFreeCrtcInfo(ci);
+        }
+    }
+
+    if (!ok) {
+        out_w = DisplayWidth(dpy, DefaultScreen(dpy));
+        out_h = DisplayHeight(dpy, DefaultScreen(dpy));
+        ok = out_w > 0 && out_h > 0;
+    }
+
+    if (res) XRRFreeScreenResources(res);
+    XCloseDisplay(dpy);
+    return ok;
+}
+#endif
+
 static void queryMyDisplaySize()
 {
+#ifdef __linux__
+    int w = 0, h = 0;
+    if (x11DisplaySize(w, h)) {
+        MY_DISPLAY_WIDTH = w;
+        MY_DISPLAY_HEIGHT = h;
+        dispCacheSet(w, h);
+    }
+#else
     /* Ask SDL for physical pixels. Without this the process stays DPI
      * virtualised (the receiver has no dpiAware manifest), so at 150 %
      * scaling SDL_GetCurrentDisplayMode reports 1280x720 for a 1920x1080
@@ -1198,6 +1309,7 @@ static void queryMyDisplaySize()
         dispCacheSet(dm.w, dm.h);
     }
     SDL_Quit();
+#endif
 }
 
 /* Thread-safe IPv4 text form. inet_ntoa() returns a per-process static buffer
@@ -2783,10 +2895,11 @@ int main(int argc, char* argv[])
             }
         }
         if (!have) {
-            /* Keep the display-size probe honest while the receiver is idle:
+            /* Keep the display-size cache honest while the receiver is idle:
              * a monitor change or dock replug must not leave the sender
-             * sizing its virtual display from a stale cache. SDL stays on
-             * this thread; once per second is enough and cheap. */
+             * sizing its virtual display from a stale cache. The platform
+             * query reads live state (XRandR on Linux; SDL on Windows/macOS);
+             * once per second is enough. */
             static int64_t last_disp = 0;
             const int64_t now = steadyMs();
             if (now - last_disp >= 1000) {

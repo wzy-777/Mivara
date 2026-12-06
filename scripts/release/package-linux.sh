@@ -28,7 +28,7 @@
 # aarch64 on ubuntu-22.04-arm. A local run can only build the host arch.
 #
 # Requirements (Debian/Ubuntu host): g++ make pkg-config libx11-dev
-# libsdl2-dev libsdl2-ttf-dev libavcodec-dev libavutil-dev libswscale-dev
+# libxrandr-dev libsdl2-dev libsdl2-ttf-dev libavcodec-dev libavutil-dev libswscale-dev
 # libxi-dev libxfixes-dev patchelf dpkg-dev; runtime libxtst6 (stitch target, loaded with dlopen).
 # Run `make install-deps` first for the compiler libs.
 # ============================================================================

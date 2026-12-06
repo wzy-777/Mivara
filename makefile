@@ -77,7 +77,8 @@ ifeq ($(UNAME_S),Linux)
         NET_LIBS += -lstdc++fs
     endif
     SENDER_LIBS   := $(NET_LIBS) $(OPT_FLAGS) -lX11 -lXi -lXfixes -ldl
-    RECEIVER_LIBS := $(SDL_LIBS) $(NET_LIBS) $(OPT_FLAGS) -lX11 -ldl
+    # -lXrandr: receiver's live display-size probe (src/receiver.cpp)
+    RECEIVER_LIBS := $(SDL_LIBS) $(NET_LIBS) $(OPT_FLAGS) -lX11 -lXrandr -ldl
     APP_LIBS      := $(SDL_LIBS) $(NET_LIBS) $(OPT_FLAGS)
     RES_ADMIN     :=
 endif
@@ -459,14 +460,14 @@ install-deps:
 	@echo "Installing dependencies..."
 	@if command -v apt-get >/dev/null 2>&1; then \
         sudo apt-get update && \
-        sudo apt-get install -y g++ make libx11-dev libsdl2-dev libsdl2-ttf-dev \
+        sudo apt-get install -y g++ make libx11-dev libxrandr-dev libsdl2-dev libsdl2-ttf-dev \
             libavcodec-dev libavutil-dev libswscale-dev libxtst6 libxi-dev libxfixes-dev; \
 	elif command -v dnf >/dev/null 2>&1; then \
-        sudo dnf install -y gcc-c++ make libX11-devel SDL2-devel SDL2_ttf-devel \
-            ffmpeg-free-devel libXtst libXi-devel libXfixes-devel || sudo dnf install -y gcc-c++ make libX11-devel \
+        sudo dnf install -y gcc-c++ make libX11-devel libXrandr-devel SDL2-devel SDL2_ttf-devel \
+            ffmpeg-free-devel libXtst libXi-devel libXfixes-devel || sudo dnf install -y gcc-c++ make libX11-devel libXrandr-devel \
             SDL2-devel SDL2_ttf-devel ffmpeg-devel libXtst libXi-devel libXfixes-devel; \
 	elif command -v yum >/dev/null 2>&1; then \
-        sudo yum install -y gcc-c++ make libX11-devel SDL2-devel SDL2_ttf-devel \
+        sudo yum install -y gcc-c++ make libX11-devel libXrandr-devel SDL2-devel SDL2_ttf-devel \
             ffmpeg-devel libXtst libXi-devel libXfixes-devel; \
 	elif command -v pacman >/dev/null 2>&1; then \
         if [ -n "$$MINGW_PACKAGE_PREFIX" ]; then \
@@ -477,7 +478,7 @@ install-deps:
                 "$${MINGW_PACKAGE_PREFIX}-SDL2_ttf" \
                 "$${MINGW_PACKAGE_PREFIX}-ffmpeg"; \
         else \
-            sudo pacman -S --needed --noconfirm gcc make libx11 sdl2 sdl2_ttf ffmpeg libxtst libxi libxfixes; \
+            sudo pacman -S --needed --noconfirm gcc make libx11 libxrandr sdl2 sdl2_ttf ffmpeg libxtst libxi libxfixes; \
         fi; \
 	elif command -v brew >/dev/null 2>&1; then \
         brew install sdl2 sdl2_ttf ffmpeg; \
@@ -485,6 +486,7 @@ install-deps:
         echo "Unsupported package manager.  Install manually:"; \
         echo "  g++ / clang++ (C++17)"; \
         echo "  libX11-dev  (Linux screen capture / stitch target)"; \
+        echo "  libxrandr-dev  (Linux receiver display-size probe)"; \
         echo "  libXtst6 or libXtst  (Linux stitch target, loaded at runtime)"; \
         echo "  libXi-devel libXfixes-devel  (Linux stitch controller)"; \
         echo "  libSDL2-dev"; \

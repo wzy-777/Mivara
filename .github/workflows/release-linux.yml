@@ -63,7 +63,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config libx11-dev libsdl2-dev libsdl2-ttf-dev \
+            build-essential pkg-config libx11-dev libxrandr-dev libsdl2-dev libsdl2-ttf-dev \
             libavcodec-dev libavutil-dev libswscale-dev libxi-dev libxfixes-dev dpkg-dev patchelf
 
       - name: Build and package
