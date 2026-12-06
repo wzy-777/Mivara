@@ -1,6 +1,6 @@
 #ifndef MIVARA_VERSION_H
 #define MIVARA_VERSION_H
 
-#define MIVARA_VERSION "0.12.6"
+#define MIVARA_VERSION "0.12.7"
 
 #endif
