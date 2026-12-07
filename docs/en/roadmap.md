@@ -28,6 +28,7 @@ The list below tracks shipped and planned features in order; `[x]` means shipped
 - [x] Stitch file drop (drag to the edge, release over a file manager/desktop folder; copy-only, never moves or deletes the source; on by default on both ends (either end can turn it off). Both directions work on Windows and Linux/X11)
 - [x] Linux reverse drag (facing-edge XDND strip + the controller's 8087 reverse listener)
 - [ ] Capture a real icon/thumbnail from a Linux drag source (XDND provides no drag image; a Linux source currently shows a self-drawn card)
+- [x] Clipboard sync (text, images and regular files, bidirectional during a cast/extend/stitch session; 8088 admits only the current session's peer; files are copied eagerly into the peer's temp folder and SHA-256 verified; on by default and live-switchable. Native on Windows, text-only on macOS, platform clipboard tools on Linux)
 - [x] Connection authorization (allow any / password only / manual approval, allow any by default; one policy for 8081 and 8084, session tokens for 8082/8083)
 - [x] Receive status bar and independent "allow connections / auto-receive" switches
 - [x] Windows tray (close hides, session keeps running, single-instance wake, quit confirmation)

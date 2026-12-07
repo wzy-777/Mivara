@@ -794,7 +794,13 @@ void serveClient(kvm_sock_t client, const std::string &peer_ip,
 {
     KvmTargetGrant grant;
     if (!targetBegin(client, peer_ip, running, auth, grant)) return;
+    /* Publish the authorized peer for the companion 8088 clipboard service;
+     * every exit path below (including a shutdown mid-session) clears it. */
+    if (auth && auth->session_notify)
+        auth->session_notify(peer_ip.c_str(), 1, auth->ctx);
     targetLoop(client, peer_ip, running, auth, grant);
+    if (auth && auth->session_notify)
+        auth->session_notify(peer_ip.c_str(), 0, auth->ctx);
 }
 
 } /* namespace */

@@ -245,6 +245,7 @@ OBJ_TRAY     := $(BUILDDIR)/tray.o
 OBJ_DROP     := $(BUILDDIR)/drop.o
 OBJ_DROPSHELL := $(BUILDDIR)/dropshell.o
 OBJ_FILEXFER := $(BUILDDIR)/filexfer.o
+OBJ_CLIPBOARD := $(BUILDDIR)/clipboard.o
 OBJ_STITCHCAP := $(BUILDDIR)/stitchcap.o
 OBJ_CAPTURE_DDA := $(BUILDDIR)/capture_dda.o
 
@@ -323,20 +324,21 @@ $(OBJ_DROP): $(SRCDIR)/drop.h $(SRCDIR)/auth.h $(SRCDIR)/dropshell.h
 $(OBJ_DROPSHELL): $(SRCDIR)/drop.h $(SRCDIR)/dropshell.h
 $(OBJ_STITCHCAP): $(SRCDIR)/drop.h
 $(OBJ_FILEXFER): $(SRCDIR)/filexfer.h $(SRCDIR)/auth.h $(SRCDIR)/proto.h
+$(OBJ_CLIPBOARD): $(SRCDIR)/clipboard.h $(SRCDIR)/auth.h
 $(OBJ_CAPTURE_DDA): $(SRCDIR)/capture_dda.h
-$(OBJ_SENDER): $(SRCDIR)/discover.h $(SRCDIR)/gpu_accelerate.h $(SRCDIR)/kvm.h $(SRCDIR)/drop.h $(SRCDIR)/ports.h $(SRCDIR)/vdd.h $(SRCDIR)/codec.h $(SRCDIR)/proto.h $(SRCDIR)/auth.h $(SRCDIR)/version.h $(SRCDIR)/capture_dda.h
-$(OBJ_RECEIVER): $(SRCDIR)/discover.h $(SRCDIR)/gpu_accelerate.h $(SRCDIR)/kvm.h $(SRCDIR)/drop.h $(SRCDIR)/filexfer.h $(SRCDIR)/ports.h $(SRCDIR)/codec.h $(SRCDIR)/proto.h $(SRCDIR)/auth.h $(SRCDIR)/config.h $(SRCDIR)/version.h
+$(OBJ_SENDER): $(SRCDIR)/discover.h $(SRCDIR)/gpu_accelerate.h $(SRCDIR)/kvm.h $(SRCDIR)/drop.h $(SRCDIR)/clipboard.h $(SRCDIR)/ports.h $(SRCDIR)/vdd.h $(SRCDIR)/codec.h $(SRCDIR)/proto.h $(SRCDIR)/auth.h $(SRCDIR)/version.h $(SRCDIR)/capture_dda.h
+$(OBJ_RECEIVER): $(SRCDIR)/discover.h $(SRCDIR)/gpu_accelerate.h $(SRCDIR)/kvm.h $(SRCDIR)/drop.h $(SRCDIR)/filexfer.h $(SRCDIR)/clipboard.h $(SRCDIR)/ports.h $(SRCDIR)/codec.h $(SRCDIR)/proto.h $(SRCDIR)/auth.h $(SRCDIR)/config.h $(SRCDIR)/version.h
 $(OBJ_APP): $(SRCDIR)/discover.h $(SRCDIR)/vdd.h $(SRCDIR)/kvm.h $(SRCDIR)/config.h $(SRCDIR)/history.h $(SRCDIR)/filexfer.h $(SRCDIR)/update.h $(SRCDIR)/version.h $(SRCDIR)/theme.h $(SRCDIR)/auth.h $(SRCDIR)/tray.h $(SRCDIR)/logo_icon.h
 
 # ============================================================================
 # TARGET LINKING
 # ============================================================================
 
-$(SENDER_BIN): $(OBJ_SENDER) $(OBJ_DISCOVER) $(OBJ_GPU) $(OBJ_PORTS) $(OBJ_VDD) $(OBJ_CODEC) $(OBJ_KVM_CORE) $(OBJ_KVM) $(OBJ_KVM_CTL) $(OBJ_KVM_GHOST_VIS) $(OBJ_AUTH) $(OBJ_DROP) $(OBJ_DROPSHELL) $(OBJ_CAPTURE_DDA) $(RES_ADMIN) | $(BINDIR)
+$(SENDER_BIN): $(OBJ_SENDER) $(OBJ_DISCOVER) $(OBJ_GPU) $(OBJ_PORTS) $(OBJ_VDD) $(OBJ_CODEC) $(OBJ_KVM_CORE) $(OBJ_KVM) $(OBJ_KVM_CTL) $(OBJ_KVM_GHOST_VIS) $(OBJ_AUTH) $(OBJ_DROP) $(OBJ_DROPSHELL) $(OBJ_CLIPBOARD) $(OBJ_CAPTURE_DDA) $(RES_ADMIN) | $(BINDIR)
 	$(CXX) $^ -o $@ $(SENDER_LIBS)
 	@echo "Built $(SENDER_BIN)"
 
-$(RECEIVER_BIN): $(OBJ_RECEIVER) $(OBJ_DISCOVER) $(OBJ_GPU) $(OBJ_PORTS) $(OBJ_CODEC) $(OBJ_KVM_CORE) $(OBJ_KVM_TARGET) $(OBJ_KVM) $(OBJ_KVM_GHOST_VIS) $(OBJ_AUTH) $(OBJ_DROP) $(OBJ_DROPSHELL) $(OBJ_FILEXFER) $(OBJ_CONFIG) | $(BINDIR)
+$(RECEIVER_BIN): $(OBJ_RECEIVER) $(OBJ_DISCOVER) $(OBJ_GPU) $(OBJ_PORTS) $(OBJ_CODEC) $(OBJ_KVM_CORE) $(OBJ_KVM_TARGET) $(OBJ_KVM) $(OBJ_KVM_GHOST_VIS) $(OBJ_AUTH) $(OBJ_DROP) $(OBJ_DROPSHELL) $(OBJ_FILEXFER) $(OBJ_CLIPBOARD) $(OBJ_CONFIG) | $(BINDIR)
 	$(CXX) $^ -o $@ $(RECEIVER_LIBS)
 	@echo "Built $(RECEIVER_BIN)"
 
@@ -448,6 +450,7 @@ check:
                kvm.cpp kvm.h kvm_core.cpp kvm_core.h kvm_target.cpp kvm_target.h \
                kvm_event_queue.h kvm_x11.cpp kvm_x11_ctl.cpp kvm_ghost_x11.cpp kvm_ghost_x11.h kvm_stub.cpp \
                drop.cpp drop.h dropshell.cpp dropshell.h stitchcap.cpp filexfer.cpp filexfer.h \
+               clipboard.cpp clipboard.h \
                capture_dda.cpp capture_dda.h \
                config.cpp config.h history.cpp history.h \
 	               update.cpp update.h update_manifest.cpp update_manifest.h \

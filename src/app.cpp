@@ -413,7 +413,7 @@ static SDL_Rect rcHistBtn(int i, int which)   /* 0 投屏 / 1 扩展 / 2 拼接 
 
 /* 接收与安全 tab */
 #define SEC_SWITCH_Y 108
-#define SEC_SWITCH_H 150
+#define SEC_SWITCH_H 190
 #define SEC_AUTH_Y (SEC_SWITCH_Y + SEC_SWITCH_H + 12)
 #define SEC_AUTH_H 264
 #define SEC_ROW_X (BODY_X + 20)
@@ -631,6 +631,7 @@ enum BtnId {
     BTN_SET_FILEDROP_SEND,              /* 拖拽到边缘发送文件 */
     BTN_SET_FILEXFER_ACCEPT,            /* 允许文件传输（8086） */
     BTN_SET_FILEXFER_DETACH,            /* 文件传输窗口默认分离 */
+    BTN_SET_CLIPBOARD,                  /* 连接时同步剪切板（8088） */
     /* history rows (drawn on the home screen under 接收/发送) */
     BTN_HIST_BASE = 5000,               /* row i: +i*10 +0 row / +1 投屏 / +2 扩展
                                          * / +3 拼接 / +4 删除 / +5 文件 */
@@ -920,7 +921,7 @@ struct RecvServiceState {
     std::string err;              /* stable token (bind_failed, …) */
 };
 struct RecvServices {
-    RecvServiceState gpu, ports, kvm, drop, files;
+    RecvServiceState gpu, ports, kvm, drop, files, clip;
     RecvServices()
     {
         gpu.port = 8082;
@@ -928,6 +929,7 @@ struct RecvServices {
         kvm.port = 8084;
         drop.port = 8085;
         files.port = FILEXFER_PORT;
+        clip.port = 8088;
     }
 };
 
@@ -2991,11 +2993,12 @@ static std::string recvServiceErrorText(const std::string &err)
 static std::string recvServicesIssue(const RecvServices &svc)
 {
     struct Item { const char *label; const RecvServiceState *st; };
-    const Item items[5] = {{"计算", &svc.gpu},
+    const Item items[6] = {{"计算", &svc.gpu},
                            {"端口", &svc.ports},
                            {"拼接", &svc.kvm},
                            {"文件投放", &svc.drop},
-                           {"文件传输", &svc.files}};
+                           {"文件传输", &svc.files},
+                           {"剪切板", &svc.clip}};
     std::string out;
     for (const Item &it : items) {
         if (it.st->state != 1) continue;     /* only fail() is a problem */
@@ -3141,6 +3144,7 @@ static void applyReceiverStat(const LiveStats &s)
         else if (s.svc == "kvm")   dst = &g_recv_services.kvm;
         else if (s.svc == "drop")  dst = &g_recv_services.drop;
         else if (s.svc == "files") dst = &g_recv_services.files;
+        else if (s.svc == "clip")  dst = &g_recv_services.clip;
         if (!dst) return;
         dst->state = val;
         if (s.port > 0) dst->port = s.port;
@@ -4530,7 +4534,8 @@ static bool launchStream(std::string ip, int port, int mode, std::string name)
                             ? "h264" : g_cfg.codec;
     std::vector<std::string> args = {
         ip, std::to_string(port),
-        "--mode", sendModeKey(mode)
+        "--mode", sendModeKey(mode),
+        "--clipboard", g_cfg.clipboard_sync ? "1" : "0"
     };
     /* A stitch session has no capture/encoder: passing codec/quality flags
      * would only suggest they do something. */
@@ -5804,7 +5809,8 @@ static void launchReceiver()
                      g_cfg.file_drop_accept ? "1" : "0",
                      "--file-drop", g_cfg.file_drop_send ? "1" : "0",
                      "--accept-file-transfer",
-                     g_cfg.file_transfer_accept ? "1" : "0"},
+                     g_cfg.file_transfer_accept ? "1" : "0",
+                     "--clipboard", g_cfg.clipboard_sync ? "1" : "0"},
                     flags, /*is_receiver=*/true, epoch)) {
         g_status_note = "启动 receiver 失败";
         {
@@ -5869,6 +5875,7 @@ static bool settingsDirty()
            g_cfg_edit.file_drop_accept != g_cfg.file_drop_accept ||
            g_cfg_edit.file_transfer_accept != g_cfg.file_transfer_accept ||
            g_cfg_edit.file_transfer_detach != g_cfg.file_transfer_detach ||
+           g_cfg_edit.clipboard_sync != g_cfg.clipboard_sync ||
            g_cfg_edit.auth_mode != g_cfg.auth_mode ||
            g_cfg_edit.auth_salt != g_cfg.auth_salt ||
            g_cfg_edit.auth_hash != g_cfg.auth_hash ||
@@ -6800,6 +6807,8 @@ static void buildButtons()
         } else {
             addButton(SEC_ROW_X, SEC_TOGGLE_Y(0), SEC_ROW_W, 32, "",
                       BTN_SET_ALLOW_RECV, BTN_V_GHOST);
+            addButton(SEC_ROW_X, SEC_TOGGLE_Y(1), SEC_ROW_W, 32, "",
+                      BTN_SET_CLIPBOARD, BTN_V_GHOST);
             for (int i = 0; i < 3; i++)
                 addButton(SEC_ROW_X, SEC_POLICY_Y(i), SEC_ROW_W, 38, "",
                           kAuthModeBtn[i], BTN_V_GHOST);
@@ -8124,9 +8133,26 @@ static void renderScreen(int mousex, int mousey)
                 drawToggle(g_ren,
                            SDL_Rect{SEC_ROW_X + SEC_ROW_W - 48, y + 4, 44, 24},
                            receiveRunning());
+                {
+                    const int cy = SEC_TOGGLE_Y(1);
+                    if (g_hot == BTN_SET_CLIPBOARD || g_press == BTN_SET_CLIPBOARD)
+                        fillRoundRect(g_ren,
+                                      SDL_Rect{SEC_ROW_X, cy, SEC_ROW_W, 32},
+                                      THEME.radius - 3, THEME.hover);
+                    drawTextV(g_ren, "连接时同步剪切板（文本 / 图片 / 文件）",
+                              SEC_ROW_X + 4, cy + 16, THEME.text, g_font,
+                              ALIGN_LEFT);
+                    drawToggle(g_ren,
+                               SDL_Rect{SEC_ROW_X + SEC_ROW_W - 48, cy + 4,
+                                        44, 24},
+                               g_cfg_edit.clipboard_sync != 0);
+                }
                 drawText(g_ren, std::string("当前状态：") + recvStateLabel(g_recv_state),
-                         SEC_ROW_X + 4, SEC_SWITCH_Y + 98,
+                         SEC_ROW_X + 4, SEC_SWITCH_Y + 136,
                          recvStateColor(g_recv_state), g_fontS);
+                drawText(g_ren, "双向同步文本、图片与普通文件；文件会立即复制到本机临时目录，受大小限制。",
+                         SEC_ROW_X + 4, SEC_SWITCH_Y + 158,
+                         THEME.textDim, g_fontS);
             }
 
             {
@@ -8628,6 +8654,12 @@ static void onButton(int id, bool file_window = false)
                             ? "下次打开文件传输页时使用独立窗口"
                             : "下次打开文件传输页时嵌入主窗口";
         break;
+    case BTN_SET_CLIPBOARD:
+        g_cfg_edit.clipboard_sync = !g_cfg_edit.clipboard_sync;
+        g_status_note = g_cfg_edit.clipboard_sync
+                            ? "连接期间与对端双向同步文本、图片与文件剪切板"
+                            : "已关闭剪切板同步";
+        break;
     case BTN_SET_TAB_BASE:
     case BTN_SET_TAB_BASE + 1:
     case BTN_SET_TAB_BASE + 2:
@@ -8783,6 +8815,15 @@ static void onButton(int id, bool file_window = false)
                 noteReceiverControlFailure("接收策略热更新");
                 reloadFailed = true;
             }
+        }
+        /* 剪切板同步 is live on both sides: the receiver re-reads config.ini
+         * from RX|reload above, and a running sender gets the switch over
+         * stdin (it reconnects/closes the 8088 link within one poll tick). */
+        if (g_sender.active &&
+            !sendToChild(g_sender, std::string("CLIP|enabled=") +
+                                       (g_cfg.clipboard_sync ? "1" : "0")) &&
+            g_status_note.empty()) {
+            g_status_note = "剪切板开关将在下次连接时生效";
         }
         /* Re-register whenever auto_start is on so a moved exe path stays
          * current; drop the task when it was just switched off. Verify the

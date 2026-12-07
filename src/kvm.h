@@ -260,6 +260,11 @@ struct KvmTargetAuth {
      *  from --file-drop / file_drop_send). Independent of accept_files. */
     std::atomic<int> file_send{0};
     void *ctx = nullptr;
+    /** Called from the 8084 session thread when an authorized session from
+     *  `ip` begins (active=1) and after it ends (active=0). The receiver uses
+     *  it to admit its 8088 clipboard channel from the same peer. Optional;
+     *  set once before the listener thread starts. */
+    void (*session_notify)(const char *ip, int active, void *ctx) = nullptr;
 };
 
 /** Real startup result of the 8084 listener: state 0 = starting, 1 =

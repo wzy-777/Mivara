@@ -51,6 +51,7 @@
 #include <cstdint>
 #include <algorithm>
 #include "auth.h"
+#include "clipboard.h"
 #include "discover.h"
 #include "drop.h"
 #include "gpu_accelerate.h"
@@ -170,6 +171,9 @@ static std::string       g_pending_setp;
 static std::string       g_recv_ip;    /* receiver address (RLE 8082 lifecycle) */
 
 static std::atomic<bool> g_running{true};
+/* 剪切板同步 switch. Seeded from --clipboard and updated live by a
+ * CLIP|enabled=N stdin line, so the GUI can flip it mid-session. */
+static std::atomic<int> g_clip_enabled{0};
 
 /* ── v3 authorization ──────────────────────────────────────────────────────
  * The password arrives on stdin (never on the command line) and is only kept
@@ -1185,6 +1189,14 @@ static void stdinReaderLoop()
                 const int side = kvmSideFromKey(line.c_str() + 12);
                 if (side >= 0) kvmSetControllerSide(side);
             }
+        } else if (line.rfind("CLIP|", 0) == 0) {
+            /* Live 剪切板同步 switch: CLIP|enabled=0|1. */
+            if (line.compare(5, 8, "enabled=") == 0) {
+                const char v = line.size() > 13 ? line[13] : '\0';
+                if (v == '0' || v == '1')
+                    g_clip_enabled.store(v == '1' ? 1 : 0,
+                                         std::memory_order_relaxed);
+            }
         } else if (line == "PING") {
             std::cout << "STAT|event=pong\n" << std::flush;
         } else if (line == "STOP|mivara") {
@@ -1824,6 +1836,7 @@ int main(int argc, char* argv[])
     int cli_stitch_side = KVM_SIDE_RIGHT;       /* where the peer sits */
     int cli_file_drop = 0;                      /* 1 = edge drag sends files */
     int cli_accept_files = 0;                   /* 1 = accept reverse drops */
+    int cli_clipboard = 0;                      /* 1 = sync the text clipboard */
     int cli_port = 8081;
     for (int i = 1; i < argc; i++) {
         if (std::strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
@@ -1842,6 +1855,8 @@ int main(int argc, char* argv[])
             cli_file_drop = (std::atoi(argv[++i]) != 0) ? 1 : 0;
         } else if (std::strcmp(argv[i], "--accept-files") == 0 && i + 1 < argc) {
             cli_accept_files = (std::atoi(argv[++i]) != 0) ? 1 : 0;
+        } else if (std::strcmp(argv[i], "--clipboard") == 0 && i + 1 < argc) {
+            cli_clipboard = (std::atoi(argv[++i]) != 0) ? 1 : 0;
         } else if (std::strcmp(argv[i], "--extend-res") == 0 && i + 1 < argc) {
             cli_extend_res = argv[++i];
         } else if (std::strcmp(argv[i], "--vdd-add-modes") == 0 && i + 1 < argc) {
@@ -1874,6 +1889,7 @@ int main(int argc, char* argv[])
         }
     }
     g_codec = codecFromString(cli_codec);   /* "auto" → CODEC_H264 */
+    g_clip_enabled.store(cli_clipboard, std::memory_order_relaxed);
 
     /* Resolve the mode before probing: stitch dials the KVM port (8084),
      * mirror/extend dial the video port (8081). --mode skips the prompt.
@@ -1960,11 +1976,20 @@ int main(int argc, char* argv[])
         kvm_auth.report = kvmReportHook;
         kvm_auth.file_drop = cli_file_drop;
         kvm_auth.accept_files = cli_accept_files;
+        /* Clipboard sync rides on the stitch session: the receiver admits this
+         * channel only from the live controller address, and the client keeps
+         * retrying across the controller's own reconnect/backoff. */
+        ClipClient clip;
+        clip.start(sel.ip_address, (uint16_t)CLIPBOARD_PORT, g_running,
+                   g_clip_enabled);
+        if (g_clip_enabled.load())
+            std::cout << "Clipboard sync: TCP " << CLIPBOARD_PORT << "\n";
         /* Lost sessions reconnect automatically (1..30 s backoff); the stdin
          * reader above keeps STOP|mivara and STITCH|side= live throughout. */
         const int rc = kvmRunControllerResilient(sel.ip_address.c_str(),
                                                  KVM_PORT, cli_stitch_side,
                                                  g_running, &kvm_auth);
+        clip.stop();
         cleanupSockets();
         return rc == 0 ? 0 : 1;
     }
@@ -2240,6 +2265,14 @@ int main(int argc, char* argv[])
     std::cout << COL_GREEN << "Streaming – Ctrl+C to stop\n" << COL_RESET;
     emitStatStart();
     /* The stdin reader already runs (started before the handshake). */
+    /* Clipboard sync is admitted by the receiver only from this session's
+     * address, so it starts only after the handshake above succeeded. */
+    ClipClient clip;
+    clip.start(sel.ip_address, (uint16_t)CLIPBOARD_PORT, g_running,
+               g_clip_enabled);
+    if (g_clip_enabled.load())
+        std::cout << "Clipboard sync: TCP " << CLIPBOARD_PORT << "\n"
+                  << COL_RESET;
 
     /* ── Streaming loop ── */
     auto       frame_dur   = std::chrono::microseconds(1000000 / TARGET_FPS);
@@ -2765,6 +2798,7 @@ int main(int argc, char* argv[])
      * (detach + device disable) can take seconds in extend mode. Otherwise
      * the peer kept showing the last frame for the whole teardown. */
     conn.close();
+    clip.stop();                 /* before cleanupSockets() tears down Winsock */
 
     if (g_gpu_active) gpu_remote_disconnect(g_gpu_sock);
     if (PORTS_SOCK_VALID(g_ports_sock)) ports_remote_disconnect(g_ports_sock);

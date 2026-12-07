@@ -60,6 +60,7 @@
 #include <SDL2/SDL_syswm.h>   /* SDL_GetWindowWMInfo for the one-shot raise */
 #endif
 #include "auth.h"
+#include "clipboard.h"
 #include "config.h"
 #include "discover.h"
 #include "drop.h"
@@ -413,6 +414,8 @@ struct RxPolicy
     bool     accept_files = false;/* stitch: offer the 8085 file-drop channel */
     bool     file_send = false;   /* stitch: allow reverse drag copy (send) */
     bool     accept_file_transfer = false; /* 8086: browse/upload/download */
+    bool     clipboard_sync = false; /* 8088: text clipboard sync during a
+                                        video/stitch session */
     std::string why;              /* diagnostic when !record_ok */
 };
 
@@ -426,6 +429,44 @@ static FtApprovalResult ftApproveHook(const char *ip, const char *device,
                                       intptr_t client, void *ctx);
 static KvmTargetAuth g_kvm_auth = {kvmPolicyHook, kvmApproveHook, 0, 0, nullptr};
 static FtTargetAuth g_ft_auth = {kvmPolicyHook, ftApproveHook, 0, nullptr};
+
+/* ── clipboard channel (8088) admission ────────────────────────────────────
+ * The service admits only the address that currently owns a live video (8081)
+ * or stitch (8084) session, so the clipboard inherits the session's
+ * authorization and never asks for a second password/approval. The video
+ * session sets it from the main thread; the stitch target reports through the
+ * KvmTargetAuth::session_notify hook. */
+static ClipTargetAuth g_clip_auth;
+static std::mutex g_clip_peer_mtx;
+static std::string g_clip_peer_ip;
+
+static void clipSetPeer(const std::string &ip)
+{
+    std::lock_guard<std::mutex> lk(g_clip_peer_mtx);
+    g_clip_peer_ip = ip;
+}
+
+static void clipClearPeer(const std::string &ip)
+{
+    std::lock_guard<std::mutex> lk(g_clip_peer_mtx);
+    if (g_clip_peer_ip == ip) g_clip_peer_ip.clear();
+}
+
+static bool clipPeerAllowedHook(const char *ip, void *ctx)
+{
+    (void)ctx;
+    if (!ip || !*ip) return false;
+    std::lock_guard<std::mutex> lk(g_clip_peer_mtx);
+    return !g_clip_peer_ip.empty() && g_clip_peer_ip == ip;
+}
+
+static void clipSessionNotifyHook(const char *ip, int active, void *ctx)
+{
+    (void)ctx;
+    if (!ip || !*ip) return;
+    if (active) clipSetPeer(ip);
+    else        clipClearPeer(ip);
+}
 
 static std::mutex g_policy_mtx;
 static RxPolicy g_policy;
@@ -630,6 +671,7 @@ static RxPolicy loadPolicyFromConfig()
     p.accept_files = cfg.file_drop_accept != 0;
     p.file_send = cfg.file_drop_send != 0;
     p.accept_file_transfer = cfg.file_transfer_accept != 0;
+    p.clipboard_sync = cfg.clipboard_sync != 0;
 
     if (mode == MIVARA_AUTH_PASSWORD) {
         uint8_t salt[16] = {}, hash[32] = {};
@@ -673,6 +715,8 @@ static void applyPolicy(const RxPolicy &p, bool announce_error = true)
                                std::memory_order_relaxed);
     g_ft_auth.enabled.store(p.accept_file_transfer ? 1 : 0,
                             std::memory_order_relaxed);
+    g_clip_auth.enabled.store(p.clipboard_sync ? 1 : 0,
+                              std::memory_order_relaxed);
     emitRxStat("policy", std::string("mode=") + policyKey(p) +
                              (p.mode == MIVARA_AUTH_PASSWORD
                                   ? (p.record_ok ? "|record=ok" : "|record=bad")
@@ -2254,6 +2298,7 @@ static bool runSession(GrantedSession &sess)
     auto start_time = std::chrono::steady_clock::now();
 
     setActiveClient(client);
+    clipSetPeer(client_ip);
     emitRxStat("start",
                std::string("codec=") + codecToString(sess_codec) +
                    "|mode=" + modeStr +
@@ -2623,6 +2668,7 @@ static bool runSession(GrantedSession &sess)
         std::cout << "  Avg FPS  : " << frames_rx / secs << "\n";
     std::cout << "========================================\n";
 
+    clipClearPeer(client_ip);
     clearActiveClient();
     emitRxStat("stop", "frames=" + std::to_string(frames_rx) +
                            "|t=" + std::to_string(secs) +
@@ -2801,6 +2847,7 @@ int main(int argc, char* argv[])
     int cli_accept_files = -1;
     int cli_file_send = -1;
     int cli_accept_file_transfer = -1;
+    int cli_clipboard = -1;
     for (int i = 1; i < argc; i++) {
         if (std::strcmp(argv[i], "--gui") == 0)
             g_gui_mode = true;
@@ -2812,6 +2859,8 @@ int main(int argc, char* argv[])
         else if (std::strcmp(argv[i], "--accept-file-transfer") == 0 &&
                  i + 1 < argc)
             cli_accept_file_transfer = (std::atoi(argv[++i]) != 0) ? 1 : 0;
+        else if (std::strcmp(argv[i], "--clipboard") == 0 && i + 1 < argc)
+            cli_clipboard = (std::atoi(argv[++i]) != 0) ? 1 : 0;
     }
 
     queryMyDisplaySize();
@@ -2827,6 +2876,7 @@ int main(int argc, char* argv[])
               << "  Ports TCP  : " << PORTS_SERVICE_PORT << "\n"
               << "  Stitch TCP : " << KVM_PORT << "\n"
               << "  Files TCP  : " << FILEXFER_PORT << "\n"
+              << "  Clip  TCP  : " << CLIPBOARD_PORT << "\n"
               << "  SSDP UDP   : " << SSDP_ADDR << ":" << SSDP_PORT << "\n"
               << "  GPU Stats  : " << GPU_STATS_FILE << "\n"
               << "  Modes      : extend | mirror | stitch (TCP " << KVM_PORT << ")\n"
@@ -2834,7 +2884,11 @@ int main(int argc, char* argv[])
 
     /* Connection policy from config.ini (never argv: see auth.h). The
      * auth_config error is deferred until after ready (issue 8). */
+    g_clip_auth.peer_allowed = clipPeerAllowedHook;
+    g_kvm_auth.session_notify = clipSessionNotifyHook;
     applyPolicy(loadPolicyFromConfig(), false);
+    if (cli_clipboard >= 0)
+        g_clip_auth.enabled.store(cli_clipboard, std::memory_order_relaxed);
     if (cli_accept_files >= 0)
         g_kvm_auth.accept_files.store(cli_accept_files,
                                       std::memory_order_relaxed);
@@ -2871,6 +2925,9 @@ int main(int argc, char* argv[])
                             (uint16_t)DROP_PORT);
     std::thread ft_thread(ftServiceRun, std::ref(g_running), &g_ft_auth);
     std::thread kvm_thread(kvmServiceRun, std::ref(g_running), &g_kvm_auth);
+    /* 8088 clipboard channel: dormant until a video/stitch session from the
+     * peer address is live (admission is the session gate, not a password). */
+    std::thread clip_thread(clipServiceRun, std::ref(g_running), &g_clip_auth);
 
     /* TCP stream server */
     plat_sock_t srv = socket(AF_INET, SOCK_STREAM, 0);
@@ -2887,6 +2944,7 @@ int main(int argc, char* argv[])
         kvm_thread.join();
         drop_thread.join();
         ft_thread.join();
+        clip_thread.join();
         cleanupSockets();
         return 1;
     }
@@ -2916,6 +2974,7 @@ int main(int argc, char* argv[])
         kvm_thread.join();
         drop_thread.join();
         ft_thread.join();
+        clip_thread.join();
         cleanupSockets();
         return 1;
     }
@@ -2929,6 +2988,7 @@ int main(int argc, char* argv[])
         KvmStartupStatus kvm_st = {};
         DropStartupStatus drop_st = {};
         FtStartupStatus ft_st = {};
+        ClipStartupStatus clip_st = {};
         const int64_t svc_deadline = steadyMs() + 1500;
         for (;;) {
             gpu_st = gpu_service_status();
@@ -2936,9 +2996,10 @@ int main(int argc, char* argv[])
             kvm_st = kvmServiceStatus();
             drop_st = dropServiceStatus();
             ft_st = ftServiceStatus();
+            clip_st = clipServiceStatus();
             const bool settled = gpu_st.state != 0 && ports_st.state != 0 &&
                                  kvm_st.state != 0 && drop_st.state != 0 &&
-                                 ft_st.state != 0;
+                                 ft_st.state != 0 && clip_st.state != 0;
             if (settled || steadyMs() >= svc_deadline)
                 break;
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -2953,6 +3014,8 @@ int main(int argc, char* argv[])
                           drop_st.stage, drop_st.error_code);
         emitServiceStatus("files", FILEXFER_PORT, ft_st.state,
                           ft_st.stage, ft_st.error_code);
+        emitServiceStatus("clip", CLIPBOARD_PORT, clip_st.state,
+                          clip_st.stage, clip_st.error_code);
     }
 
     std::cout << "Waiting for sender on TCP " << TCP_STREAM_PORT << " ...\n";
@@ -3048,6 +3111,7 @@ int main(int argc, char* argv[])
     kvm_thread.join();
     drop_thread.join();
     ft_thread.join();
+    clip_thread.join();
     cleanupSockets();
 
     // Final stats write + forced one-line summary

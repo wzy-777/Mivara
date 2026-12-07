@@ -53,6 +53,9 @@ struct AppConfig
     int file_transfer_accept = 1;       /* 8086: 1 = allow authorized peers to
                                            browse, upload and download files
                                            (default on) */
+    int clipboard_sync = 1;             /* 8088: 1 = sync the text clipboard
+                                           with the peer during a video/stitch
+                                           session (default on) */
     int file_transfer_detach = 0;       /* 1 = open the file-transfer page in
                                            its own window (next open only;
                                            the page's 分离 button toggles it
