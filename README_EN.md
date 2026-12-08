@@ -57,7 +57,7 @@ Turn any computer on your LAN into a second screen. The sender captures and stre
    - Other distros: extract the matching architecture's tarball, enter the directory and run `./install.sh` (defaults to `~/.local`; `sudo ./install.sh` uses `/usr/local`)
 3. Launch "Mivara" from the application menu or run `mivara`. Linux supports mirroring, receiving, file transfer and both stitch roles (X11 session); extend needs a Windows sender.
 
-> The portable bundle ships the FFmpeg/SDL/libcurl runtime and needs glibc 2.35+ with an X11 desktop; the `.deb` is built against Ubuntu 22.04's FFmpeg ABI. See [Building & Packaging](docs/en/building.md#prebuilt-linux-packages).
+> The portable bundle ships the FFmpeg/SDL/libcurl runtime and needs glibc 2.35+ with an X11 desktop; the `.deb` is built against Ubuntu 22.04's FFmpeg ABI. Clipboard sync on Linux additionally needs `xclip` (X11) or `wl-clipboard` (Wayland): the `.deb` installs xclip automatically; portable-bundle users must install one. See [Building & Packaging](docs/en/building.md#prebuilt-linux-packages).
 
 ### Build from source
 

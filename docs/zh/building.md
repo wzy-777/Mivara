@@ -46,6 +46,7 @@ make install-deps          # Linux/macOS/MSYS2 自动安装
 | libXi-dev / libXfixes-dev | Linux 拼接控制端的 XInput2 / 光标隐藏 |
 | SDL2 / SDL2_ttf | 接收端渲染 + GUI（中文字体） |
 | libcurl（开发包） | 更新检查/下载的进程内 HTTPS（Linux/macOS；Windows 用 WinHTTP） |
+| xclip / wl-clipboard（运行时工具） | Linux 剪切板同步；`.deb` 会自动安装 xclip，通用包需自行安装 |
 | **FFmpeg**（libavcodec/libavutil/libswscale） | H.264/H.265/AV1 编解码（MSYS2: `mingw-w64-x86_64-ffmpeg`） |
 
 ## 从源码构建

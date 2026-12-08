@@ -711,6 +711,14 @@ PosixTool resolveTool()
     else if (commandExists("xsel"))
         tool = PosixTool::Xsel;
 #endif
+    /* Without a backend every clipboard read and write below silently fails.
+     * Say so once (resolveTool is cached for the process lifetime) instead of
+     * leaving an idle 8088 link that looks healthy. */
+    if (tool == PosixTool::None)
+        std::cout << "[clip] no clipboard tool found; install xclip (or "
+                     "wl-clipboard on Wayland) and restart Mivara to enable "
+                     "clipboard sync\n"
+                  << std::flush;
     return tool;
 }
 

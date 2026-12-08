@@ -30,7 +30,8 @@
 # Requirements (Debian/Ubuntu host): g++ make pkg-config libx11-dev
 # libxrandr-dev libsdl2-dev libsdl2-ttf-dev libavcodec-dev libavutil-dev libswscale-dev
 # libxi-dev libxfixes-dev libcurl4-openssl-dev patchelf dpkg-dev; runtime libxtst6
-# (stitch target, loaded with dlopen).
+# (stitch target, loaded with dlopen) and xclip or wl-clipboard (clipboard sync;
+# the .deb declares `xclip | wl-clipboard`).
 # libcurl is part of the non-system runtime closure: the portable tar bundles
 # it, and dpkg-shlibdeps adds libcurl4 to the .deb's Depends.
 # Run `make install-deps` first for the compiler libs.
@@ -277,9 +278,18 @@ EOF
       # libXtst is loaded at runtime with dlopen (stitch target), so
       # dpkg-shlibdeps cannot see it. Declare it explicitly.
       case ", $out," in
-        *", libxtst6"*) printf '%s' "$out" ;;
-        *) printf '%s' "$out, libxtst6" ;;
+        *", libxtst6"*) ;;
+        *) out="$out, libxtst6" ;;
       esac
+      # Clipboard sync executes a clipboard tool (src/clipboard.cpp: xclip or
+      # xsel on X11, wl-clipboard on Wayland), which is not an ELF dependency
+      # either. `xclip | wl-clipboard` lets apt pick one; xclip works under
+      # both native X11 and XWayland.
+      case ", $out," in
+        *", xclip | wl-clipboard"*) ;;
+        *) out="$out, xclip | wl-clipboard" ;;
+      esac
+      printf '%s' "$out"
       return 0
     fi
   fi
@@ -315,6 +325,12 @@ EOF
   case ", $deps," in
     *", libxtst6"*) ;;
     *) deps="$deps, libxtst6" ;;
+  esac
+  # Same reason as the dpkg-shlibdeps path above: the clipboard backend is an
+  # external executable, invisible to ldd/dpkg -S.
+  case ", $deps," in
+    *", xclip | wl-clipboard"*) ;;
+    *) deps="$deps, xclip | wl-clipboard" ;;
   esac
   printf '%s' "$deps"
 }

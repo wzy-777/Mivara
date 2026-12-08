@@ -128,6 +128,24 @@ install_files() {
     fi
   fi
 
+  # Clipboard sync runs an external tool on Linux (clipboard.cpp); the .deb
+  # declares the dependency, but the portable bundle cannot. Mirror the
+  # backend's availability rule: xclip/xsel on X11, or wl-copy+wl-paste on a
+  # Wayland session.
+  have_clip=0
+  if command -v xclip >/dev/null 2>&1 || command -v xsel >/dev/null 2>&1; then
+    have_clip=1
+  fi
+  if [ -n "${WAYLAND_DISPLAY:-}" ] \
+     && command -v wl-copy >/dev/null 2>&1 \
+     && command -v wl-paste >/dev/null 2>&1; then
+    have_clip=1
+  fi
+  if [ "$have_clip" = 0 ]; then
+    echo "note: clipboard sync needs xclip (X11) or wl-clipboard (Wayland);" >&2
+    echo "      install one to enable it. Everything else works without it." >&2
+  fi
+
   case ":$PATH:" in
     *":$BINDIR:"*) ;;
     *) echo "note: $BINDIR is not on PATH yet; use the application menu or add it to PATH" ;;

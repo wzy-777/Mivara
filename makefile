@@ -558,7 +558,25 @@ install-deps:
         echo "  libSDL2-ttf-dev  (GUI launcher)"; \
         echo "  libavcodec-dev libavutil-dev libswscale-dev  (H.264/H.265/AV1)"; \
         echo "  libcurl-dev  (POSIX in-app update check)"; \
+        echo "  xclip or wl-clipboard  (Linux clipboard sync; the .deb installs it)"; \
     fi
+	@# Linux clipboard sync (8088) executes xclip/xsel or wl-clipboard at
+	@# runtime; neither is a build dependency. Install them best-effort:
+	@# some distros only ship them in optional repositories (e.g. xclip in
+	@# EPEL), and a missing clipboard tool must not fail the build setup.
+	@if [ "$$(uname -s)" = "Linux" ]; then \
+	    for pkg in xclip wl-clipboard; do \
+	        if command -v apt-get >/dev/null 2>&1; then \
+	            sudo apt-get install -y $$pkg >/dev/null 2>&1 || true; \
+	        elif command -v dnf >/dev/null 2>&1; then \
+	            sudo dnf install -y $$pkg >/dev/null 2>&1 || true; \
+	        elif command -v yum >/dev/null 2>&1; then \
+	            sudo yum install -y $$pkg >/dev/null 2>&1 || true; \
+	        elif command -v pacman >/dev/null 2>&1; then \
+	            sudo pacman -S --needed --noconfirm $$pkg >/dev/null 2>&1 || true; \
+	        fi; \
+	    done; \
+	fi
 	@echo "Done"
 
 help:
