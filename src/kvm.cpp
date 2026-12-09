@@ -426,6 +426,110 @@ enum class ControlState { Local, Remote };
 
 EventQueue              g_queue;
 
+/* ── drain wakeup ─────────────────────────────────────────────────────────
+ * select() with a short timeout is not a wakeup on Windows: without
+ * timeBeginPeriod(1) a 1 ms timeval actually sleeps 13–16 ms, so the first
+ * event after an idle period waited a whole timer tick before it was sent.
+ * A loopback UDP pair gives the drain thread a level-triggered "queue not
+ * empty" edge in the same select(), with no extra thread and without raising
+ * the process-wide timer resolution (the Linux controller's wake pipe is the
+ * same idea). Producers coalesce the wake with g_wake_pending: at most one
+ * byte is in flight, and a full receive buffer already means "readable", so
+ * a dropped byte is harmless. */
+static kvm_sock_t g_wake_r = KVM_INVALID_SOCK;  /* drain thread reads  */
+static kvm_sock_t g_wake_w = KVM_INVALID_SOCK;  /* producers write     */
+static std::atomic<bool> g_wake_pending{false};
+/* Set when the wake path is known not to work (creation failed, a post or a
+ * send failed, or the drain saw two missed wakes). The drain then uses the
+ * old 1 ms polling tick instead of sleeping for 100 ms. */
+static std::atomic<bool> g_wake_broken{false};
+
+static void wakePipeClose()
+{
+    if (g_wake_r != KVM_INVALID_SOCK) {
+        closesocket(g_wake_r);
+        g_wake_r = KVM_INVALID_SOCK;
+    }
+    if (g_wake_w != KVM_INVALID_SOCK) {
+        closesocket(g_wake_w);
+        g_wake_w = KVM_INVALID_SOCK;
+    }
+    g_wake_pending.store(false, std::memory_order_relaxed);
+    g_wake_broken.store(false, std::memory_order_relaxed);
+}
+
+/* Defined after the window messages: the hook callbacks only post a message,
+ * and the message loop performs the actual socket write (see below). */
+static void wakeDrain();
+
+static void wakeDrainRead()
+{
+    char sink[256];
+    while (g_wake_r != KVM_INVALID_SOCK &&
+           recv(g_wake_r, sink, sizeof(sink), 0) > 0) {}
+}
+
+static bool wakePipeCreate()
+{
+    g_wake_pending.store(false, std::memory_order_relaxed);
+    g_wake_broken.store(false, std::memory_order_relaxed);
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+
+    g_wake_r = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (g_wake_r == KVM_INVALID_SOCK) return false;
+    int alen = sizeof(addr);
+    if (bind(g_wake_r, (sockaddr *)&addr, sizeof(addr)) != 0 ||
+        getsockname(g_wake_r, (sockaddr *)&addr, &alen) != 0) {
+        wakePipeClose();
+        return false;
+    }
+    g_wake_w = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (g_wake_w == KVM_INVALID_SOCK ||
+        connect(g_wake_w, (sockaddr *)&addr, sizeof(addr)) != 0) {
+        wakePipeClose();
+        return false;
+    }
+    /* Both ends must never block the caller: the message loop writes the
+     * wake byte, and the drain thread consumes whatever is pending. If
+     * non-blocking mode cannot be set, wakeDrainRead()'s draining loop could
+     * block forever on the second recv — fail creation and let the caller
+     * fall back to polling instead. */
+    u_long nb = 1;
+    if (ioctlsocket(g_wake_r, FIONBIO, &nb) != 0 ||
+        ioctlsocket(g_wake_w, FIONBIO, &nb) != 0) {
+        wakePipeClose();
+        return false;
+    }
+    return true;
+}
+
+/* Every producer goes through these, so a queued event always wakes the
+ * drain thread instead of waiting for the next select() tick. */
+static bool queuePush(const KvmEvent &e)
+{
+    const bool ok = g_queue.push(e);
+    if (ok) {
+        /* Publish the slot before the pending flag is read by wakeDrain();
+         * see the Dekker note there. */
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        wakeDrain();
+    }
+    return ok;
+}
+
+static bool queuePushMove(uint32_t x, uint32_t y)
+{
+    const bool ok = g_queue.pushMove(x, y);
+    if (ok) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        wakeDrain();
+    }
+    return ok;
+}
+
 /* Queue an icon for the forward (controller → target) direction. Called only
  * on the message-loop thread, the ring's single producer. If the ring has no
  * room for the whole sequence plus the same headroom pushMove keeps for input
@@ -445,7 +549,7 @@ static bool dragIconQueue(const DragIconData &icon)
     info.a = (uint32_t)icon.w;
     info.b = (uint32_t)icon.h;
     info.c = frames;
-    if (!g_queue.push(info)) return false;
+    if (!queuePush(info)) return false;
     for (uint32_t i = 0; i < frames; i++) {
         uint8_t chunk[DRAG_ICON_CHUNK] = {};
         const size_t off = (size_t)i * DRAG_ICON_CHUNK;
@@ -455,7 +559,7 @@ static bool dragIconQueue(const DragIconData &icon)
         KvmEvent e = {};
         e.type = KVM_EV_DRAG_ICON_DATA;
         dragIconPack(e, chunk);
-        if (!g_queue.push(e)) return false;
+        if (!queuePush(e)) return false;
     }
     return true;
 }
@@ -515,7 +619,7 @@ static bool dragImageQueue(const DropDragImage &img)
     info.a = dragImageDimOff(img.w, img.ox);
     info.b = dragImageDimOff(img.h, img.oy);
     info.c = frames;
-    if (!g_queue.push(info)) return false;
+    if (!queuePush(info)) return false;
     for (uint32_t i = 0; i < frames; i++) {
         uint8_t chunk[DRAG_ICON_CHUNK] = {};
         const size_t off = (size_t)i * DRAG_ICON_CHUNK;
@@ -525,7 +629,7 @@ static bool dragImageQueue(const DropDragImage &img)
         KvmEvent e = {};
         e.type = KVM_EV_DRAG_IMAGE_DATA;
         dragIconPack(e, chunk);
-        if (!g_queue.push(e)) return false;
+        if (!queuePush(e)) return false;
     }
     return true;
 }
@@ -661,7 +765,47 @@ bool g_btn_local[8] = {};
 #define KVM_WM_PANIC      (WM_APP + 2)
 #define KVM_WM_DROP       (WM_APP + 3)
 #define KVM_WM_DRAG_ICON  (WM_APP + 4)
+#define KVM_WM_WAKE       (WM_APP + 5)
 #define KVM_TIMER_ID      1
+
+/* Sends the wake byte from the message loop, never from inside a low-level
+ * hook callback: socket I/O there risks overrunning LowLevelHooksTimeout,
+ * which silently removes the hook (the failure this file and windows.md warn
+ * about). The event is already in the ring when this runs. */
+static void sendWakeByte()
+{
+    if (g_wake_w == KVM_INVALID_SOCK) return;
+    const char b = 1;
+    if (send(g_wake_w, &b, 1, 0) < 0 &&
+        WSAGetLastError() != WSAEWOULDBLOCK) {
+        /* A full buffer still means "readable"; any other error means the
+         * wake path is unusable. Switch the drain to polling rather than
+         * leaving it on the 100 ms backstop. */
+        g_wake_pending.store(false, std::memory_order_seq_cst);
+        g_wake_broken.store(true, std::memory_order_relaxed);
+    }
+}
+
+static void wakeDrain()
+{
+    if (g_wake_w == KVM_INVALID_SOCK ||
+        g_wake_broken.load(std::memory_order_relaxed))
+        return;
+    /* Paired with the drain's store below: the seq_cst fences on both sides
+     * make "the producer sees pending==false" and "the drain sees the queue
+     * non-empty" mutually exclusive (Dekker), so a push that races the sleep
+     * either sends a byte or is already visible to the queue check. */
+    if (g_wake_pending.exchange(true, std::memory_order_seq_cst)) return;
+    /* Defer the write to the message loop. PostMessageW is non-blocking and
+     * is already used from the hooks (KVM_WM_PANIC); socket I/O there could
+     * overrun LowLevelHooksTimeout and silently unhook the session. */
+    if (g_hwnd && PostMessageW(g_hwnd, KVM_WM_WAKE, 0, 0)) return;
+    /* The post failed (message quota exhausted, window gone). Do NOT fall
+     * back to a socket send here: this may be running inside a hook. Drop the
+     * pending flag and let the drain's polling fallback take over. */
+    g_wake_pending.store(false, std::memory_order_seq_cst);
+    g_wake_broken.store(true, std::memory_order_relaxed);
+}
 
 /* File-drop capability negotiated after KvmReply. The token is per session and
  * only leaves the wire when both sides opted in. */
@@ -806,7 +950,7 @@ static void queueKey(uint32_t down, uint32_t vk, uint32_t scan, bool extended)
     e.a = down;
     e.b = vk;
     e.c = (scan & 0xFFFFu) | (extended ? 0x10000u : 0u);
-    g_queue.push(e);
+    queuePush(e);
 }
 
 /* Physical button state is tracked in BOTH modes: a press or release can
@@ -824,7 +968,7 @@ static void queueButton(uint32_t btn, bool down)
     e.type = KVM_EV_BUTTON;
     e.a = btn;
     e.b = down ? 1u : 0u;
-    g_queue.push(e);
+    queuePush(e);
     noteButton(btn, down);
 }
 
@@ -834,7 +978,7 @@ static void queueWheel(int delta, bool horizontal)
     e.type = KVM_EV_WHEEL;
     e.a = (uint32_t)delta;
     e.b = horizontal ? 1u : 0u;
-    g_queue.push(e);
+    queuePush(e);
 }
 
 /* Re-arm one held mouse button. Buttons 4/5 are the X buttons; 6/7 are never
@@ -1025,7 +1169,7 @@ static void sendDragGhost(bool begin)
         ++g_drag_gen;
         g_drag_icon_worker.cancel();
     }
-    g_queue.push(info);
+    queuePush(info);
     if (!begin) return;
     for (int i = 0; i < 4; i++) {
         char chunk[12] = {};
@@ -1038,7 +1182,7 @@ static void sendDragGhost(bool begin)
         std::memcpy(&t.a, chunk, 4);
         std::memcpy(&t.b, chunk + 4, 4);
         std::memcpy(&t.c, chunk + 8, 4);
-        g_queue.push(t);
+        queuePush(t);
     }
     /* The name card is on its way. Prefer the SOURCE's real drag image (it
      * already contains the icon/thumbnail, label, shadow and transparency);
@@ -1099,7 +1243,7 @@ static void pollPendingDrag()
     g_btn_arm_pending = false;
     armHeldButton(1);
     for (const POINT &p : g_pending_drag_moves)
-        g_queue.pushMove((uint32_t)p.x, (uint32_t)p.y);
+        queuePushMove((uint32_t)p.x, (uint32_t)p.y);
     g_pending_drag_moves.clear();
 }
 
@@ -1171,7 +1315,7 @@ static void enterRemote()
 
     g_state = ControlState::Remote;
     setCursorVisible(false);
-    g_queue.pushMove((uint32_t)g_remote_x, (uint32_t)g_remote_y);
+    queuePushMove((uint32_t)g_remote_x, (uint32_t)g_remote_y);
     if (!g_file_drag) {
         syncHeldInput(!may_be_file_drag);
         if (may_be_file_drag) {
@@ -1213,7 +1357,7 @@ static void leaveRemote(bool warpCursor, bool keepCapturedDrag = false,
     if (!keepHeldInput) {
         KvmEvent e = {};
         e.type = KVM_EV_RELEASE_ALL;
-        g_queue.push(e);
+        queuePush(e);
     }
 
     if (warpCursor) {
@@ -1374,7 +1518,7 @@ static void moveRemote(int dx, int dy)
         if (g_pending_drag_moves.size() < 4096)
             g_pending_drag_moves.push_back({nx, ny});
     } else {
-        g_queue.pushMove((uint32_t)nx, (uint32_t)ny);
+        queuePushMove((uint32_t)nx, (uint32_t)ny);
     }
 }
 
@@ -1740,7 +1884,7 @@ static LRESULT CALLBACK kvmWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
              * release it there, or the peer keeps a stuck button. */
             KvmEvent ra = {};
             ra.type = KVM_EV_RELEASE_ALL;
-            g_queue.push(ra);
+            queuePush(ra);
             ghostHide();
             g_rev_visible = false;
         }
@@ -1796,13 +1940,13 @@ static LRESULT CALLBACK kvmWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (!dropHelperDragSeen() && !g_btn_down[1]) {
                     queueButton(1, true);
                     for (const POINT &p : g_pending_drag_moves)
-                        g_queue.pushMove((uint32_t)p.x, (uint32_t)p.y);
+                        queuePushMove((uint32_t)p.x, (uint32_t)p.y);
                     queueButton(1, false);
                 }
                 if (g_btn_down[1]) {
                     armHeldButton(1);
                     for (const POINT &p : g_pending_drag_moves)
-                        g_queue.pushMove((uint32_t)p.x, (uint32_t)p.y);
+                        queuePushMove((uint32_t)p.x, (uint32_t)p.y);
                 }
                 g_pending_drag_moves.clear();
                 return 0;
@@ -1830,12 +1974,17 @@ static LRESULT CALLBACK kvmWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
     }
+    case KVM_WM_WAKE:
+        /* A producer queued input; put the byte in the wake socket so the
+         * drain thread's select() returns instead of sleeping out its tick. */
+        sendWakeByte();
+        return 0;
     case KVM_WM_DISCONNECT:
         g_drop_run = false;
         if (g_reverse_drag.exchange(false)) {
             KvmEvent ra = {};
             ra.type = KVM_EV_RELEASE_ALL;
-            g_queue.push(ra);
+            queuePush(ra);
             ghostHide();
             g_rev_visible = false;
         }
@@ -1868,6 +2017,10 @@ static void drainLoop()
     ULONGLONG last_iter = last_rx;
     KvmEvent incoming = {};
     size_t incoming_bytes = 0;
+    int  wake_misses = 0;
+    /* Creation failure is logged by the caller; only a channel that breaks
+     * later needs the one-time drain-side notice. */
+    bool wake_warned = (g_wake_r == KVM_INVALID_SOCK);
     const auto disconnected = [](int why, int wsa) {
         /* Teardown shuts the socket down to wake this thread. That is not a
          * peer loss and must not be logged as one. */
@@ -1897,16 +2050,48 @@ static void drainLoop()
         FD_ZERO(&ex);
         FD_SET(g_sock, &rd);
         FD_SET(g_sock, &ex);
-        /* Queued input must not wait a full tick: a drag-icon burst is up to
-         * 769 events and select(1 ms) actually costs ~15 ms on Windows when
-         * no timeBeginPeriod is active (sender.exe never calls it). */
-        timeval tv = {0, g_queue.empty() ? 1000 : 0};
+        const bool wake_ok =
+            g_wake_r != KVM_INVALID_SOCK &&
+            !g_wake_broken.load(std::memory_order_relaxed);
+        if (wake_ok) FD_SET(g_wake_r, &rd);
+        /* Clear the coalescing flag before looking at the queue and sleeping:
+         * a producer publishes its event before it reads the flag, so either
+         * this loop sees the event or its wake byte makes select() return.
+         * With the wake socket in the set the timeout is only a heartbeat /
+         * shutdown backstop; select(1 ms) used to cost ~15 ms on Windows
+         * without timeBeginPeriod. */
+        g_wake_pending.store(false, std::memory_order_seq_cst);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        const bool idle_wait = g_queue.empty();
+        /* 100 ms is only a heartbeat/shutdown backstop while the wake path
+         * works; without it, poll at the old 1 ms tick so latency stays at
+         * the pre-change level instead of degrading to 100 ms. */
+        if (!wake_ok && !wake_warned) {
+            wake_warned = true;
+            emitLog("stitch wake channel unavailable; using the polling tick");
+        }
+        timeval tv = {0, idle_wait ? (wake_ok ? 100000 : 1000) : 0};
         const int selected = select(0, &rd, nullptr, &ex, &tv);
         if (selected < 0) {
             disconnected(LOSS_SELECT_ERROR, WSAGetLastError());
             break;
         }
-        if (selected > 0) {
+        if (wake_ok && selected == 0 && idle_wait && !g_queue.empty()) {
+            /* The ring became non-empty while we slept but no wake byte
+             * arrived: loopback UDP is being filtered/dropped or the post was
+             * lost. Two consecutive misses rule out a one-off race and switch
+             * to polling instead of leaving input on the 100 ms backstop. */
+            if (++wake_misses >= 2) {
+                g_wake_broken.store(true, std::memory_order_relaxed);
+                wake_misses = 0;
+            }
+        } else {
+            wake_misses = 0;
+        }
+        if (selected > 0 && g_wake_r != KVM_INVALID_SOCK &&
+            FD_ISSET(g_wake_r, &rd))
+            wakeDrainRead();
+        if (selected > 0 && FD_ISSET(g_sock, &rd)) {
             const int n = recv(g_sock, (char *)&incoming + incoming_bytes,
                                (int)(sizeof(incoming) - incoming_bytes), 0);
             if (n == 0) { disconnected(LOSS_PEER_CLOSED, 0); break; }
@@ -2048,21 +2233,26 @@ static void drainLoop()
                 next_beat = now + beat_ms;
             }
         }
-        /* Drain everything that is queued now. Sending one event per outer
-         * iteration paced the stream at one select tick per event, so a
-         * 769-frame drag icon held every mouse move and the drop/ghost-end
-         * events behind it for seconds. The producer cannot be starved by
-         * this loop because it only frees ring slots. */
+        /* Drain everything that is queued now, in batches. One send() per
+         * event turned a 12,288-frame drag-image burst into 12,288 syscalls
+         * and held every mouse/button event queued behind it for tens of
+         * milliseconds. The target parses the same fixed 16-byte stream, so
+         * concatenating events into one send is wire-compatible; pop() still
+         * coalesces runs of moves. */
         bool send_ok = true;
-        for (int i = 0; i < (int)EventQueue::CAP; i++) {
-            KvmEvent e;
-            if (!g_queue.pop(e)) break;
-            KvmEvent wire = {};
-            wire.type = htonl(e.type);
-            wire.a = htonl(e.a);
-            wire.b = htonl(e.b);
-            wire.c = htonl(e.c);
-            if (!kvmSendAll(g_sock, &wire, sizeof(wire))) {
+        KvmEvent batch[256];
+        for (;;) {
+            size_t n = 0;
+            while (n < sizeof(batch) / sizeof(batch[0]) &&
+                   g_queue.pop(batch[n])) {
+                batch[n].type = htonl(batch[n].type);
+                batch[n].a = htonl(batch[n].a);
+                batch[n].b = htonl(batch[n].b);
+                batch[n].c = htonl(batch[n].c);
+                ++n;
+            }
+            if (!n) break;
+            if (!kvmSendAll(g_sock, batch, n * sizeof(KvmEvent))) {
                 disconnected(LOSS_SEND_ERROR, WSAGetLastError());
                 send_ok = false;
                 break;
@@ -2518,6 +2708,26 @@ int kvmRunController(const char *peer_ip, int peer_port, int side,
     if (g_tgt_h < 1) g_tgt_h = 1;
     if (g_tgt_w > 32768) g_tgt_w = 32768;
     if (g_tgt_h > 32768) g_tgt_h = 32768;
+
+    /* The drain thread is started far below, but the hook callbacks that
+     * write into the ring may already run before any early return finishes.
+     * A guard closes the pair on every exit path; the normal path joins the
+     * drain thread first, so neither socket is closed under it. */
+    struct WakeGuard {
+        bool created = false;
+        ~WakeGuard()
+        {
+            if (created) wakePipeClose();
+        }
+    } wake_guard;
+    if (!wakePipeCreate()) {
+        /* The wake channel is a latency optimization, not a correctness
+         * requirement. Keep the session and fall back to the old select()
+         * tick (the drain uses 1 ms instead of 100 ms when the pair is
+         * missing) rather than refusing a peer that already authorized. */
+        emitLog("stitch wake channel unavailable; waking the drain by polling");
+    }
+    wake_guard.created = true;
 
     /* ── hook thread setup ─────────────────────────────────────────────── */
     HINSTANCE inst = GetModuleHandleW(nullptr);

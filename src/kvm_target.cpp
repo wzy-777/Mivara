@@ -9,6 +9,10 @@
 
 #include "auth.h"
 
+#ifndef _WIN32
+#  include <netinet/tcp.h>   /* TCP_NODELAY */
+#endif
+
 #include <algorithm>
 #include <cstring>
 #include <iostream>
@@ -261,6 +265,18 @@ bool targetBegin(kvm_sock_t client, const std::string &peer_ip,
 
     kvmSetTimeouts(client, 1000, 2000);
     kvmEnableKeepAlive(client);
+    /* The target writes PONG replies and reverse drag frames on this same
+     * stream. Nagle would hold a 16-byte PONG behind an unacknowledged frame
+     * (up to ~40 ms on a quiet link); the controller already disables it on
+     * its side, so both directions must. */
+#ifdef _WIN32
+    BOOL nodelay = TRUE;
+    setsockopt(client, IPPROTO_TCP, TCP_NODELAY, (const char *)&nodelay,
+               sizeof(nodelay));
+#else
+    int nodelay = 1;
+    setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+#endif
 
     KvmHello hello = {};
     size_t got = 0;
