@@ -4,7 +4,7 @@ Authoritative guidance for wire protocols, runtime control channels, discovery a
 
 [Back to AGENTS.md](../../AGENTS.md)
 
-## Protocol constants (defined in `src/proto.h`)
+## Protocol constants (defined in `src/core/proto.h`)
 
 - Handshake over TCP 8081 (**protocol v3**, all u32 network byte order, magic `0x54564853` 'TVHS', `TVHS_VERSION = 3`):
   - Request (sender→receiver) `HsRequestV2` **48 bytes**: magic, version=3, width, height, fps, mode, codec, codec_flags, bitrate_kbps, quality, gop_frames, reserved.

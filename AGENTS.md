@@ -1,7 +1,7 @@
 # AGENTS.md
 
 Mivara (幻屏): C++17 LAN screen-mirroring / wireless second monitor.
-Cross-platform (Windows / Linux X11 / macOS). Single package, no monorepo — everything is in `src/` and one `makefile`.
+Cross-platform (Windows / Linux X11 / macOS). Single package, no monorepo — sources live under `src/` (grouped into functional modules: `core/ net/ capture/ codec/ kvm/ transfer/ update/ ui/`, with the three executable entries at the root) and one `makefile`.
 
 User docs: `README.md` / `README_EN.md` are the short landing pages; long-form documentation lives in `docs/zh/` and `docs/en/` (index: `docs/README.md`, screenshots in `docs/assets/`). This root file holds high-frequency agent rules; detailed maintainer guidance is linked below.
 

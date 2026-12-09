@@ -4,14 +4,14 @@
 # ============================================================================
 # Creates:
 #   $MIVARA_UPDATE_KEY (default ~/.config/mivara/update-signing.key)  secret
-#   src/update_pubkey.h                                                public
+#   src/update/update_pubkey.h                                                public
 #
 # The secret key is 64 bytes as 128 hex chars, mode 0600. Keep it offline and
 # back it up: losing it means future releases cannot be signed for existing
 # clients. Never commit it. The public header IS committed.
 #
 # Run this once per signing identity. To rotate, generate a new key, append
-# the new public key to src/update_pubkey.h while keeping the old one, sign
+# the new public key to src/update/update_pubkey.h while keeping the old one, sign
 # the transition release with the OLD key, then remove the old key later.
 #
 # Flags: --force is intentionally NOT supported; the tool refuses to overwrite
@@ -22,7 +22,7 @@ set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
 KEY="${MIVARA_UPDATE_KEY:-$HOME/.config/mivara/update-signing.key}"
-PUB="$ROOT/src/update_pubkey.h"
+PUB="$ROOT/src/update/update_pubkey.h"
 
 require_repo
 build_sign_tool

@@ -281,7 +281,7 @@ EOF
         *", libxtst6"*) ;;
         *) out="$out, libxtst6" ;;
       esac
-      # Clipboard sync executes a clipboard tool (src/clipboard.cpp: xclip or
+      # Clipboard sync executes a clipboard tool (src/transfer/clipboard.cpp: xclip or
       # xsel on X11, wl-clipboard on Wayland), which is not an ELF dependency
       # either. `xclip | wl-clipboard` lets apt pick one; xclip works under
       # both native X11 and XWayland.

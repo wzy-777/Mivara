@@ -41,6 +41,19 @@ SRCDIR   = src
 BUILDDIR = build
 BINDIR   = bin
 
+# Sources are grouped into functional modules under src/. The three executable
+# entry points (app.cpp, sender.cpp, receiver.cpp) and version.h stay at the
+# root. Objects stay flat in build/ (every source basename is unique) and make
+# finds the sources through VPATH; every module directory is on the include
+# path so the bare `#include "auth.h"` style keeps working across modules.
+SRC_SUBDIRS  := core net capture codec kvm transfer update ui
+SRC_INCLUDES := -I$(SRCDIR) $(addprefix -I$(SRCDIR)/,$(SRC_SUBDIRS))
+vpath %.cpp $(SRCDIR) $(addprefix $(SRCDIR)/,$(SRC_SUBDIRS))
+vpath %.c   $(SRCDIR) $(addprefix $(SRCDIR)/,$(SRC_SUBDIRS))
+
+CXXFLAGS += $(SRC_INCLUDES)
+CFLAGS   += $(SRC_INCLUDES)
+
 # ============================================================================
 # PLATFORM DETECTION
 # ============================================================================
@@ -270,10 +283,12 @@ $(BUILDDIR) $(BINDIR):
 # COMPILATION RULES (Using High-Performance Pattern Matching)
 # ============================================================================
 
-$(BUILDDIR)/%.o: $(SRCDIR)/%.cpp | $(BUILDDIR)
+# Prerequisites resolve through VPATH, so this covers both src/*.cpp and the
+# module subdirectories while keeping objects flat in build/.
+$(BUILDDIR)/%.o: %.cpp | $(BUILDDIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILDDIR)/%.o: $(SRCDIR)/%.c | $(BUILDDIR)
+$(BUILDDIR)/%.o: %.c | $(BUILDDIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # requireAdministrator manifest + application icon (Windows only; empty elsewhere)
@@ -299,36 +314,36 @@ $(OBJ_UPDATE): CXXFLAGS += $(CURL_CFLAGS)
 $(OBJ_TWEETNACL): CFLAGS += -Wno-sign-compare
 
 # Header Change Tracking Maps
-$(OBJ_DISCOVER): $(SRCDIR)/discover.h
-$(OBJ_PORTS): $(SRCDIR)/ports.h
-$(OBJ_GPU): $(SRCDIR)/gpu_accelerate.h
-$(OBJ_VDD): $(SRCDIR)/vdd.h
-$(OBJ_CODEC): $(SRCDIR)/codec.h $(SRCDIR)/proto.h
-$(OBJ_CONFIG): $(SRCDIR)/config.h
-$(OBJ_HISTORY): $(SRCDIR)/history.h
-$(OBJ_UPDATE): $(SRCDIR)/update.h $(SRCDIR)/update_manifest.h $(SRCDIR)/update_signature.h $(SRCDIR)/update_pubkey.h $(SRCDIR)/auth.h $(SRCDIR)/version.h
-$(OBJ_UPDATE_MANIFEST): $(SRCDIR)/update_manifest.h $(SRCDIR)/update.h
-$(OBJ_UPDATE_SIGNATURE): $(SRCDIR)/update_signature.h $(SRCDIR)/update_pubkey.h $(SRCDIR)/tweetnacl.h
-$(OBJ_TWEETNACL): $(SRCDIR)/tweetnacl.h
-$(OBJ_TWEETNACL_RANDOM): $(SRCDIR)/auth.h
-$(OBJ_UPD_SIGN): $(SRCDIR)/tweetnacl.h $(SRCDIR)/auth.h $(SRCDIR)/update_signature.h $(SRCDIR)/update_pubkey.h
-$(OBJ_THEME): $(SRCDIR)/theme.h
-$(OBJ_KVM): $(SRCDIR)/kvm.h $(SRCDIR)/kvm_core.h $(SRCDIR)/kvm_event_queue.h $(SRCDIR)/kvm_target.h $(SRCDIR)/proto.h $(SRCDIR)/auth.h $(SRCDIR)/drop.h $(SRCDIR)/kvm_ghost_x11.h
-$(OBJ_KVM_CORE): $(SRCDIR)/kvm_core.h $(SRCDIR)/kvm.h $(SRCDIR)/proto.h $(SRCDIR)/auth.h
-$(OBJ_KVM_TARGET): $(SRCDIR)/kvm_target.h $(SRCDIR)/kvm_core.h $(SRCDIR)/kvm.h $(SRCDIR)/auth.h $(SRCDIR)/drop.h $(SRCDIR)/proto.h
-$(OBJ_KVM_X11_CTL): $(SRCDIR)/kvm.h $(SRCDIR)/kvm_core.h $(SRCDIR)/kvm_event_queue.h $(SRCDIR)/proto.h $(SRCDIR)/auth.h $(SRCDIR)/drop.h $(SRCDIR)/kvm_ghost_x11.h
-$(OBJ_KVM_GHOST): $(SRCDIR)/kvm_ghost_x11.h
-$(OBJ_AUTH): $(SRCDIR)/auth.h
-$(OBJ_TRAY): $(SRCDIR)/tray.h
-$(OBJ_DROP): $(SRCDIR)/drop.h $(SRCDIR)/auth.h $(SRCDIR)/dropshell.h
-$(OBJ_DROPSHELL): $(SRCDIR)/drop.h $(SRCDIR)/dropshell.h
-$(OBJ_STITCHCAP): $(SRCDIR)/drop.h
-$(OBJ_FILEXFER): $(SRCDIR)/filexfer.h $(SRCDIR)/auth.h $(SRCDIR)/proto.h
-$(OBJ_CLIPBOARD): $(SRCDIR)/clipboard.h $(SRCDIR)/auth.h
-$(OBJ_CAPTURE_DDA): $(SRCDIR)/capture_dda.h
-$(OBJ_SENDER): $(SRCDIR)/discover.h $(SRCDIR)/gpu_accelerate.h $(SRCDIR)/kvm.h $(SRCDIR)/drop.h $(SRCDIR)/clipboard.h $(SRCDIR)/ports.h $(SRCDIR)/vdd.h $(SRCDIR)/codec.h $(SRCDIR)/proto.h $(SRCDIR)/auth.h $(SRCDIR)/version.h $(SRCDIR)/capture_dda.h
-$(OBJ_RECEIVER): $(SRCDIR)/discover.h $(SRCDIR)/gpu_accelerate.h $(SRCDIR)/kvm.h $(SRCDIR)/drop.h $(SRCDIR)/filexfer.h $(SRCDIR)/clipboard.h $(SRCDIR)/ports.h $(SRCDIR)/codec.h $(SRCDIR)/proto.h $(SRCDIR)/auth.h $(SRCDIR)/config.h $(SRCDIR)/version.h
-$(OBJ_APP): $(SRCDIR)/discover.h $(SRCDIR)/vdd.h $(SRCDIR)/kvm.h $(SRCDIR)/config.h $(SRCDIR)/history.h $(SRCDIR)/filexfer.h $(SRCDIR)/update.h $(SRCDIR)/version.h $(SRCDIR)/theme.h $(SRCDIR)/auth.h $(SRCDIR)/tray.h $(SRCDIR)/logo_icon.h
+$(OBJ_DISCOVER): $(SRCDIR)/net/discover.h
+$(OBJ_PORTS): $(SRCDIR)/net/ports.h
+$(OBJ_GPU): $(SRCDIR)/net/gpu_accelerate.h
+$(OBJ_VDD): $(SRCDIR)/capture/vdd.h
+$(OBJ_CODEC): $(SRCDIR)/codec/codec.h $(SRCDIR)/core/proto.h
+$(OBJ_CONFIG): $(SRCDIR)/core/config.h
+$(OBJ_HISTORY): $(SRCDIR)/core/history.h
+$(OBJ_UPDATE): $(SRCDIR)/update/update.h $(SRCDIR)/update/update_manifest.h $(SRCDIR)/update/update_signature.h $(SRCDIR)/update/update_pubkey.h $(SRCDIR)/core/auth.h $(SRCDIR)/version.h
+$(OBJ_UPDATE_MANIFEST): $(SRCDIR)/update/update_manifest.h $(SRCDIR)/update/update.h
+$(OBJ_UPDATE_SIGNATURE): $(SRCDIR)/update/update_signature.h $(SRCDIR)/update/update_pubkey.h $(SRCDIR)/update/tweetnacl.h
+$(OBJ_TWEETNACL): $(SRCDIR)/update/tweetnacl.h
+$(OBJ_TWEETNACL_RANDOM): $(SRCDIR)/core/auth.h
+$(OBJ_UPD_SIGN): $(SRCDIR)/update/tweetnacl.h $(SRCDIR)/core/auth.h $(SRCDIR)/update/update_signature.h $(SRCDIR)/update/update_pubkey.h
+$(OBJ_THEME): $(SRCDIR)/ui/theme.h
+$(OBJ_KVM): $(SRCDIR)/kvm/kvm.h $(SRCDIR)/kvm/kvm_core.h $(SRCDIR)/kvm/kvm_event_queue.h $(SRCDIR)/kvm/kvm_target.h $(SRCDIR)/core/proto.h $(SRCDIR)/core/auth.h $(SRCDIR)/transfer/drop.h $(SRCDIR)/kvm/kvm_ghost_x11.h
+$(OBJ_KVM_CORE): $(SRCDIR)/kvm/kvm_core.h $(SRCDIR)/kvm/kvm.h $(SRCDIR)/core/proto.h $(SRCDIR)/core/auth.h
+$(OBJ_KVM_TARGET): $(SRCDIR)/kvm/kvm_target.h $(SRCDIR)/kvm/kvm_core.h $(SRCDIR)/kvm/kvm.h $(SRCDIR)/core/auth.h $(SRCDIR)/transfer/drop.h $(SRCDIR)/core/proto.h
+$(OBJ_KVM_X11_CTL): $(SRCDIR)/kvm/kvm.h $(SRCDIR)/kvm/kvm_core.h $(SRCDIR)/kvm/kvm_event_queue.h $(SRCDIR)/core/proto.h $(SRCDIR)/core/auth.h $(SRCDIR)/transfer/drop.h $(SRCDIR)/kvm/kvm_ghost_x11.h
+$(OBJ_KVM_GHOST): $(SRCDIR)/kvm/kvm_ghost_x11.h
+$(OBJ_AUTH): $(SRCDIR)/core/auth.h
+$(OBJ_TRAY): $(SRCDIR)/ui/tray.h
+$(OBJ_DROP): $(SRCDIR)/transfer/drop.h $(SRCDIR)/core/auth.h $(SRCDIR)/transfer/dropshell.h
+$(OBJ_DROPSHELL): $(SRCDIR)/transfer/drop.h $(SRCDIR)/transfer/dropshell.h
+$(OBJ_STITCHCAP): $(SRCDIR)/transfer/drop.h
+$(OBJ_FILEXFER): $(SRCDIR)/transfer/filexfer.h $(SRCDIR)/core/auth.h $(SRCDIR)/core/proto.h
+$(OBJ_CLIPBOARD): $(SRCDIR)/transfer/clipboard.h $(SRCDIR)/core/auth.h
+$(OBJ_CAPTURE_DDA): $(SRCDIR)/capture/capture_dda.h
+$(OBJ_SENDER): $(SRCDIR)/net/discover.h $(SRCDIR)/net/gpu_accelerate.h $(SRCDIR)/kvm/kvm.h $(SRCDIR)/transfer/drop.h $(SRCDIR)/transfer/clipboard.h $(SRCDIR)/net/ports.h $(SRCDIR)/capture/vdd.h $(SRCDIR)/codec/codec.h $(SRCDIR)/core/proto.h $(SRCDIR)/core/auth.h $(SRCDIR)/version.h $(SRCDIR)/capture/capture_dda.h
+$(OBJ_RECEIVER): $(SRCDIR)/net/discover.h $(SRCDIR)/net/gpu_accelerate.h $(SRCDIR)/kvm/kvm.h $(SRCDIR)/transfer/drop.h $(SRCDIR)/transfer/filexfer.h $(SRCDIR)/transfer/clipboard.h $(SRCDIR)/net/ports.h $(SRCDIR)/codec/codec.h $(SRCDIR)/core/proto.h $(SRCDIR)/core/auth.h $(SRCDIR)/core/config.h $(SRCDIR)/version.h
+$(OBJ_APP): $(SRCDIR)/net/discover.h $(SRCDIR)/capture/vdd.h $(SRCDIR)/kvm/kvm.h $(SRCDIR)/core/config.h $(SRCDIR)/core/history.h $(SRCDIR)/transfer/filexfer.h $(SRCDIR)/update/update.h $(SRCDIR)/version.h $(SRCDIR)/ui/theme.h $(SRCDIR)/core/auth.h $(SRCDIR)/ui/tray.h $(SRCDIR)/ui/logo_icon.h
 
 # ============================================================================
 # TARGET LINKING
@@ -444,20 +459,23 @@ check:
 	@echo "  CXXFLAGS : $(CXXFLAGS)"
 	@echo "========================================="
 	@echo "  Source files:"
-	@for f in app.cpp sender.cpp receiver.cpp discover.cpp discover.h \
-               gpu_accelerate.c gpu_accelerate.h ports.cpp ports.h \
-               vdd.cpp vdd.h codec.cpp codec.h proto.h \
-               kvm.cpp kvm.h kvm_core.cpp kvm_core.h kvm_target.cpp kvm_target.h \
-               kvm_event_queue.h kvm_x11.cpp kvm_x11_ctl.cpp kvm_ghost_x11.cpp kvm_ghost_x11.h kvm_stub.cpp \
-               drop.cpp drop.h dropshell.cpp dropshell.h stitchcap.cpp filexfer.cpp filexfer.h \
-               clipboard.cpp clipboard.h \
-               capture_dda.cpp capture_dda.h \
-               config.cpp config.h history.cpp history.h \
-	               update.cpp update.h update_manifest.cpp update_manifest.h \
-	               update_signature.cpp update_signature.h update_pubkey.h \
-	               tweetnacl.c tweetnacl.h tweetnacl_random.cpp upd_sign.cpp \
-	               version.h theme.cpp theme.h \
-               auth.cpp auth.h tray.cpp tray.h logo_icon.h; do \
+	@for f in app.cpp sender.cpp receiver.cpp \
+               core/auth.cpp core/auth.h core/proto.h core/config.cpp core/config.h \
+               core/history.cpp core/history.h \
+               net/discover.cpp net/discover.h net/gpu_accelerate.c net/gpu_accelerate.h \
+               net/ports.cpp net/ports.h \
+               capture/vdd.cpp capture/vdd.h capture/capture_dda.cpp capture/capture_dda.h \
+               codec/codec.cpp codec/codec.h \
+               kvm/kvm.cpp kvm/kvm.h kvm/kvm_core.cpp kvm/kvm_core.h \
+               kvm/kvm_target.cpp kvm/kvm_target.h kvm/kvm_event_queue.h \
+               kvm/kvm_x11.cpp kvm/kvm_x11_ctl.cpp kvm/kvm_ghost_x11.cpp kvm/kvm_ghost_x11.h kvm/kvm_stub.cpp \
+               transfer/drop.cpp transfer/drop.h transfer/dropshell.cpp transfer/dropshell.h \
+               transfer/stitchcap.cpp transfer/filexfer.cpp transfer/filexfer.h \
+               transfer/clipboard.cpp transfer/clipboard.h \
+               update/update.cpp update/update.h update/update_manifest.cpp update/update_manifest.h \
+               update/update_signature.cpp update/update_signature.h update/update_pubkey.h \
+               update/tweetnacl.c update/tweetnacl.h update/tweetnacl_random.cpp update/upd_sign.cpp \
+               version.h ui/theme.cpp ui/theme.h ui/tray.cpp ui/tray.h ui/logo_icon.h; do \
         if [ -f $(SRCDIR)/$$f ]; then \
             echo "    OK  $$f"; \
         else \

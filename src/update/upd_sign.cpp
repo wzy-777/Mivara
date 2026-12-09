@@ -3,7 +3,7 @@
  *
  * Never linked into the GUI. Built by `make sign-tool`:
  *
- *   bin/upd_sign keygen <secret-key-file> [src/update_pubkey.h]
+ *   bin/upd_sign keygen <secret-key-file> [src/update/update_pubkey.h]
  *   bin/upd_sign pubkey <secret-key-file>
  *   bin/upd_sign sign   <secret-key-file> <latest.json> <latest.json.minisig>
  *
@@ -168,7 +168,7 @@ int usage()
 {
     std::fprintf(stderr,
                  "usage:\n"
-                 "  upd_sign keygen <secret-key-file> [src/update_pubkey.h]\n"
+                 "  upd_sign keygen <secret-key-file> [src/update/update_pubkey.h]\n"
                  "  upd_sign pubkey <secret-key-file>\n"
                  "  upd_sign sign   <secret-key-file> <message> <signature>\n"
                  "  upd_sign verify <message> <signature>   (pinned public key)\n");

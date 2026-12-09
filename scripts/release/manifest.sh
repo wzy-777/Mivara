@@ -65,7 +65,7 @@ manifest_stage() {
   local tag="v$ver"
   local key="${MIVARA_UPDATE_KEY:-$HOME/.config/mivara/update-signing.key}"
   [ -f "$key" ] || die "找不到更新签名私钥: $key（设置 MIVARA_UPDATE_KEY）"
-  [ -f "$ROOT/src/update_pubkey.h" ] || die "缺少 src/update_pubkey.h（先运行 update-keygen.sh）"
+  [ -f "$ROOT/src/update/update_pubkey.h" ] || die "缺少 src/update/update_pubkey.h（先运行 update-keygen.sh）"
 
   build_sign_tool
 
@@ -107,7 +107,7 @@ manifest_stage() {
     || { rm -f "$tmp" "$sig"; die "更新清单签名失败"; }
   mv -f "$tmp" "$out"
   "$UPD_SIGN_BIN" verify "$out" "$sig" \
-    || die "更新清单自校验失败（私钥与 src/update_pubkey.h 不匹配？）"
+    || die "更新清单自校验失败（私钥与 src/update/update_pubkey.h 不匹配？）"
 
   if [ -n "${MIVARA_SITE_DIR:-}" ] && [ -d "$MIVARA_SITE_DIR/downloads" ]; then
     cp -f "$out" "$sig" "$MIVARA_SITE_DIR/downloads/"

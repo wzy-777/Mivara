@@ -38,14 +38,16 @@
  *    uploaded.
  *
  * Local diagnostics (never built by the makefile, cf. ports.cpp -DPORTS_MAIN):
- *   gcc -O2 -c src/tweetnacl.c -o bin/tweetnacl.o
- *   g++ -std=c++17 -DWIN32_LEAN_AND_MEAN -DUPDATE_TEST_MAIN src/update.cpp \
- *       src/auth.cpp src/update_manifest.cpp src/update_signature.cpp \
- *       src/tweetnacl_random.cpp bin/tweetnacl.o -o bin/upd_test.exe \
+ *   gcc -O2 -Isrc/update -c src/update/tweetnacl.c -o bin/tweetnacl.o
+ *   g++ -std=c++17 -DWIN32_LEAN_AND_MEAN -DUPDATE_TEST_MAIN -Isrc -Isrc/core -Isrc/update \
+ *       src/update/update.cpp src/core/auth.cpp src/update/update_manifest.cpp \
+ *       src/update/update_signature.cpp src/update/tweetnacl_random.cpp \
+ *       bin/tweetnacl.o -o bin/upd_test.exe \
  *       -lwinhttp -lshell32 -lbcrypt -ladvapi32 -lpthread
- *   g++ -std=c++17 -DUPDATE_TEST_MAIN src/update.cpp src/auth.cpp \
- *       src/update_manifest.cpp src/update_signature.cpp \
- *       src/tweetnacl_random.cpp bin/tweetnacl.o -o bin/upd_test \
+ *   g++ -std=c++17 -DUPDATE_TEST_MAIN -Isrc -Isrc/core -Isrc/update \
+ *       src/update/update.cpp src/core/auth.cpp src/update/update_manifest.cpp \
+ *       src/update/update_signature.cpp src/update/tweetnacl_random.cpp \
+ *       bin/tweetnacl.o -o bin/upd_test \
  *       -lcurl -lpthread
  *   bin/upd_test.exe unit | check [proxy] | stale <cached> [proxy] |
  *                   manifest <json> <sig> | cache <json> <sig> | site |

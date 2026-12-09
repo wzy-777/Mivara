@@ -6,7 +6,7 @@
  * the GUI, the sender and the receiver. Self-test vectors live behind
  * -DAUTH_TEST_MAIN (the makefile never sets it):
  *
- *   g++ -std=c++17 -DAUTH_TEST_MAIN src/auth.cpp -o build/auth_test
+ *   g++ -std=c++17 -DAUTH_TEST_MAIN src/core/auth.cpp -o build/auth_test
  *   ./build/auth_test
  */
 #include "auth.h"

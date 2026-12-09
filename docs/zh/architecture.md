@@ -9,30 +9,52 @@
 ```
 Mivara/
 ├── makefile                  # 跨平台构建（Linux/macOS/Windows MinGW）
-├── src/
-│   ├── app.cpp               # 图形启动器（SDL2 + SDL2_ttf）：左侧导航 + 主页/设置（历史内嵌主页）
-│   ├── sender.cpp            # 采集、握手、推流
-│   ├── receiver.cpp          # 全屏显示、SSDP 广播、计算服务、端口服务、拼接目标端
-│   ├── proto.h               # 协议 v3（握手 + 连接授权 + 控制包/编码枚举）
-│   ├── auth.cpp/.h           # SHA-256/HMAC/PBKDF2、密码记录、会话令牌、失败节流
-│   ├── kvm.cpp/.h            # 拼接控制器（Windows：钩子 + Raw Input + SendInput）
-│   ├── kvm_core.cpp/.h       # 拼接公共层：socket/时间/授权/心跳
-│   ├── kvm_target.cpp/.h     # 8084 监听、接收策略与会话循环（平台无关）
-│   ├── kvm_x11.cpp           # Linux/X11 被控端后端（XTest 注入）
-│   ├── kvm_x11_ctl.cpp       # Linux/X11 控制端（XInput2 + 抓取）
-│   ├── kvm_stub.cpp          # 其他平台的空实现
-│   ├── filexfer.cpp/.h       # 独立双向文件传输（GUI 客户端 + 接收服务），TCP 8086
-│   ├── clipboard.cpp/.h      # 文本剪切板同步（发送端客户端 + 接收端服务），TCP 8088
-│   ├── tray.cpp/.h           # Windows 托盘图标 + 单实例（其他平台为空实现）
-│   ├── codec.cpp/.h          # FFmpeg 编解码（H.264/H.265/AV1，sender + receiver）
-│   ├── config.cpp/.h         # GUI 设置持久化（config.ini）
-│   ├── update.cpp/.h         # 更新检查 + 应用内下载安装（GUI 专用）
+├── src/                      # 根目录只放三个可执行入口与版本号；其余按功能模块分目录
+│   ├── app.cpp               # 图形启动器入口（SDL2 + SDL2_ttf）：左侧导航 + 主页/设置（历史内嵌主页）
+│   ├── sender.cpp            # 采集、握手、推流入口
+│   ├── receiver.cpp          # 全屏显示、SSDP 广播、计算服务、端口服务、拼接目标端入口
 │   ├── version.h             # 版本号唯一来源（C++ 与 Inno Setup 共用）
-│   ├── history.cpp/.h        # 连接历史（history.ini）
-│   ├── discover.cpp/.h       # SSDP 发现引擎
-│   ├── gpu_accelerate.c/.h   # 远程 CPU 卸载（RLE 压缩 / 色彩修正）
-│   ├── ports.cpp/.h          # 远程端口检查服务
-│   └── vdd.cpp/.h            # Windows 虚拟显示器生命周期（sender + GUI 共用）
+│   ├── core/                 # 公共基础
+│   │   ├── proto.h           # 协议 v3（握手 + 连接授权 + 控制包/编码枚举）
+│   │   ├── auth.cpp/.h       # SHA-256/HMAC/PBKDF2、密码记录、会话令牌、失败节流
+│   │   ├── config.cpp/.h     # GUI 设置持久化（config.ini）
+│   │   └── history.cpp/.h    # 连接历史（history.ini）
+│   ├── net/                  # 发现与附加网络服务
+│   │   ├── discover.cpp/.h   # SSDP 发现引擎
+│   │   ├── ports.cpp/.h      # 远程端口检查服务（8083）
+│   │   └── gpu_accelerate.c/.h # 远程 CPU 卸载（8082，RLE 压缩 / 色彩转换）
+│   ├── capture/              # 采集与虚拟显示器
+│   │   ├── capture_dda.cpp/.h # Windows DXGI Desktop Duplication 采集
+│   │   └── vdd.cpp/.h        # Windows 虚拟显示器生命周期（MttVDD，sender + GUI 共用）
+│   ├── codec/                # 编解码
+│   │   └── codec.cpp/.h      # FFmpeg 编解码（H.264/H.265/AV1，sender + receiver）
+│   ├── kvm/                  # 拼接（软件 KVM）
+│   │   ├── kvm.cpp/.h        # Windows 控制端（钩子 + Raw Input + SendInput）
+│   │   ├── kvm_core.cpp/.h   # 拼接公共层：socket/时间/授权/心跳
+│   │   ├── kvm_target.cpp/.h # 8084 监听、接收策略与会话循环（平台无关）
+│   │   ├── kvm_event_queue.h # 控制端事件队列
+│   │   ├── kvm_x11.cpp       # Linux/X11 被控端后端（XTest 注入）
+│   │   ├── kvm_x11_ctl.cpp   # Linux/X11 控制端（XInput2 + 抓取）
+│   │   ├── kvm_ghost_x11.cpp/.h # Linux/X11 拖拽幽灵
+│   │   └── kvm_stub.cpp      # 其他平台的空实现
+│   ├── transfer/             # 文件与剪切板传输
+│   │   ├── drop.cpp/.h       # 拼接边缘拖拽文件通道（8085 / 反向 8087）
+│   │   ├── dropshell.cpp/.h  # Windows Shell 落点与 stitchcap 管道
+│   │   ├── stitchcap.cpp     # 边缘拖拽捕获辅助进程（单独产出 bin/stitchcap）
+│   │   ├── filexfer.cpp/.h   # 独立双向文件传输（8086）
+│   │   └── clipboard.cpp/.h  # 剪切板同步（8088）
+│   ├── update/               # 更新与签名
+│   │   ├── update.cpp/.h     # 更新检查 + 应用内下载安装（GUI 专用）
+│   │   ├── update_manifest.cpp/.h # 更新清单解析
+│   │   ├── update_signature.cpp/.h # Ed25519 验签
+│   │   ├── update_pubkey.h   # 编译期固定的公钥
+│   │   ├── tweetnacl.c/.h    # 内置 TweetNaCl（公有领域）
+│   │   ├── tweetnacl_random.cpp # 平台 CSPRNG 适配（RtlGenRandom / getrandom）
+│   │   └── upd_sign.cpp      # 维护者签名工具（make sign-tool，不随包分发）
+│   └── ui/                   # GUI 组件
+│       ├── theme.cpp/.h      # 亮/暗色主题
+│       ├── tray.cpp/.h       # Windows 托盘图标 + 单实例（其他平台为空实现）
+│       └── logo_icon.h       # 内嵌窗口图标
 ├── bin/                      # 可执行程序 + 运行时 DLL（构建输出）
 ├── scripts/                  # Windows 便捷启动脚本
 ├── docs/                     # 中英文使用文档（docs/README.md 为索引，含截图）
@@ -185,7 +207,7 @@ proof       = HMAC-SHA256(purpose_key, "Mivara/v1/auth-proof" ‖ purpose
       → 虚拟屏从「设置 → 屏幕」彻底消失（不是仅从桌面分离）
 ```
 
-实现于 [vdd.cpp](https://github.com/wzy-777/Mivara/blob/main/src/vdd.cpp) / [vdd.h](https://github.com/wzy-777/Mivara/blob/main/src/vdd.h)（sender 与 GUI 共用），基于
+实现于 [vdd.cpp](https://github.com/wzy-777/Mivara/blob/main/src/capture/vdd.cpp) / [vdd.h](https://github.com/wzy-777/Mivara/blob/main/src/capture/vdd.h)（sender 与 GUI 共用），基于
 Windows CCD API（`QueryDisplayConfig` / `SetDisplayConfig`）、
 `ChangeDisplaySettingsEx` 与 SetupAPI 设备启停（`DIF_PROPERTYCHANGE`）。
 启用驱动时，Windows 可能自动把 MTT 屏幕复制到物理显示源；这并不等于独立扩展。代码从真实 CCD 路径分配未占用的源与独立复制组，不使用全局 `SDC_TOPOLOGY_EXTEND`，也不把物理屏与 MTT 的复制拓扑当成采集目标。分辨率和位置设置后必须回读确认，正常停止保留当时的非 MTT 布局，启动失败则恢复启动前基线；这些临时布局不写入显示配置数据库。
@@ -227,7 +249,7 @@ Windows CCD API（`QueryDisplayConfig` / `SetDisplayConfig`）、
         →  SDL_UpdateTexture/YUVTexture → RenderCopy → RenderPresent
 ```
 
-Windows 采集优先使用 **DXGI Desktop Duplication**（`src/capture_dda.cpp`）：直接从合成器取帧并复制到 staging 纹理，光标由采集端自行合成，因此一次采集只需约 2–6 ms，不再等待垂直周期；打开复制会话时先用一次 GDI 回读填充初始背景，避免静止桌面只有空帧时黑屏。GDI（`GetDC(NULL)` + `BitBlt`）作为自动回退，实测其回读固定耗时约 17–33 ms 且与请求面积无关。硬件编码（NV12）时，编码流把复制得到的 BGRA 直接交给 swscale（`encodeBGRA`），省去每帧的 BGR24 打包；软件编码（YUV420P）与 RAW/RLE 仍走打包后的 BGR24/RGB24，因为 swscale 的 BGRA→YUV420P 内核与 BGR24 最多相差 29 级。采集目标桌面与“位于采集输出内”的光标都未变化时不编码、不发送，只每 500 毫秒发送一个接收端会忽略的控制包以保活；`ACCESS_LOST` 或首次打开失败后按 2→60 秒指数退避重试复制。接收端保留垂直同步，如果后续字节已经到达，会有界地跳过旧画面的纹理上传与呈现来追赶最新帧，但编码流仍逐 AU 解码，不丢参考帧。`MIVARA_CAPTURE=gdi` 可强制回退 GDI 做对比。
+Windows 采集优先使用 **DXGI Desktop Duplication**（`src/capture/capture_dda.cpp`）：直接从合成器取帧并复制到 staging 纹理，光标由采集端自行合成，因此一次采集只需约 2–6 ms，不再等待垂直周期；打开复制会话时先用一次 GDI 回读填充初始背景，避免静止桌面只有空帧时黑屏。GDI（`GetDC(NULL)` + `BitBlt`）作为自动回退，实测其回读固定耗时约 17–33 ms 且与请求面积无关。硬件编码（NV12）时，编码流把复制得到的 BGRA 直接交给 swscale（`encodeBGRA`），省去每帧的 BGR24 打包；软件编码（YUV420P）与 RAW/RLE 仍走打包后的 BGR24/RGB24，因为 swscale 的 BGRA→YUV420P 内核与 BGR24 最多相差 29 级。采集目标桌面与“位于采集输出内”的光标都未变化时不编码、不发送，只每 500 毫秒发送一个接收端会忽略的控制包以保活；`ACCESS_LOST` 或首次打开失败后按 2→60 秒指数退避重试复制。接收端保留垂直同步，如果后续字节已经到达，会有界地跳过旧画面的纹理上传与呈现来追赶最新帧，但编码流仍逐 AU 解码，不丢参考帧。`MIVARA_CAPTURE=gdi` 可强制回退 GDI 做对比。
 
 控制包：`0xFFFFFFFF` + `ctrl_type` + 负载。`CTRL_RESIZE`（扩展模式分辨率变化）与 `CTRL_RECONFIG`（运行时参数变化）都携带完整 `HsRequestV2`，接收端据此重建解码器并跳到下一个关键帧。
 
@@ -242,7 +264,7 @@ Windows 采集优先使用 **DXGI Desktop Duplication**（`src/capture_dda.cpp`�
 
 ### 6 — 拼接通道（软件 KVM，8084）
 
-拼接**不是显示模式**：两端都保留自己的物理显示器和桌面，只有键盘/鼠标事件经 TCP 8084 传输，因此完全不走采集、编码、虚拟显示器与 8081 视频协议（`HsRequestV2.mode` 仍只有 0/1，拼接值不会出现在 8081 上）。公共层在 `src/kvm_core.cpp`（socket/时间/授权/心跳）与 `src/kvm_target.cpp`（8084 监听、接收策略、会话循环）；`src/kvm.cpp` 是 Windows 控制端与 Windows 目标后端，`src/kvm_x11.cpp` 是 Linux/X11 目标后端，`src/kvm_x11_ctl.cpp` 是 Linux/X11 控制端，`src/kvm_stub.cpp` 覆盖其他平台。
+拼接**不是显示模式**：两端都保留自己的物理显示器和桌面，只有键盘/鼠标事件经 TCP 8084 传输，因此完全不走采集、编码、虚拟显示器与 8081 视频协议（`HsRequestV2.mode` 仍只有 0/1，拼接值不会出现在 8081 上）。公共层在 `src/kvm/kvm_core.cpp`（socket/时间/授权/心跳）与 `src/kvm/kvm_target.cpp`（8084 监听、接收策略、会话循环）；`src/kvm/kvm.cpp` 是 Windows 控制端与 Windows 目标后端，`src/kvm/kvm_x11.cpp` 是 Linux/X11 目标后端，`src/kvm/kvm_x11_ctl.cpp` 是 Linux/X11 控制端，`src/kvm/kvm_stub.cpp` 覆盖其他平台。
 
 **握手（全部为网络字节序的 `uint32`）**
 

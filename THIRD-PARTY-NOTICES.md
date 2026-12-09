@@ -30,7 +30,7 @@ Mivara（幻屏）的源码以 MIT 许可证发布，详见 [LICENSE](LICENSE)�
 ## TweetNaCl / TweetNaCl
 
 - **License / 许可证**: public domain (released by its authors). / 公有领域（由其作者发布）。
-- **Source / 源码**: <https://tweetnacl.cr.yp.to/> (2014-04-27), vendored verbatim as `src/tweetnacl.c` / `src/tweetnacl.h`. / 以 2014-04-27 版本原样内置为 `src/tweetnacl.c` / `src/tweetnacl.h`。
+- **Source / 源码**: <https://tweetnacl.cr.yp.to/> (2014-04-27), vendored verbatim as `src/update/tweetnacl.c` / `src/update/tweetnacl.h`. / 以 2014-04-27 版本原样内置为 `src/update/tweetnacl.c` / `src/update/tweetnacl.h`。
 - Used only for Ed25519 verification of the signed update manifest (`latest.json`); the signing tool uses the same code and is not shipped. / 仅用于更新清单（`latest.json`）的 Ed25519 验签；签名工具使用同一份代码，不随发布包分发。
 - **Notice / 声明**: [`LICENSES/TweetNaCl`](LICENSES/TweetNaCl). / [`LICENSES/TweetNaCl`](LICENSES/TweetNaCl)。
 

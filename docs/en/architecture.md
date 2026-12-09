@@ -9,30 +9,52 @@ This page covers Mivara's directory layout, executables, network ports, the full
 ```
 Mivara/
 ├── makefile                  # Cross-platform build (Linux/macOS/Windows MinGW)
-├── src/
-│   ├── app.cpp               # GUI launcher (SDL2 + SDL2_ttf): left nav + Home/Settings (history embedded in Home)
-│   ├── sender.cpp            # Capture, handshake, streaming
-│   ├── receiver.cpp          # Fullscreen render, SSDP broadcast, compute + port services, stitch target
-│   ├── proto.h               # Protocol v3 (handshake + authorization + control packets / codec enum)
-│   ├── auth.cpp/.h           # SHA-256/HMAC/PBKDF2, password record, session token, failure throttle
-│   ├── kvm.cpp/.h            # Stitch controller (Windows: hooks + Raw Input + SendInput)
-│   ├── kvm_core.cpp/.h       # Stitch core: sockets/time/auth/heartbeat
-│   ├── kvm_target.cpp/.h     # 8084 listener, receive policy and session loop (portable)
-│   ├── kvm_x11.cpp           # Linux/X11 target backend (XTest injection)
-│   ├── kvm_x11_ctl.cpp       # Linux/X11 controller (XInput2 + grabs)
-│   ├── kvm_stub.cpp          # Empty backend for other platforms
-│   ├── filexfer.cpp/.h       # Independent two-way file transfer (GUI client + receiver), TCP 8086
-│   ├── clipboard.cpp/.h      # Text clipboard sync (sender client + receiver service), TCP 8088
-│   ├── tray.cpp/.h           # Windows tray icon + single instance (no-ops elsewhere)
-│   ├── codec.cpp/.h          # FFmpeg encode/decode (H.264/H.265/AV1, sender + receiver)
-│   ├── config.cpp/.h         # GUI settings persistence (config.ini)
-│   ├── update.cpp/.h         # Update check + in-app download/install (GUI only)
+├── src/                      # Root holds the three executable entries + version; the rest is grouped by module
+│   ├── app.cpp               # GUI launcher entry (SDL2 + SDL2_ttf): left nav + Home/Settings (history embedded in Home)
+│   ├── sender.cpp            # Capture, handshake, streaming entry point
+│   ├── receiver.cpp          # Fullscreen render, SSDP broadcast, compute/port services, stitch target entry point
 │   ├── version.h             # Single version source (shared by C++ and Inno Setup)
-│   ├── history.cpp/.h        # Connection history (history.ini)
-│   ├── discover.cpp/.h       # SSDP discovery engine
-│   ├── gpu_accelerate.c/.h   # Remote CPU offload (RLE compress / color convert)
-│   ├── ports.cpp/.h          # Remote port inspection service
-│   └── vdd.cpp/.h            # Windows virtual-display lifecycle (shared by sender + GUI)
+│   ├── core/                 # Shared foundations
+│   │   ├── proto.h           # Protocol v3 (handshake + authorization + control packets / codec enum)
+│   │   ├── auth.cpp/.h       # SHA-256/HMAC/PBKDF2, password record, session token, failure throttle
+│   │   ├── config.cpp/.h     # GUI settings persistence (config.ini)
+│   │   └── history.cpp/.h    # Connection history (history.ini)
+│   ├── net/                  # Discovery and sidecar network services
+│   │   ├── discover.cpp/.h   # SSDP discovery engine
+│   │   ├── ports.cpp/.h      # Remote port inspection service (8083)
+│   │   └── gpu_accelerate.c/.h # Remote CPU offload (8082, RLE compress / color convert)
+│   ├── capture/              # Capture and virtual display
+│   │   ├── capture_dda.cpp/.h # Windows DXGI Desktop Duplication capture
+│   │   └── vdd.cpp/.h        # Windows virtual-display lifecycle (MttVDD, shared by sender + GUI)
+│   ├── codec/                # Encoding / decoding
+│   │   └── codec.cpp/.h      # FFmpeg encode/decode (H.264/H.265/AV1, sender + receiver)
+│   ├── kvm/                  # Stitch (software KVM)
+│   │   ├── kvm.cpp/.h        # Windows controller (hooks + Raw Input + SendInput)
+│   │   ├── kvm_core.cpp/.h   # Stitch core: sockets/time/auth/heartbeat
+│   │   ├── kvm_target.cpp/.h # 8084 listener, receive policy and session loop (portable)
+│   │   ├── kvm_event_queue.h # Controller event queue
+│   │   ├── kvm_x11.cpp       # Linux/X11 target backend (XTest injection)
+│   │   ├── kvm_x11_ctl.cpp   # Linux/X11 controller (XInput2 + grabs)
+│   │   ├── kvm_ghost_x11.cpp/.h # Linux/X11 drag ghost
+│   │   └── kvm_stub.cpp      # Empty backend for other platforms
+│   ├── transfer/             # File and clipboard transfer
+│   │   ├── drop.cpp/.h       # Stitch edge-drag file channel (8085 / reverse 8087)
+│   │   ├── dropshell.cpp/.h  # Windows Shell placement and stitchcap pipes
+│   │   ├── stitchcap.cpp     # Edge-drag capture helper (separate bin/stitchcap)
+│   │   ├── filexfer.cpp/.h   # Independent two-way file transfer (8086)
+│   │   └── clipboard.cpp/.h  # Clipboard sync (8088)
+│   ├── update/               # Updates and signing
+│   │   ├── update.cpp/.h     # Update check + in-app download/install (GUI only)
+│   │   ├── update_manifest.cpp/.h # Update manifest parsing
+│   │   ├── update_signature.cpp/.h # Ed25519 verification
+│   │   ├── update_pubkey.h   # Compile-time pinned public key
+│   │   ├── tweetnacl.c/.h    # Vendored TweetNaCl (public domain)
+│   │   ├── tweetnacl_random.cpp # Platform CSPRNG shim (RtlGenRandom / getrandom)
+│   │   └── upd_sign.cpp      # Maintainer signer (make sign-tool, never shipped)
+│   └── ui/                   # GUI components
+│       ├── theme.cpp/.h      # Light/dark themes
+│       ├── tray.cpp/.h       # Windows tray icon + single instance (no-ops elsewhere)
+│       └── logo_icon.h       # Embedded window icon
 ├── bin/                      # Executables + runtime DLLs (build output)
 ├── scripts/                  # Windows convenience launch scripts
 ├── docs/                     # Chinese/English user docs (index: docs/README.md, screenshots)
@@ -181,7 +203,7 @@ Extend mode selected
     Settings > Display entirely (not merely detached from the desktop)
 ```
 
-Implemented in [vdd.cpp](https://github.com/wzy-777/Mivara/blob/main/src/vdd.cpp) / [vdd.h](https://github.com/wzy-777/Mivara/blob/main/src/vdd.h) (shared by the sender and the GUI), built on the
+Implemented in [vdd.cpp](https://github.com/wzy-777/Mivara/blob/main/src/capture/vdd.cpp) / [vdd.h](https://github.com/wzy-777/Mivara/blob/main/src/capture/vdd.h) (shared by the sender and the GUI), built on the
 Windows CCD API (`QueryDisplayConfig` / `SetDisplayConfig`),
 `ChangeDisplaySettingsEx`, and SetupAPI device enable/disable (`DIF_PROPERTYCHANGE`).
 Enabling the driver can automatically clone an MTT target onto a physical display source; that is not an independent extension. The code allocates an unused source and a separate clone group from actual CCD paths, never applies a global `SDC_TOPOLOGY_EXTEND`, and never accepts a physical-source/MTT clone as the capture target. It reads back the result after sizing and positioning. Normal shutdown preserves the non-MTT layout at that time, while failed startup restores the pre-start baseline; these temporary changes are not saved to the display configuration database.
@@ -233,7 +255,7 @@ Receiver  →  read frame header, read frame body
           →  SDL_UpdateTexture/YUVTexture → RenderCopy → RenderPresent
 ```
 
-On Windows the sender prefers **DXGI Desktop Duplication** (`src/capture_dda.cpp`): it takes the composed frame from the compositor into a staging texture and composites the cursor itself, so a capture costs only ~2–6 ms and never waits a refresh interval; one GDI readback seeds the initial background at open so a static desktop is not left with only empty frames. GDI (`GetDC(NULL)` + `BitBlt`) is the automatic fallback and was measured at a fixed ~17–33 ms regardless of the requested area. A hardware encoder (NV12) takes the duplicated BGRA straight into swscale (`encodeBGRA`), skipping the per-frame BGR24 pack; a software encoder (YUV420P) and RAW/RLE keep the packed BGR24/RGB24 path, because swscale's BGRA→YUV420P kernel differs from BGR24 by up to 29 levels. When neither the captured desktop nor a cursor **inside the output** changed, nothing is encoded or sent — a control packet the receiver ignores keeps the session alive every 500 ms, and `ACCESS_LOST` (or a failed initial open) is retried with a 2 s → 60 s exponential backoff. The receiver keeps VSync enabled. When later stream bytes are already pending, a bounded catch-up skips stale texture uploads/presents to reach the newest image, but still decodes every coded AU in order and never drops reference frames. `MIVARA_CAPTURE=gdi` forces the GDI path for A/B tests.
+On Windows the sender prefers **DXGI Desktop Duplication** (`src/capture/capture_dda.cpp`): it takes the composed frame from the compositor into a staging texture and composites the cursor itself, so a capture costs only ~2–6 ms and never waits a refresh interval; one GDI readback seeds the initial background at open so a static desktop is not left with only empty frames. GDI (`GetDC(NULL)` + `BitBlt`) is the automatic fallback and was measured at a fixed ~17–33 ms regardless of the requested area. A hardware encoder (NV12) takes the duplicated BGRA straight into swscale (`encodeBGRA`), skipping the per-frame BGR24 pack; a software encoder (YUV420P) and RAW/RLE keep the packed BGR24/RGB24 path, because swscale's BGRA→YUV420P kernel differs from BGR24 by up to 29 levels. When neither the captured desktop nor a cursor **inside the output** changed, nothing is encoded or sent — a control packet the receiver ignores keeps the session alive every 500 ms, and `ACCESS_LOST` (or a failed initial open) is retried with a 2 s → 60 s exponential backoff. The receiver keeps VSync enabled. When later stream bytes are already pending, a bounded catch-up skips stale texture uploads/presents to reach the newest image, but still decodes every coded AU in order and never drops reference frames. `MIVARA_CAPTURE=gdi` forces the GDI path for A/B tests.
 
 Control packets: `0xFFFFFFFF` + `ctrl_type` + body. `CTRL_RESIZE` (extend-mode resolution change) and `CTRL_RECONFIG` (runtime parameter change) both carry a full `HsRequestV2`; the receiver re-inits its decoder and skips to the next keyframe.
 
@@ -248,7 +270,7 @@ Actual bandwidth use per codec is covered in [Performance](performance.md).
 
 ### 6 — Stitch Channel (software KVM, 8084)
 
-Stitch is **not a display mode**: both ends keep their own physical monitor and desktop, and only keyboard/mouse events travel over TCP 8084, so capture, encoding, the virtual display and the 8081 video protocol are not involved (`HsRequestV2.mode` still only accepts 0/1; a stitch value never appears on 8081). The shared layer lives in `src/kvm_core.cpp` (sockets/time/auth/heartbeat) and `src/kvm_target.cpp` (8084 listener, receive policy, session loop); `src/kvm.cpp` holds the Windows controller and Windows target backend, `src/kvm_x11.cpp` the Linux/X11 target backend, `src/kvm_x11_ctl.cpp` the Linux/X11 controller, and `src/kvm_stub.cpp` covers other platforms.
+Stitch is **not a display mode**: both ends keep their own physical monitor and desktop, and only keyboard/mouse events travel over TCP 8084, so capture, encoding, the virtual display and the 8081 video protocol are not involved (`HsRequestV2.mode` still only accepts 0/1; a stitch value never appears on 8081). The shared layer lives in `src/kvm/kvm_core.cpp` (sockets/time/auth/heartbeat) and `src/kvm/kvm_target.cpp` (8084 listener, receive policy, session loop); `src/kvm/kvm.cpp` holds the Windows controller and Windows target backend, `src/kvm/kvm_x11.cpp` the Linux/X11 target backend, `src/kvm/kvm_x11_ctl.cpp` the Linux/X11 controller, and `src/kvm/kvm_stub.cpp` covers other platforms.
 
 **Handshake (all network-byte-order `uint32`)**
 
