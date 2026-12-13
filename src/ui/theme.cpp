@@ -1,8 +1,7 @@
 /**
  * THEME.CPP - light / dark / follow-system palette resolution for the GUI.
  *
- * Two hand-tuned palettes, one live Theme instance, and a platform hook for the
- * OS preference. See theme.h for provenance and the contrast budget.
+ * 两套配色共用一个实时 Theme 实例，跟随系统时由平台接口决定当前配色。
  *
  * Polling policy: only Windows exposes a cheap "the user flipped the OS theme"
  * signal (one registry DWORD), so only Windows is polled from themeTick(). On
@@ -17,9 +16,8 @@
 #include <string>
 
 /* ── palettes ─────────────────────────────────────────────────────────────
- * Contrast ratios below are text-on-its-own-background, measured against the
- * WCAG 2.1 relative-luminance formula. AA needs 4.5:1 for body text, 3:1 for
- * large text and for the edges that delimit interactive controls.
+ * 按 WCAG 2.1 相对亮度计算，两个主题的白字与主按钮背景对比度均高于 5:1；
+ * 次要文字在面板、按下背景和主色浅底上均高于 4.5:1。
  */
 static SDL_Color rgb(unsigned hex)
 {
@@ -36,40 +34,33 @@ static SDL_Color rgba(unsigned hex, Uint8 a)
 static Theme lightPalette()
 {
     Theme t;
-    t.bg         = rgb(0xF2F2F7);   /* page                                     */
-    t.surface    = rgb(0xFFFFFF);   /* card                                     */
-    t.surfaceAlt = rgb(0xECECF1);   /* inset fill: segments, value boxes         */
-    t.hover      = rgb(0xE6E6EC);
-    t.press      = rgb(0xDCDCE4);
-    t.primary    = rgb(0x2F6FEC);   /* white on it        4.72:1  AA            */
-    t.primaryHover = rgb(0x1F5CD8);
+    t.bg         = rgb(0xF4F7FB);
+    t.surface    = rgb(0xFFFFFF);
+    t.surfaceAlt = rgb(0xEDF2F8);
+    t.hover      = rgb(0xE6EEF9);
+    t.press      = rgb(0xDAE6F7);
+    t.primary    = rgb(0x235EDC);
+    t.primaryHover = rgb(0x194EC5);
     t.onPrimary  = rgb(0xFFFFFF);
-    t.accent     = rgb(0x2F6FEC);   /* on surface         4.62:1  AA            */
-    t.accentSoft = rgba(0x2F6FEC, 0x26);
-    t.success    = rgb(0x0F7A40);   /* on surface         5.17:1  AA            */
-    t.successSoft = rgba(0x0F7A40, 0x26);
-    /* Red used as FOREGROUND (the 删除/清空 links). Darker than DANGER_SOLID,
-     * which is a filled button's background: the link also gets drawn on the
-     * row hover fill, where #C62A3A falls to 4.45:1. */
-    t.danger     = rgb(0xB32430);   /* on hover fill      5.26:1  AA            */
-    t.dangerSoft = rgba(0xB32430, 0x26);
-    t.warning    = rgb(0x9A5200);   /* on surface         5.45:1  AA            */
-    t.text       = rgb(0x2F2F30);   /* on surface        13.33:1  AAA           */
-    /* textDim is used on surfaceAlt too (the idle status chip) — at #6E6E73
-     * that pair is only 4.31:1, so it is darkened until it clears AA on the
-     * darker of the two backgrounds it is actually drawn on. */
-    t.textDim    = rgb(0x68686D);   /* on surfaceAlt      4.71:1  AA            */
-    t.inputBg    = rgb(0xF2F2F7);
-    /* Border is the sole edge of controls that sit directly on the page (the
-     * manual-IP field, the secondary buttons), so it has to clear 3:1 against
-     * bg (#f2f2f7), not just against surface — at #8E8E93 that pair is 2.92:1. */
-    t.border     = rgb(0x88888D);   /* on bg              3.16:1  AA (UI edge)  */
-    t.shadow     = rgba(0x5C618F, 0x33);
-    /* opaque tint chips: fill pre-composited against the white surface */
-    t.primaryTint = rgb(0xE8EFFE);  t.onPrimaryTint = rgb(0x1C4FBF); /* 6.29:1 */
-    t.successTint = rgb(0xE8F7EE);  t.onSuccessTint = rgb(0x0F7A40); /* 4.86:1 */
-    t.dangerTint  = rgb(0xFDECEC);  t.onDangerTint  = rgb(0xC62A3A); /* 5.24:1 */
-    t.warningTint = rgb(0xFFF4DD);  t.onWarningTint = rgb(0x8A4B00); /* 5.51:1 */
+    t.accent     = rgb(0x194FBF);
+    t.accentSoft = rgba(0x3479EE, 0x25);
+    t.success    = rgb(0x087253);
+    t.successSoft = rgba(0x087253, 0x22);
+    t.danger     = rgb(0xB5243E);
+    t.dangerSoft = rgba(0xB5243E, 0x20);
+    t.warning    = rgb(0x904E07);
+    t.text       = rgb(0x182740);
+    t.textDim    = rgb(0x50617A);
+    t.inputBg    = rgb(0xF6F9FC);
+    t.border     = rgb(0x78879C);
+    t.line       = rgb(0xDDE5F0);
+    t.shadow     = rgba(0x223E71, 0x0D);
+    t.primaryTint = rgb(0xE5EFFF);  t.onPrimaryTint = t.accent;
+    t.successTint = rgb(0xDDF6EE);  t.onSuccessTint = t.success;
+    t.dangerTint  = rgb(0xFFE9EC);  t.onDangerTint  = t.danger;
+    t.warningTint = rgb(0xFFF2DA);  t.onWarningTint = t.warning;
+    t.landscape = {rgb(0x72B8FF), rgb(0xFFE7CD), rgb(0xFFF8DE), rgb(0x8FAEF0),
+                   rgb(0x4775D9), rgb(0x2048A2), rgb(0x233D6A), rgb(0x91ADDB)};
     t.radius = 9;
     t.radiusCard = 16;
     return t;
@@ -78,30 +69,33 @@ static Theme lightPalette()
 static Theme darkPalette()
 {
     Theme t;
-    t.bg         = rgb(0x09090A);
-    t.surface    = rgb(0x121213);
-    t.surfaceAlt = rgb(0x1C1C1E);
-    t.hover      = rgb(0x232326);
-    t.press      = rgb(0x2A2A2E);
-    t.primary    = rgb(0x2F6FEC);   /* white on it        4.72:1  AA            */
-    t.primaryHover = rgb(0x2662E0);
+    t.bg         = rgb(0x0D1420);
+    t.surface    = rgb(0x161F2E);
+    t.surfaceAlt = rgb(0x202C3F);
+    t.hover      = rgb(0x26354B);
+    t.press      = rgb(0x30415A);
+    t.primary    = rgb(0x2E65DE);
+    t.primaryHover = rgb(0x2458C9);
     t.onPrimary  = rgb(0xFFFFFF);
-    t.accent     = rgb(0x2F6FEC);
-    t.accentSoft = rgba(0x2F6FEC, 0x33);
-    t.success    = rgb(0x3DDC84);   /* on surface         9.88:1  AAA           */
-    t.successSoft = rgba(0x3DDC84, 0x26);
-    t.danger     = rgb(0xFF5A5F);   /* on surface         5.74:1  AA            */
-    t.dangerSoft = rgba(0xFF5A5F, 0x26);
-    t.warning    = rgb(0xFFB200);   /* on surface        10.18:1  AAA           */
-    t.text       = rgb(0xF2F2F7);   /* on surface        17.11:1  AAA           */
-    t.textDim    = rgb(0x9A9AA2);   /* on surface         7.11:1  AA            */
-    t.inputBg    = rgb(0x0E0E0F);
-    t.border     = rgb(0x6A6A72);   /* on surface         3.63:1  AA (UI edge)  */
-    t.shadow     = rgba(0x000000, 0x59);
-    t.primaryTint = rgb(0x16233D);  t.onPrimaryTint = rgb(0x7BA7FF); /* 6.07:1 */
-    t.successTint = rgb(0x12321F);  t.onSuccessTint = rgb(0x3DDC84); /* 7.33:1 */
-    t.dangerTint  = rgb(0x3A1416);  t.onDangerTint  = rgb(0xFF5A5F); /* 5.63:1 */
-    t.warningTint = rgb(0x33270A);  t.onWarningTint = rgb(0xFFB200); /* 8.20:1 */
+    t.accent     = rgb(0x9BC2FF);
+    t.accentSoft = rgba(0x7FAEFF, 0x38);
+    t.success    = rgb(0x60DEBA);
+    t.successSoft = rgba(0x60DEBA, 0x25);
+    t.danger     = rgb(0xFF8D9C);
+    t.dangerSoft = rgba(0xFF8D9C, 0x25);
+    t.warning    = rgb(0xFFC174);
+    t.text       = rgb(0xEFF5FF);
+    t.textDim    = rgb(0xADBDD3);
+    t.inputBg    = rgb(0x111A29);
+    t.border     = rgb(0x72849F);
+    t.line       = rgb(0x2A394F);
+    t.shadow     = rgba(0x000000, 0x24);
+    t.primaryTint = rgb(0x1B3154);  t.onPrimaryTint = t.accent;
+    t.successTint = rgb(0x113831);  t.onSuccessTint = t.success;
+    t.dangerTint  = rgb(0x42232F);  t.onDangerTint  = t.danger;
+    t.warningTint = rgb(0x402E1A);  t.onWarningTint = t.warning;
+    t.landscape = {rgb(0x233979), rgb(0xBB99E8), rgb(0xFFF4DC), rgb(0x6566C9),
+                   rgb(0x364CA6), rgb(0x142A68), rgb(0x94B8F6), rgb(0x5071AD)};
     t.radius = 9;
     t.radiusCard = 16;
     return t;

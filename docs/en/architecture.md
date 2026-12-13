@@ -10,7 +10,7 @@ This page covers Mivara's directory layout, executables, network ports, the full
 Mivara/
 ├── makefile                  # Cross-platform build (Linux/macOS/Windows MinGW)
 ├── src/                      # Root holds the three executable entries + version; the rest is grouped by module
-│   ├── app.cpp               # GUI launcher entry (SDL2 + SDL2_ttf): left nav + Home/Settings (history embedded in Home)
+│   ├── app.cpp               # GUI launcher entry (SDL2 + SDL2_ttf): left sidebar + Home/Settings (history embedded in Home)
 │   ├── sender.cpp            # Capture, handshake, streaming entry point
 │   ├── receiver.cpp          # Fullscreen render, SSDP broadcast, compute/port services, stitch target entry point
 │   ├── version.h             # Single version source (shared by C++ and Inno Setup)
@@ -68,7 +68,7 @@ Mivara/
 
 | Program | Responsibility |
 |---------|----------------|
-| `app` | GUI launcher: left nav (Home/Settings), connect-device entry, low-weight receive status bar, connection history on Home, SSDP search, device list (cast/extend/stitch), manual IP, approval dialogs, two-pane file transfer (optionally its own window, with multi-select, queue, new folder, path entry and hidden items), tray + single instance, live reconfigure |
+| `app` | GUI launcher: left sidebar (Home/Settings), connect-device entry, expandable receive details and connection history on Home, SSDP search, device list (cast/extend/stitch/files), manual IP, approval dialogs, two-pane file transfer (optionally its own window, with multi-select, queue, new folder, path entry and hidden items), tray + single instance, live reconfigure |
 | `sender` | Captures the screen (GDI/X11/CoreGraphics), negotiates mode, streams; manages virtual-display activation and positioning in extend mode via the vdd module; with `--mode stitch` it runs the stitch controller (kvm module) and never captures |
 | `receiver` | SSDP broadcast, fullscreen rendering, hosts the port-inspector, stitch-input and independent file-transfer sidecar services |
 

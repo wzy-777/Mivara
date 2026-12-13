@@ -1,19 +1,17 @@
 /**
  * APP.CPP – Mivara GUI LAUNCHER (SDL2 + SDL2_ttf)
  *
- * Layout: fixed left nav sidebar (主页 / 设置) with the active
- * tab's content to its right. Session flows (search / stream / receive) and
- * the connection-history list live inside the 主页 tab and remain reachable
- * via the 主页 nav item while browsing 设置.
+ * 顶栏保留品牌和窗口操作，左侧栏切换主页和设置。
+ * 搜索、发送、接收和历史记录从主页进入。
  *
  * Screens:
  *   HOME       – connect entry / receive bar / history; a running sender
  *                session (mirror / extend / stitch) or a failed attempt also
  *                lives here with its status, details and controls
- *   RECEIVING  – "正在接收" + local IP / ports; spawns bin/receiver
+ *                接收状态与服务信息在主页原位展开，不再单独切页。
  *   SEARCHING  – "搜索中" (SSDP discovery on a background thread)
- *   FOUND      – machine list, each row offers 投屏 (mirror) / 扩展 (extend)
- *   NOT_FOUND  – 继续搜索 / 手动输入ip
+ *   FOUND      – 投屏 / 扩展 / 拼接 / 文件
+ *   NOT_FOUND  – 继续搜索 / 手动输入 IP / 返回主页
  *   MANUAL_IP  – type a receiver IP, then the same mode choice
  *   SETTINGS   – AppConfig editor (codec / hw / quality / fps / bitrate / …)
  *
@@ -77,25 +75,20 @@
 #endif
 
 /* ── metrics ───────────────────────────────────────────────────────────────
- * One fixed canvas: there is no reflow, so every position below is a
- * compile-time integer. Width grew from 820 to fit the settings screen's
- * two-column card layout; height stayed at 700 so the window still fits a
- * 768-px-tall laptop screen with the taskbar (the Windows build is borderless,
- * so no native title bar sits outside this canvas).
+ * 主窗口在原有内容区左侧增加导航，不压缩设备行或双栏文件页。
+ * 分离的文件窗口没有导航，仍用原来的内容区宽度。
  */
-#define WIN_W 880
+#define NAV_W 112
+#define CONTENT_W 880
+#define WIN_W (NAV_W + CONTENT_W)
 #define WIN_H 700
 #define LOG_WIN_W 460
 #define LOG_WIN_H 540
 #define LOG_CAP 2000
 #define HIST_VISIBLE 5
 
-/* App shell: a full-width header strip with the nav rail below it. The rest
- * of the geometry — including NAV_W and HEADER_H — is in the shared layout
- * block below, next to the rects that depend on it. */
-#define CONTENT_X NAV_W
-#define CONTENT_W (WIN_W - NAV_W)
-#define CONTENT_CX (CONTENT_X + CONTENT_W / 2)
+/* 页面相对内容区居中，模态框覆盖并居中于整个主窗口。 */
+#define CONTENT_CX (NAV_W + CONTENT_W / 2)
 
 /* Content padding. */
 #define PAD 24
@@ -109,8 +102,8 @@
 #define SP6 24
 
 /* Type scale. Bold faces degrade to the regular one when unavailable. */
-#define FONT_DISPLAY 30                 /* screen titles                       */
-#define FONT_TITLE   22                 /* card titles, nav wordmark           */
+#define FONT_DISPLAY 26                 /* 连接区和独立状态标题 */
+#define FONT_TITLE   22                 /* 卡片与页面标题 */
 #define FONT_BODY    16                 /* row labels, section headers         */
 #define FONT_SMALL   14                 /* captions, buttons, chips            */
 
@@ -121,27 +114,25 @@
  * settings 编码 label ended up under the codec control. Anything positional
  * belongs here, never inline in either function.
  */
-#define HEADER_H 56
-#define NAV_W 136
-#define NAV_ITEM_X 12
-#define NAV_ITEM_W 112
+#define HEADER_H 60
+#define NAV_ITEM_X 10
+#define NAV_ITEM_W (NAV_W - 2 * NAV_ITEM_X)
 #define NAV_ITEM_H 44
-#define NAV_HOME_Y 76
-#define NAV_SET_Y 128
+#define NAV_HOME_Y (HEADER_H + 20)
+#define NAV_SET_Y (NAV_HOME_Y + NAV_ITEM_H + 8)
 
-#define HDR_GLYPH_CX 36
-#define HDR_WORD_X 58
+#define HDR_WORD_X (PAD + 42)
 
 /* Header appearance switcher: three icon cells on a track, right-aligned with
  * the content column. The cells carry sun / moon / monitor glyphs, not text;
  * this is the only appearance control — Settings does not repeat it. */
-#define SEG_Y 13
-#define SEG_H 30
-#define SEG_PAD 2                       /* track inset around the cells         */
-#define SEG_CELL_W 40
+#define SEG_Y ((HEADER_H - SEG_H) / 2)
+#define SEG_H 32
+#define SEG_PAD 3
+#define SEG_CELL_W 34
 #define SEG_CELL_GAP 2
 #define SEG_CELL_H (SEG_H - SEG_PAD * 2)
-#define SEG_W (SEG_PAD * 2 + SEG_CELL_W * 3 + SEG_CELL_GAP * 2)     /* 128       */
+#define SEG_W (SEG_PAD * 2 + SEG_CELL_W * 3 + SEG_CELL_GAP * 2)
 #ifdef _WIN32
 /* The Windows window is borderless (the native caption is a bright OS bar on
  * light themes), so minimize/close live in the app header, flush with its
@@ -167,65 +158,79 @@
 #define UPD_BTN_X (SEG_X - 10 - UPD_BTN_W)
 #define UPD_BTN_Y SEG_Y
 
-#define BODY_X (CONTENT_X + PAD)        /* 160                                  */
-#define BODY_W (CONTENT_W - PAD * 2)    /* 696                                  */
-#define BODY_R (BODY_X + BODY_W)        /* 856                                  */
+#define BODY_X (NAV_W + PAD)
+#define BODY_W (CONTENT_W - PAD * 2)
+#define BODY_R (BODY_X + BODY_W)
 
 #define CARD_R THEME.radiusCard
 
-/* home — one primary entry (连接设备) plus a low-weight receive status bar.
- * 接收 is no longer a hero card: it is a setting that runs in the background,
- * so it gets a status row with one contextual action instead. */
-#define HOME_TITLE_Y 76                 /* tagline under the header             */
-#define HOME_BAND_Y 108                 /* update notice band                   */
-#define HOME_CAPTION_Y 160
-#define HOME_CARD_Y 184
-#define HOME_CARD_W BODY_W              /* full-width 连接设备 card              */
-#define HOME_CARD_H 104
-#define HOME_CARD_X(i) (BODY_X + (i) * (HOME_CARD_W + 24))
+/* 更新通知只在出现时占位，提示文字与翻页信息共用底栏。 */
+#define HOME_BAND_Y (HEADER_H + 16)
+#define HOME_BAND_H 32
+#define HOME_CARD_H 156
+#define HOME_CONNECT_X (BODY_X + 28)
+#define HOME_CONNECT_W 128
+#define HOME_CONNECT_H 40
+#define HOME_CONNECT_Y (homeCardY() + 86)
 /* While any sender session is active (or a failed attempt awaits retry) the
  * hero card becomes the session card: status, target, details or the stitch
  * direction switch, 日志 / 停止, or 日志 / 关闭 / 重试 after a failure. It is
  * taller than the idle card and pushes the receive bar + history down; see
  * homeCardH()/homeHistVisible(). */
-#define HOME_SESSION_CARD_H 140
-#define HOME_SESSION_ACTION_H 30
-#define HOME_SESSION_LOG_W 68
-#define HOME_SESSION_STOP_W 96
-#define HOME_SESSION_STOP_X (HOME_CARD_X(0) + HOME_CARD_W - 20 - HOME_SESSION_STOP_W)
+#define HOME_SESSION_CARD_H 168
+#define HOME_SESSION_ACTION_H 36
+#define HOME_SESSION_LOG_W 76
+#define HOME_SESSION_STOP_W 108
+#define HOME_SESSION_STOP_X (BODY_R - PAD - HOME_SESSION_STOP_W)
 #define HOME_SESSION_LOG_X (HOME_SESSION_STOP_X - 8 - HOME_SESSION_LOG_W)
-#define HOME_SESSION_ACTION_Y (HOME_CARD_Y + 12)
+#define HOME_SESSION_ACTION_Y (homeCardY() + 20)
 /* The failed state swaps 停止 for 重试 and adds a 关闭 that returns to the
  * connect card (the failure card must not strand the search entry). */
 #define HOME_SESSION_RETRY_W 84
 #define HOME_SESSION_CLOSE_W 64
-#define HOME_SESSION_RETRY_X (HOME_CARD_X(0) + HOME_CARD_W - 20 - HOME_SESSION_RETRY_W)
+#define HOME_SESSION_RETRY_X (BODY_R - PAD - HOME_SESSION_RETRY_W)
 #define HOME_SESSION_CLOSE_X (HOME_SESSION_RETRY_X - 8 - HOME_SESSION_CLOSE_W)
 #define HOME_SESSION_FAIL_LOG_X (HOME_SESSION_CLOSE_X - 8 - HOME_SESSION_LOG_W)
 
 /* The receive bar and history card follow the home hero card (which grows for
  * a sender session); their Y positions are homeRecvBarY()/homeHistCardY(). */
 #define RECV_BAR_H 68
-#define RECV_BAR_ACT_W 104
-#define RECV_BAR_ACT_H 32
-#define RECV_BAR_ACT_X (BODY_R - 16 - RECV_BAR_ACT_W)
+#define RECV_DETAILS_H 110
+#define RECV_BAR_ACT_W 96
+#define RECV_BAR_ACT_H 34
+#define RECV_BAR_ACT_X (BODY_R - PAD - RECV_BAR_ACT_W)
+#define RECV_DETAIL_X (RECV_BAR_ACT_X - 88)
+#define RECV_COPY_X (RECV_DETAIL_X - 76)
+#define RECV_IP_X (RECV_COPY_X - 148)
+#define RECV_INFO_Y (homeRecvBarY() + RECV_BAR_H)
+#define RECV_LOG_X (BODY_R - PAD - 92)
+#define RECV_SETTINGS_X (RECV_LOG_X - 114)
 
-#define HIST_ROW_X (BODY_X + 16)
-#define HIST_ROW_W (BODY_W - 32)
-#define HIST_ROW_H 44
-#define HIST_BTN_X 584                  /* 投屏 / 扩展 / 拼接 / 删除, right-aligned */
-#define HIST_BTN_W 64
-#define HIST_BTN_GAP 6
-#define HIST_DEL_X (HIST_ROW_X + HIST_ROW_W - 44)
-#define HIST_TEXT_W (HIST_BTN_X - 8 - (HIST_ROW_X + 12))   /* name/subtitle fit */
-#define HOME_BOTTOM 660                 /* history card's bottom edge            */
-#define HIST_PAGER_Y 674                /* footer caption, clear of the card's
-                                         * bottom edge at HOME_BOTTOM and its
-                                         * shadow */
-#define HIST_CARD_H_EMPTY 132
-#define HIST_FOLDER_W 24
-#define HIST_FOLDER_H 20
-#define HIST_FOLDER_GAP 6
+#define HOME_BOTTOM 660
+#define PAGER_Y 678
+#define PAGER_BTN_W 72
+#define PAGER_PREV_X (BODY_R - PAGER_BTN_W * 2 - 8)
+#define PAGER_NEXT_X (BODY_R - PAGER_BTN_W)
+#define PAGER_H 30
+#define HIST_HEADER_H 46
+#define HIST_ROW_H 56
+#define HIST_FOOT_H 4
+#define HIST_ROW_X (BODY_X + 12)
+#define HIST_ROW_W (BODY_W - 24)
+#define HIST_NAME_X (HIST_ROW_X + 60)
+#define HIST_DEL_X (BODY_R - 64)
+#define MODE_BTN_W 80
+#define MODE_BTN_GAP 8
+#define MODE_BTN_H 34
+#define MODE_GROUP_W (3 * MODE_BTN_W + 2 * MODE_BTN_GAP)
+#define HIST_FILE_X (HIST_DEL_X - 12 - MODE_BTN_W)
+#define HIST_BTN_X (HIST_FILE_X - MODE_BTN_GAP - MODE_GROUP_W)
+#define HIST_TEXT_W (HIST_BTN_X - 12 - HIST_NAME_X)
+#define MANUAL_BOX_W 416
+#define MANUAL_BOX_X (CONTENT_CX - MANUAL_BOX_W / 2)
+#define MANUAL_BOX_Y 296
+#define MANUAL_BOX_H 56
+#define MANUAL_PASTE_X (MANUAL_BOX_X + MANUAL_BOX_W - 78)
 
 /* 文件传输: a dynamic layout computed from a canvas rect. Attached mode uses
  * the body column; the detached window uses its whole client area. Both
@@ -240,11 +245,11 @@
 #define FILE_TOOL_BTN 26
 #define FILE_TITLE_H 28
 #define FILE_DEV_H 32
-#define FILE_TASK_HDR_H 30
+#define FILE_TASK_HDR_H 42
 
 struct FileLayout {
     SDL_Rect canvas, title, dev;
-    SDL_Rect panes[2], tools[2], toolBtn[2][5], pathBox[2], roots[2];
+    SDL_Rect panes[2], toolBtn[2][5], pathBox[2], roots[2];
     SDL_Rect colHdr[2], rows[2][FILE_VISIBLE], checks[2][FILE_VISIBLE];
     SDL_Rect checkAll[2], send[2], foot[2];
     SDL_Rect detach, backMain;
@@ -256,8 +261,8 @@ struct FileLayout {
 
 static SDL_Rect fileCanvas(bool detached)
 {
-    if (detached) return SDL_Rect{PAD, 12, WIN_W - PAD * 2, WIN_H - 24};
-    return SDL_Rect{BODY_X, 64, BODY_W, WIN_H - 76};
+    const int y = (detached ? 0 : HEADER_H) + 14;
+    return SDL_Rect{detached ? PAD : BODY_X, y, BODY_W, WIN_H - y - 14};
 }
 
 static FileLayout fileLayout(const SDL_Rect &c)
@@ -268,51 +273,48 @@ static FileLayout fileLayout(const SDL_Rect &c)
     L.dev = SDL_Rect{c.x, L.title.y + L.title.h + 6, c.w, FILE_DEV_H};
     const int pane_top = L.dev.y + L.dev.h + 6;
     const int pane_w = (c.w - FILE_PANE_GAP) / 2;
-    /* 28 tools + 4 gap + 22 column header + 6 rows + 18 footer text. The
-     * footer is drawn with the 14 px face, so its box must be taller than the
-     * old 12 px allowance or the baseline overflows the card. */
-    const int pane_h = 28 + 4 + FILE_COL_H + FILE_VISIBLE * FILE_ROW_H + 18;
+    const int toolbar_h = FILE_TOOL_BTN + 16;
+    const int pane_h = toolbar_h + FILE_COL_H + FILE_VISIBLE * FILE_ROW_H + 24;
     for (int side = 0; side < 2; ++side) {
         SDL_Rect &p = L.panes[side];
         p = SDL_Rect{c.x + side * (pane_w + FILE_PANE_GAP), pane_top,
                      pane_w, pane_h};
-        L.tools[side] = SDL_Rect{p.x, p.y, p.w, 28};
-        int bx = p.x;
+        const SDL_Rect tools{p.x + 8, p.y + 8, p.w - 16, FILE_TOOL_BTN};
+        int bx = tools.x;
         for (int i = 0; i < 5; ++i) {
-            L.toolBtn[side][i] = SDL_Rect{bx, p.y + 1, FILE_TOOL_BTN,
-                                          FILE_TOOL_BTN};
+            L.toolBtn[side][i] = SDL_Rect{bx, tools.y, FILE_TOOL_BTN, tools.h};
             bx += FILE_TOOL_BTN + 4;
         }
-        const int root_w = 22;
-        L.pathBox[side] = SDL_Rect{bx + 2, p.y + 2,
-                                   p.x + p.w - (bx + 2) - root_w - 2, 24};
-        L.roots[side] = SDL_Rect{p.x + p.w - root_w, p.y + 2, root_w, 24};
-        L.colHdr[side] = SDL_Rect{p.x + 4, p.y + 32, p.w - 8, FILE_COL_H};
-        L.checkAll[side] = SDL_Rect{p.x + 8, p.y + 35, 16, 16};
+        const int end = tools.x + tools.w - FILE_TOOL_BTN;
+        L.pathBox[side] = SDL_Rect{bx, tools.y, end - bx - 4, tools.h};
+        L.roots[side] = SDL_Rect{end, tools.y, FILE_TOOL_BTN, tools.h};
+        const int header_y = p.y + toolbar_h;
+        L.colHdr[side] = SDL_Rect{p.x + 4, header_y, p.w - 8, FILE_COL_H};
+        L.checkAll[side] = SDL_Rect{p.x + 8, header_y + (FILE_COL_H - 16) / 2, 16, 16};
         for (int slot = 0; slot < FILE_VISIBLE; ++slot) {
             SDL_Rect &r = L.rows[side][slot];
-            r = SDL_Rect{p.x + 4, p.y + 54 + slot * FILE_ROW_H,
+            r = SDL_Rect{p.x + 4, header_y + FILE_COL_H + slot * FILE_ROW_H,
                          p.w - 8, FILE_ROW_H - 2};
             L.checks[side][slot] = SDL_Rect{r.x + 4, r.y + 8, 16, 16};
         }
-        L.foot[side] = SDL_Rect{p.x + 8, p.y + pane_h - 18, p.w - 16, 18};
+        L.foot[side] = SDL_Rect{p.x + 8, p.y + pane_h - 24, p.w - 16, 18};
     }
     L.send[0] = SDL_Rect{L.panes[0].x + L.panes[0].w - 80, L.dev.y + 3, 80, 26};
     L.send[1] = SDL_Rect{L.panes[1].x, L.dev.y + 3, 80, 26};
     L.detach = SDL_Rect{c.x + c.w - 64, c.y + 1, 64, 26};
     L.backMain = SDL_Rect{c.x + c.w - 134, c.y + 1, 64, 26};
 
-    L.card = SDL_Rect{c.x, pane_top + pane_h + 6, c.w,
-                      c.y + c.h - (pane_top + pane_h + 6)};
+    L.card = SDL_Rect{c.x, pane_top + pane_h + 12, c.w,
+                      c.y + c.h - (pane_top + pane_h + 12)};
     L.cardHdr = SDL_Rect{L.card.x, L.card.y, L.card.w, FILE_TASK_HDR_H};
     L.cardCols = SDL_Rect{L.card.x + 12, L.card.y + FILE_TASK_HDR_H,
                           L.card.w - 24, FILE_COL_H};
     L.cardFooter = SDL_Rect{L.card.x, L.card.y + L.card.h - 28, L.card.w, 28};
     int qx = L.card.x + L.card.w - 12;
-    static const int qw[4] = {62, 62, 62, 92};
+    static const int qw[4] = {82, 82, 82, 106};
     for (int i = 3; i >= 0; --i) {
         qx -= qw[i];
-        L.qa[i] = SDL_Rect{qx, L.card.y + 4, qw[i], 22};
+        L.qa[i] = SDL_Rect{qx, L.card.y + 8, qw[i], 26};
         qx -= 6;
     }
     const int rows_top = L.card.y + FILE_TASK_HDR_H + FILE_COL_H;
@@ -331,109 +333,94 @@ static FileLayout fileLayout(const SDL_Rect &c)
     return L;
 }
 
-/* found-devices list: the rows are laid out from the top, so the action row
- * follows the last one instead of floating at a fixed y with a hole above it */
-#define FOUND_ROW_Y0 154
-#define FOUND_ROW_PITCH 60
-#define FOUND_ROW_H 54
-#define FOUND_ACTIONS_MAX_Y 512
-/* Three per-device actions (投屏 / 扩展 / 拼接), right-aligned in the row. */
-#define DEV_BTN_W 84
-#define DEV_BTN_GAP 8
-#define DEV_BTN_X(k) (BODY_R - DEV_BTN_W - (2 - (k)) * (DEV_BTN_W + DEV_BTN_GAP))
+/* 发现结果与历史记录共用模式按钮，后者还需要留出删除入口。 */
+#define TITLE_Y 78
+#define SEARCH_BACK_W 118
+#define SEARCH_BUTTON_H 38
+#define FOUND_ROW_Y0 (TITLE_Y + SEARCH_BUTTON_H + 22)
+#define FOUND_ROW_H 78
+#define FOUND_VISIBLE 6
+#define DEV_BTN_X (BODY_R - PAD - MODE_BTN_W - MODE_BTN_GAP - MODE_GROUP_W)
 
-static int foundActionsY(int n)
-{
-    if (n > 6) n = 6;
-    const int y = FOUND_ROW_Y0 + n * FOUND_ROW_PITCH + 20;
-    return y > FOUND_ACTIONS_MAX_Y ? FOUND_ACTIONS_MAX_Y : y;
-}
-
-/* These build compound literals, so they must be functions, not macros —
- * SDL_Rect{...}.x does not parse as a macro expansion in an argument list. */
-/* Defined after the globals (they read g_sender/g_child_mode): the home card
- * grows while a stitch session runs, and the receive bar + history follow it. */
 static bool homeSenderSession();
 static bool homeSenderFailed();
 static bool homeSessionCard();
+static int  homeCardY();
 static int  homeCardH();
 static int  homeRecvBarY();
 static int  homeRecvBarActY();
 static int  homeHistCardY();
-static int  homeHistCardH();
 static int  homeHistVisible();
 
-static SDL_Rect rcHomeCard(int i)
-{
-    return SDL_Rect{HOME_CARD_X(i), HOME_CARD_Y, HOME_CARD_W, homeCardH()};
-}
 static SDL_Rect rcHistRow(int i)
 {
-    return SDL_Rect{HIST_ROW_X, homeHistCardY() + 42 + i * 48,
+    return SDL_Rect{HIST_ROW_X, homeHistCardY() + HIST_HEADER_H + i * HIST_ROW_H,
                     HIST_ROW_W, HIST_ROW_H};
 }
-static SDL_Rect rcHistBtn(int i, int which)   /* 0 投屏 / 1 扩展 / 2 拼接 / 3 删除 */
+
+static SDL_Rect rcFoundRow(int i)
 {
-    static const int w[4] = {HIST_BTN_W, HIST_BTN_W, HIST_BTN_W, 44};
-    int x = (which == 3) ? HIST_DEL_X
-                         : HIST_BTN_X + which * (HIST_BTN_W + HIST_BTN_GAP);
-    return SDL_Rect{x, homeHistCardY() + 42 + i * 48 + 6, w[which], 32};
+    return SDL_Rect{HIST_ROW_X, FOUND_ROW_Y0 + i * FOUND_ROW_H,
+                    HIST_ROW_W, FOUND_ROW_H};
 }
 
 /* In-session four-way 拼接 switch, inside the home session card under the
  * target line. */
-#define ST_DIR_CAPTION_W 36
+#define ST_DIR_CAPTION_W 82
 #define ST_DIR_CHIP_W 70
-#define ST_DIR_CHIP_H 26
-#define HOME_STITCH_DIR_Y (HOME_CARD_Y + 68)
+#define ST_DIR_CHIP_H 30
+#define HOME_STITCH_DIR_Y (homeCardY() + 96)
 #define HOME_STITCH_CHIP_X(i) \
-    (HOME_CARD_X(0) + 20 + ST_DIR_CAPTION_W + (i) * (ST_DIR_CHIP_W + 8))
+    (BODY_X + PAD + ST_DIR_CAPTION_W + (i) * (ST_DIR_CHIP_W + 8))
 
-/* settings: two columns of cards */
-#define SET_COL_L 160
-#define SET_COL_R 520
-#define SET_COL_W 336
-#define SET_CARD_Y 108
-#define SET_PAD 20
-#define SET_LC_X (SET_COL_L + SET_PAD)  /* 180 */
-#define SET_LC_W (SET_COL_W - SET_PAD * 2)  /* 296 */
-#define SET_RC_X (SET_COL_R + SET_PAD)  /* 540 */
-#define SET_L_H 424
-#define SET_R_H 296                     /* right-hand settings card              */
-#define SET_UPD_Y 548                   /* 更新 (full width)                     */
-#define SET_UPD_H 88
-#define SET_ACT_Y 648                   /* 恢复默认 / 取消 / 保存               */
-#define SET_ACT_H 44
+/* 设置：左边固定分类，右边只替换当前分类的控件。 */
+#define SET_CARD_Y 132
+#define SET_TITLE_Y (TITLE_Y + SEARCH_BUTTON_H / 2)
+#define SET_MENU_W 212
+#define SET_MENU_H 72
+#define SET_MENU_PAD 8
+#define SET_MENU_GAP 16
+#define SET_PANE_X (BODY_X + SET_MENU_W + SET_MENU_GAP)
+#define SET_PANE_W (BODY_R - SET_PANE_X)
+#define SET_PAD 24
+#define SET_LIST_X (SET_PANE_X + SET_PAD)
+#define SET_LIST_W (SET_PANE_W - 2 * SET_PAD)
+#define SET_LIST_R (SET_LIST_X + SET_LIST_W)
+#define SET_GROUP_H 176
+#define SET_GROUP_Y(i) (SET_CARD_Y + (i) * (SET_GROUP_H + 16))
+#define SET_PREF_Y(group, row) (SET_GROUP_Y(group) + 52 + (row) * 54)
+#define SET_PREF_H 44
+#define SET_CLIP_Y (SET_GROUP_Y(2) + 18)
+#define SET_UPD_H 152
+#define SET_UPD_BTN_Y (SET_CARD_Y + SET_UPD_H - 54)
+#define SET_UPD_X(i) (SET_LIST_R - 126 - (2 - (i)) * 134)
+#define SET_CHECK_Y (SET_CARD_Y + SET_UPD_H + 34)
+#define SET_ACT_Y 640
+#define SET_ACT_H 40
 
-/* Three settings groups share the same two-column card geometry. */
-#define SET_TAB_Y 58
-#define SET_TAB_H 34
-#define SET_TAB_W 118
-#define SET_TAB_X(i) (BODY_R - (3 - (i)) * (SET_TAB_W + 8))
-
-/* 接收与安全 tab */
-#define SEC_SWITCH_Y 108
-#define SEC_SWITCH_H 190
-#define SEC_AUTH_Y (SEC_SWITCH_Y + SEC_SWITCH_H + 12)
-#define SEC_AUTH_H 264
-#define SEC_ROW_X (BODY_X + 20)
-#define SEC_ROW_W (BODY_W - 40)
-#define SEC_TOGGLE_Y(i) (SEC_SWITCH_Y + 48 + (i) * 38)
-#define SEC_POLICY_Y(i) (SEC_AUTH_Y + 50 + (i) * 42)
-#define SEC_POLICY_X (BODY_X + 32)
-#define SEC_PW_ROW_Y (SEC_AUTH_Y + 190)
+/* 接收与安全 */
+#define SEC_SWITCH_H 114
+#define SEC_AUTH_Y (SET_CARD_Y + SEC_SWITCH_H + 16)
+#define SEC_AUTH_H 288
+#define SEC_TOGGLE_Y (SET_CARD_Y + 50)
+#define SEC_POLICY_Y(i) (SEC_AUTH_Y + 52 + (i) * 44)
+#define SEC_POLICY_X (SET_LIST_X + 18)
+#define SEC_PW_ROW_Y (SEC_AUTH_Y + 204)
 
 /* Authorization modals: the receiver's approval request and the sender's
  * password prompt. Both are overlays drawn above the screen but below the
  * buttons, which buildButtons() limits to the dialog's own cells. */
 #define AUTH_DLG_W 460
 #define AUTH_DLG_H 250
-#define AUTH_DLG_X (CONTENT_X + (CONTENT_W - AUTH_DLG_W) / 2)
+#define AUTH_DLG_X ((WIN_W - AUTH_DLG_W) / 2)
 #define AUTH_DLG_Y 220
+#define CONFIRM_H 176
+#define CONFIRM_Y ((WIN_H - CONFIRM_H) / 2)
+#define CONFIRM_ACTION_Y (CONFIRM_Y + CONFIRM_H - 60)
 
 #define PW_DLG_W 460
 #define PW_DLG_H 286
-#define PW_DLG_X (CONTENT_X + (CONTENT_W - PW_DLG_W) / 2)
+#define PW_DLG_X ((WIN_W - PW_DLG_W) / 2)
 #define PW_DLG_Y 200
 #define PW_FIELD_X (PW_DLG_X + 24)
 #define PW_FIELD_Y (PW_DLG_Y + 78)
@@ -446,7 +433,7 @@ static SDL_Rect rcHistBtn(int i, int which)   /* 0 投屏 / 1 扩展 / 2 拼接 
  * safeguard against a typo now that there is no confirmation field. */
 #define SETPW_DLG_W 460
 #define SETPW_DLG_H 250
-#define SETPW_DLG_X (CONTENT_X + (CONTENT_W - SETPW_DLG_W) / 2)
+#define SETPW_DLG_X ((WIN_W - SETPW_DLG_W) / 2)
 #define SETPW_DLG_Y 190
 #define SETPW_FIELD_X (SETPW_DLG_X + 24)
 #define SETPW_FIELD_W (SETPW_DLG_W - 48)
@@ -455,24 +442,24 @@ static SDL_Rect rcHistBtn(int i, int which)   /* 0 投屏 / 1 扩展 / 2 拼接 
 #define SETPW_SHOW_X (SETPW_FIELD_X + SETPW_FIELD_W - 116)
 #define SETPW_SHOW_Y (SETPW_A_Y + SETPW_FIELD_H + 10)
 
-#define SET_CODEC_LABEL_Y 168
-#define SET_GRID_Y0 196                 /* codec 3x2 grid                        */
-#define SET_ROW_Y(i) (288 + (i) * 44)   /* 画质 / 帧率 / 码率 / 缩放 / 色度      */
-#define SET_TOGGLE_Y0 158               /* first 启动 toggle row                 */
-#define SET_STEP_W 36                   /* − / value / + stepper                 */
-#define SET_VAL_W 110
-#define SET_ROW_R (SET_LC_X + SET_LC_W) /* 476                                   */
-#define SET_MINUS_X (SET_ROW_R - 36 - 8 - SET_VAL_W - 8 - SET_STEP_W)  /* 278 */
-#define SET_VAL_X   (SET_MINUS_X + SET_STEP_W + 8)                     /* 322 */
-#define SET_PLUS_X  (SET_ROW_R - SET_STEP_W)                           /* 440 */
-
-/* 画质与编码 card header: circular "?" help button in the top-right corner.
- * Same vertical centre as the section title so the two read as one line. */
-#define SET_HELP_W 22
-#define SET_HELP_X (SET_COL_L + SET_COL_W - SET_PAD - SET_HELP_W)      /* 454 */
-#define SET_HELP_Y (SET_CARD_Y + 18)                                   /* 126 */
-
-#define TITLE_Y 72
+/* 编码和传输上下排列，所有步进器、选项组和开关右对齐。 */
+#define SET_ENCODE_H 250
+#define SET_GRID_Y0 (SET_CARD_Y + 52)
+#define SET_CODEC_W 80
+#define SET_CODEC_X(i) (SET_LIST_R - SET_CODEC_W - (3 - (i)) * (SET_CODEC_W + 8))
+#define SET_ROW_Y(i) (SET_CARD_Y + 102 + (i) * 46)
+#define SET_TRANSFER_Y (SET_CARD_Y + SET_ENCODE_H + 16)
+#define SET_TRANSFER_H 210
+#define SET_STREAM_Y(i) (SET_TRANSFER_Y + 48 + (i) * 46)
+#define SET_TOGGLE_Y0 (SET_STREAM_Y(0) - 6)
+#define SET_STEP_W 36
+#define SET_VAL_W 118
+#define SET_VALUE_X (SET_LIST_R - SET_STEP_W - 8 - SET_VAL_W)
+#define SET_MINUS_X (SET_VALUE_X - SET_STEP_W - 8)
+#define SET_PLUS_X  (SET_VALUE_X + SET_VAL_W + 8)
+#define SET_HELP_W 26
+#define SET_HELP_X (SET_LIST_R - SET_HELP_W)
+#define SET_HELP_Y (SET_CARD_Y + 15)
 
 /* ── theme ─────────────────────────────────────────────────────────────────
  * The palette lives in theme.cpp (light / dark / follow-system). THEME is an
@@ -484,7 +471,6 @@ static SDL_Rect rcHistBtn(int i, int which)   /* 0 投屏 / 1 扩展 / 2 拼接 
 /* ── screens ─────────────────────────────────────────────────────────────── */
 enum Screen {
     SCR_HOME,
-    SCR_RECEIVING,
     SCR_SEARCHING,
     SCR_FOUND,
     SCR_NOT_FOUND,
@@ -493,8 +479,7 @@ enum Screen {
     SCR_FILES,
 };
 
-/* Left-nav tabs. SCR_SETTINGS maps to its tab; every other screen belongs
- * to NAV_HOME (session flow + connection history live inside the home tab). */
+/* 设置以外的页面都属于主页，包括会话、连接历史和文件传输。 */
 enum NavTab { NAV_HOME, NAV_SETTINGS };
 
 /* Send-side mode. The keys are exactly the sender's --mode values and the
@@ -570,33 +555,31 @@ static void setSendPhase(SendPhase p)
 enum BtnId {
     BTN_NONE = -1,
     /* home */
-    BTN_HOME_RECEIVE = 100,
-    BTN_HOME_SEND,
-    BTN_HOME_RECEIVE_STOP,
+    BTN_HOME_RECEIVE_STOP = 102,
     BTN_HOME_SENDER_STOP,
-    BTN_HOME_CONNECT,                   /* 连接设备 hero card (102) */
+    BTN_HOME_CONNECT,                   /* 主页「搜索设备」 */
     BTN_HOME_RECV_START,                /* 接收状态栏 开启 / 重试   */
-    BTN_HOME_RECV_DETAIL,               /* 接收状态栏 → 接收详情    */
+    BTN_HOME_RECV_DETAIL,               /* 在主页展开或收起接收详情 */
     BTN_HOME_RECV_SETTINGS,             /* 接收状态栏 → 接收与安全  */
     BTN_HOME_SESSION_LOG,               /* 拼接会话卡 · 日志        */
     BTN_HOME_SESSION_RETRY,             /* 拼接失败卡 · 重试        */
     BTN_HOME_SESSION_DISMISS,           /* 拼接失败卡 · 关闭        */
-    /* receiving */
-    BTN_RECV_STOP = 200,
-    BTN_RECV_LOG,
-    BTN_RECV_DETAILS,
+    BTN_RECV_LOG = 200,
+    BTN_RECV_COPY_IP,
     /* searching */
-    BTN_SEARCH_CANCEL = 300,
+    BTN_SEARCH_HOME = 300,
     /* found */
     BTN_FOUND_RESEARCH = 400,
     BTN_FOUND_MANUAL,
     /* not found */
     BTN_NF_CONTINUE = 500,
     BTN_NF_MANUAL,
-    BTN_NF_QUIT,
     /* manual ip */
     BTN_MANUAL_CONNECT = 600,
     BTN_MANUAL_BACK,
+    BTN_MANUAL_PASTE,
+    BTN_PAGE_PREV,
+    BTN_PAGE_NEXT,
     /* settings */
     BTN_SET_CODEC_BASE = 7000,          /* +0..3 */
     BTN_SET_HW = 7010,
@@ -636,9 +619,10 @@ enum BtnId {
     BTN_HIST_BASE = 5000,               /* row i: +i*10 +0 row / +1 投屏 / +2 扩展
                                          * / +3 拼接 / +4 删除 / +5 文件 */
     BTN_HIST_CLEAR = 5300,
-    /* device rows on FOUND */
-    BTN_DEV_BASE = 1000,                /* +i*10 +1 投屏 / +2 扩展 / +3 拼接 */
-    /* left nav sidebar */
+    BTN_HIST_CANCEL,
+    BTN_HIST_CONFIRM,
+    BTN_DEV_BASE = 1000,                /* 可见槽位 * 10 + 1 投屏 / 2 扩展 / 3 拼接 / 5 文件 */
+    /* 侧栏导航 */
     BTN_NAV_HOME = 8000,
     BTN_NAV_SETTINGS,
     /* Header appearance switcher. It shares the 8000 block with the nav ids
@@ -666,9 +650,12 @@ enum BtnId {
     BTN_PW_CANCEL,
     BTN_PW_SHOW,
 
-    /* settings tabs + 接收与安全 controls (below the nav block, above the
-     * stitch block; exact-match ids, so no range arithmetic) */
-    BTN_SET_TAB_BASE  = 8030,           /* +0 常规 / +1 画质 / +2 接收与安全 */
+    /* 分类导航和接收控件的编号互不重叠。 */
+    BTN_SET_SECURITY = 8031,
+    BTN_SET_QUALITY,
+    BTN_SET_SHARING,
+    BTN_SET_STARTUP,
+    BTN_SET_UPDATES,
     BTN_SET_ALLOW_RECV = 8040,          /* 允许其他设备连接到此电脑 */
     BTN_SET_POLICY_OPEN,                /* 允许任意连接             */
     BTN_SET_POLICY_PASSWORD,            /* 仅允许密码连接           */
@@ -778,25 +765,34 @@ static_assert(themeIdsAreDistinct(), "two appearance entries claim the same butt
  * dark palette) is gone. */
 enum BtnVariant {
     BTN_V_PRIMARY,     /* filled accent, onPrimary label                  */
-    BTN_V_SECONDARY,   /* surfaceAlt fill + border, text label            */
+    BTN_V_SECONDARY,   /* 次级操作，悬停时强调边界 */
     BTN_V_DANGER,      /* solid red, white label (DANGER_SOLID)           */
-    BTN_V_LINK,        /* no fill; danger label, tinted wash on hover     */
-    BTN_V_CHOICE,      /* selectable cell; .on fills it with the accent   */
-    BTN_V_CHIP_OK,     /* successTint chip (投屏)                          */
-    BTN_V_CHIP_ACC,    /* primaryTint chip (扩展)                          */
-    BTN_V_CHIP_STITCH, /* warningTint chip (拼接)                          */
-    BTN_V_NAV,         /* nav-rail item; .on marks the active tab         */
+    BTN_V_LINK,        /* 停止接收、清理历史等操作，悬停时显示危险色 */
+    BTN_V_CHOICE,
+    BTN_V_MODE,        /* 设备行内的三种连接操作 */
+    BTN_V_NAV,
     BTN_V_GHOST,       /* hit area only — the caller paints it            */
 };
 
 /* Tiny geometric glyphs drawn from the primitive set (see the icon helpers). */
 enum GlyphId {
     GLYPH_NONE = 0,
+    GLYPH_HOME,        /* 至 GLYPH_CHECK 为等比线宽图标 */
+    GLYPH_MIRROR,
+    GLYPH_EXTEND,
+    GLYPH_STITCH,
+    GLYPH_TRASH,
+    GLYPH_SEARCH,
+    GLYPH_CHEVRON,
+    GLYPH_CHEVRON_UP,
+    GLYPH_LOCK,
+    GLYPH_POWER,
+    GLYPH_DOWNLOAD,
+    GLYPH_CHECK,
     GLYPH_MONITOR,
     GLYPH_ARROW_UP,
     GLYPH_ARROW_DOWN,
     GLYPH_SLIDERS,
-    GLYPH_POWER,
     GLYPH_SUN,          /* appearance: 亮色                       */
     GLYPH_MOON,         /* appearance: 暗色                       */
     GLYPH_UPDATE,       /* header: 有可用更新                     */
@@ -864,7 +860,7 @@ struct LiveStats {
     std::string req;        /* event=auth: video (8081) | stitch (8084) | files (8086) */
     std::string policy;     /* receiver: open | password | manual        */
     std::string record;     /* receiver: ok | bad (password record)      */
-    std::string svc;        /* receiver: gpu | ports | kvm (event=svc)   */
+    std::string svc;        /* 接收端的辅助服务标识 */
     std::string stage;      /* receiver: service startup stage           */
     std::string err;        /* receiver: service error token             */
     int         port = 0;   /* receiver: service port                    */
@@ -952,7 +948,7 @@ static TTF_Font     *g_fontBS = nullptr;  /* FONT_SMALL,  bold (section hd) */
 
 /* Display scale — see the "display scale" block further down. 1.0 until main()
  * resolves it, which is also what keeps the off-screen screenshot harness (it
- * never runs main) rendering at the raw 880x700 layout. */
+ * never runs main) rendering at the raw 992x700 layout. */
 static float         g_uiScale = 1.0f;
 
 static SDL_Window   *g_log_win = nullptr;
@@ -968,6 +964,7 @@ static std::vector<Button>   g_buttons;
 static size_t                g_modal_button_begin = 0;
 static std::string           g_manual_ip;
 static bool                  g_manual_field_error = false;
+static Screen                g_manual_origin = SCR_HOME;
 static std::string           g_status_note;
 static StatusTone            g_status_tone = StatusTone::Error;
 static std::string           g_child_label;
@@ -976,6 +973,9 @@ static int                   g_child_mode = SEND_MIRROR;
 static bool                  g_history_recorded = false;
 static bool                  g_sender_stop_requested = false;
 static bool                  g_recv_details_open = false;
+static int                   g_found_scroll = 0;
+static int                   g_painted_found_scroll = 0;
+static Screen                g_files_origin = SCR_HOME;
 
 /* Independent file page. The target strings are owned here, not borrowed from
  * g_hist (history reloads can invalidate those references). */
@@ -1100,7 +1100,32 @@ static PwAsk            g_pw_ask;
 static SetPwAsk         g_set_pw;
 static bool             g_discard_open = false;
 static bool             g_discard_to_home = false;
-static int              g_set_tab = 0;      /* 0 常规 / 1 画质与编码 / 2 接收与安全 */
+/* 分类是同一设置界面内的选中项，不进入屏幕导航栈。 */
+enum class SettingsCategory { Security, Quality, Sharing, Startup, Updates };
+static SettingsCategory g_settings_category = SettingsCategory::Security;
+static bool g_settings_retry = false;
+
+struct SettingsSection {
+    SettingsCategory category;
+    int id, glyph;
+    const char *title;
+};
+static constexpr SettingsSection kSettingsSections[] = {
+    {SettingsCategory::Security, BTN_SET_SECURITY, GLYPH_LOCK, "接收与安全"},
+    {SettingsCategory::Quality,  BTN_SET_QUALITY,  GLYPH_MONITOR, "画质与编码"},
+    {SettingsCategory::Sharing,  BTN_SET_SHARING,  GLYPH_FOLDER, "文件与剪切板"},
+    {SettingsCategory::Startup,  BTN_SET_STARTUP,  GLYPH_POWER, "启动与诊断"},
+    {SettingsCategory::Updates,  BTN_SET_UPDATES,  GLYPH_DOWNLOAD, "软件更新"},
+};
+static constexpr int kSettingsCount = sizeof(kSettingsSections) / sizeof(kSettingsSections[0]);
+static constexpr int kConnectionSections = 3;
+
+static SDL_Rect settingsMenuRow(int i)
+{
+    const int offset = i < kConnectionSections ? 0 : SET_MENU_GAP;
+    return {BODY_X + SET_MENU_PAD, SET_CARD_Y + SET_MENU_PAD + i * SET_MENU_H + offset,
+            SET_MENU_W - 2 * SET_MENU_PAD, SET_MENU_H};
+}
 static std::string      g_auth_wait_note;  /* sender: 等待授权 / 正在验证 */
 
 /* Windows tray state. `g_hidden` means the main window is hidden but the
@@ -1119,6 +1144,9 @@ static std::mutex g_stat_q_mtx;
 static std::deque<StatMsg> g_stat_q;
 static std::vector<HistEntry> g_hist;
 static int g_hist_scroll = 0;
+/* 按 IP 和端口确认删除，避免弹窗期间历史重排后删错设备。 */
+static bool g_history_confirm = false;
+static HistEntry g_pending_remove;  /* 空 IP 表示清空所有记录 */
 
 static std::deque<std::string> g_log_lines;
 static std::mutex              g_log_mtx;
@@ -1157,10 +1185,7 @@ static int stitchSideCurrent()
 }
 
 /* ── home layout ─────────────────────────────────────────────────────────── */
-/* Every sender session (mirror / extend / stitch) owns 主页 instead of a
- * separate session screen, so its card is taller than the idle one.
- * Everything below it moves down together; the history card keeps its bottom
- * edge and loses one visible row (five → four) while the session runs. */
+/* 发送会话、更新横幅和接收详情共用主页高度，历史列表仅显示放得下的完整行。 */
 static bool homeSenderSession()
 {
     return g_sender.active;
@@ -1176,13 +1201,21 @@ static bool homeSessionCard()
 {
     return homeSenderSession() || homeSenderFailed();
 }
+/* 同一帧的通知、按钮和绘制都用这一份快照，避免更新结果在帧中途改变布局。 */
+static UpdateInfo g_frame_update;
+static bool homeHasNotice();
+
+static int homeCardY()
+{
+    return HEADER_H + 20 + (homeHasNotice() ? HOME_BAND_H + 12 : 0);
+}
 static int homeCardH()
 {
     return homeSessionCard() ? HOME_SESSION_CARD_H : HOME_CARD_H;
 }
 static int homeRecvBarY()
 {
-    return HOME_CARD_Y + homeCardH() + 12;
+    return homeCardY() + homeCardH() + 12;
 }
 static int homeRecvBarActY()
 {
@@ -1190,20 +1223,12 @@ static int homeRecvBarActY()
 }
 static int homeHistCardY()
 {
-    return homeRecvBarY() + RECV_BAR_H + 8;
-}
-static int homeHistCardH()
-{
-    return HOME_BOTTOM - homeHistCardY();
+    return RECV_INFO_Y + (g_recv_details_open ? RECV_DETAILS_H : 0) + 14;
 }
 static int homeHistVisible()
 {
-    /* only complete rows fit; the pager must never claim a row that is not
-     * painted */
-    int n = (homeHistCardH() - 42 - HIST_ROW_H) / 48 + 1;
-    if (n < 1) n = 1;
-    if (n > HIST_VISIBLE) n = HIST_VISIBLE;
-    return n;
+    const int space = HOME_BOTTOM - homeHistCardY() - HIST_HEADER_H - HIST_FOOT_H;
+    return std::clamp(space / HIST_ROW_H, 1, HIST_VISIBLE);
 }
 
 /* ── paths & fonts ───────────────────────────────────────────────────────── */
@@ -1278,7 +1303,7 @@ static const double UI_PI = 3.14159265358979323846;
 enum TextAlign { ALIGN_LEFT = 0, ALIGN_CENTER, ALIGN_RIGHT };
 
 /* ── display scale ─────────────────────────────────────────────────────────
- * The layout below is authored in a fixed 880x700 grid and every constant in
+ * The layout below is authored in a fixed 992x700 grid and every constant in
  * this file is in those LOGICAL units. On a scaled display SDL makes the
  * process per-monitor DPI aware by default, so the OS never bitmap-stretches
  * the window — which is exactly why the raw layout lands 1:1 in physical
@@ -1468,9 +1493,7 @@ static void drawTextIn(SDL_Renderer *ren, const std::string &s, const SDL_Rect &
  *   - masks are per-renderer (an SDL texture belongs to the renderer that made
  *     it), so the log window gets its own cache — see closeLogWindow.
  *
- * What this does NOT do: turn the drop shadow's three spread bands into a real
- * gradient (each band's edge is smoothed, the banding stays), or touch the
- * layout, the hit rects, the fonts, or the window size.
+ * 彩色图标和连接插画只复用缓存的生命周期，不按蒙版调色。
  */
 
 /* Supersamples per axis when rasterising a mask. 4 gives 17 coverage levels,
@@ -1483,7 +1506,7 @@ static const int MASK_SS = 4;
  * mask cache, which is how a glyph body gets baked without being rewritten. */
 static bool g_baking = false;
 
-enum MaskKind { MK_DISC = 1, MK_CORNER, MK_RING, MK_GLYPH, MK_WARN };
+enum MaskKind { MK_DISC = 1, MK_CORNER, MK_RING, MK_GLYPH, MK_WARN, MK_BRAND, MK_SCENE };
 
 /* (renderer, kind, a, b) -> texture. 'a' is a device radius, a glyph id or a
  * warning size; 'b' is a device thickness or size where the kind needs two
@@ -1904,28 +1927,11 @@ static void drawRoundRect(SDL_Renderer *ren, SDL_Rect rc, int rad,
         fillRoundRect(ren, in, rad > 0 ? rad - 1 : 0, fill);
 }
 
-/** Soft drop shadow: three stacked translucent rounded rects, offset down. */
-static void drawShadow(SDL_Renderer *ren, SDL_Rect rc, int rad)
-{
-    static const int spread[3] = {6, 4, 2};
-    static const int weight[3] = {12, 20, 28};   /* out of 64 */
-    const SDL_Color base = THEME.shadow;
-    for (int i = 0; i < 3; i++) {
-        SDL_Color c = base;
-        int a = (int)base.a * weight[i] / 64;
-        c.a = (Uint8)(a > 255 ? 255 : a);
-        if (c.a == 0) continue;
-        SDL_Rect r{rc.x - spread[i], rc.y,
-                   rc.w + spread[i] * 2, rc.h + spread[i] * 2};
-        fillRoundRect(ren, r, rad + spread[i], c);
-    }
-}
-
-/** Card / panel: soft shadow + surface fill. No border (UU-style flat cards). */
+/* 分隔线负责区分面板，阴影只在底边稍微加深。 */
 static void drawCard(SDL_Renderer *ren, SDL_Rect rc, int rad)
 {
-    drawShadow(ren, rc, rad);
-    fillRoundRect(ren, rc, rad, THEME.surface);
+    fillRoundRect(ren, {rc.x, rc.y + 2, rc.w, rc.h}, rad, THEME.shadow);
+    drawRoundRect(ren, rc, rad, THEME.surface, THEME.line);
 }
 
 /** A 1px divider at 25% — a full-strength rule would read as a control edge. */
@@ -1965,23 +1971,29 @@ static void drawToggle(SDL_Renderer *ren, SDL_Rect rc, bool on)
  * Glyphs are centred on (cx, cy) in a nominal size box and painted through
  * the same coverage-mask path as the rest of the interface.
  */
+/* 在字形的独立蒙版里挖空，不用背景色模拟镂空。 */
+static void glyphCutout(SDL_Renderer *ren, SDL_Rect r, int rad)
+{
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE);
+    fillRoundRectRaw(ren, r, rad, SDL_Color{0, 0, 0, 0});
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+}
+
 static void glyphMonitor(SDL_Renderer *ren, int cx, int cy, int size, SDL_Color c)
 {
-    int w = size, h = size;
-    int sh = (int)(h * 0.66);
-    int top = cy - h / 2;
-    fillRoundRect(ren, SDL_Rect{cx - w / 2, top, w, sh}, 3, c);
-    fillRoundRect(ren, SDL_Rect{cx - 1, top + sh, 2, (int)(h * 0.20)}, 1, c);
-    fillRoundRect(ren, SDL_Rect{cx - w / 4, cy + h / 2 - 2, w / 2, 2}, 1, c);
+    const int x = cx - size / 2, y = cy - size / 2 + 1, h = size - 5;
+    fillRoundRect(ren, {x, y, size, h}, 3, c);
+    glyphCutout(ren, {x + 2, y + 2, size - 4, h - 4}, 1);
+    fillRoundRect(ren, {cx - 1, y + h, 2, 3}, 0, c);
+    fillRoundRect(ren, {cx - size / 4, y + h + 2, size / 2, 2}, 1, c);
 }
 
 static void glyphFolder(SDL_Renderer *ren, int cx, int cy, int size, SDL_Color c)
 {
-    const int w = size;
-    const int left = cx - w / 2;
-    const int top = cy - size / 2;
-    fillRoundRect(ren, SDL_Rect{left + 1, top + 1, (w * 2) / 5, 5}, 2, c);
-    fillRoundRect(ren, SDL_Rect{left, top + 4, w, size - 5}, 2, c);
+    const int x = cx - size / 2, y = cy - size / 2;
+    fillRoundRect(ren, {x, y + 1, size / 2, 5}, 2, c);
+    fillRoundRect(ren, {x, y + 3, size, size - 4}, 2, c);
+    glyphCutout(ren, {x + 2, y + 5, size - 4, size - 8}, 1);
 }
 
 static void glyphLogo(SDL_Renderer *ren, int cx, int cy, int size, SDL_Color c)
@@ -1991,21 +2003,16 @@ static void glyphLogo(SDL_Renderer *ren, int cx, int cy, int size, SDL_Color c)
     auto rc = [&](int x, int y, int w, int h) {
         return SDL_Rect{left + s(x), top + s(y), s(w), s(h)};
     };
-    auto erase = [&](SDL_Rect r, int rad) {
-        SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE);
-        fillRoundRectRaw(ren, r, rad, SDL_Color{0, 0, 0, 0});
-        SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
-    };
     auto frame = [&](int x, int y, int w, int h, int rad) {
         const SDL_Rect outer = rc(x, y, w, h);
         const int stroke = s(16);
         fillRoundRect(ren, outer, s(rad), c);
-        erase(SDL_Rect{outer.x + stroke, outer.y + stroke,
+        glyphCutout(ren, SDL_Rect{outer.x + stroke, outer.y + stroke,
                        outer.w - 2 * stroke, outer.h - 2 * stroke},
               std::max(1, s(rad) - stroke));
     };
     frame(32, 32, 136, 136, 22);
-    erase(rc(80, 80, 152, 152), s(30));
+    glyphCutout(ren, rc(80, 80, 152, 152), s(30));
     frame(88, 88, 136, 136, 22);
 }
 
@@ -2035,28 +2042,6 @@ static void glyphSliders(SDL_Renderer *ren, int cx, int cy, int size, SDL_Color 
     }
     fillCircle(ren, x0 + w / 3, y1, 3);
     fillCircle(ren, x0 + (w * 2) / 3, y2, 3);
-}
-
-static void glyphPower(SDL_Renderer *ren, int cx, int cy, int size, SDL_Color c)
-{
-    int r = size / 2;
-    setColor(ren, c);
-    /* Ring with a gap at the top, then the stem through that gap. */
-    const double gap   = 0.80;
-    const double start = -UI_PI / 2 + gap / 2;
-    const double end   = 3 * UI_PI / 2 - gap / 2;
-    const int steps = 40;
-    int px = cx + (int)std::lround(r * std::cos(start));
-    int py = cy + (int)std::lround(r * std::sin(start));
-    for (int i = 1; i <= steps; i++) {
-        double a = start + (end - start) * i / steps;
-        int x = cx + (int)std::lround(r * std::cos(a));
-        int y = cy + (int)std::lround(r * std::sin(a));
-        SDL_RenderDrawLine(ren, px, py, x, y);
-        px = x; py = y;
-    }
-    for (int i = 0; i < 2; i++)
-        SDL_RenderDrawLine(ren, cx + i, cy - r - 2, cx + i, cy + 1);
 }
 
 /* ── appearance glyphs ────────────────────────────────────────────────────
@@ -2209,11 +2194,77 @@ static int glyphHalf(int size)
 static void paintGlyph(SDL_Renderer *ren, int glyph, int cx, int cy, int size)
 {
     switch (glyph) {
+    case GLYPH_HOME:
+    case GLYPH_MIRROR:
+    case GLYPH_EXTEND:
+    case GLYPH_STITCH:
+    case GLYPH_TRASH:
+    case GLYPH_CHECK:
+    case GLYPH_CHEVRON:
+    case GLYPH_CHEVRON_UP:
+    case GLYPH_LOCK:
+    case GLYPH_POWER:
+    case GLYPH_DOWNLOAD:
+    case GLYPH_SEARCH: {
+        /* 这些小图标按 18 格绘制，线宽随图标等比缩放。 */
+        auto at = [size](int v) { return (int)std::lround(v * size / 18.0); };
+        auto box = [&](int x, int y, int w, int h, int r = 1) {
+            fillRoundRect(ren, {cx + at(x), cy + at(y), at(w), at(h)}, at(r), WHITE);
+        };
+        auto frame = [&](int x, int y, int w, int h, int r) {
+            box(x, y, w, h, r);
+            glyphCutout(ren, {cx + at(x + 2), cy + at(y + 2), at(w - 4), at(h - 4)},
+                        at(r - 2));
+        };
+        if (glyph == GLYPH_HOME) {
+            box(-7, -1, 14, 10, 2);
+            glyphCutout(ren, {cx + at(-5), cy + at(-2), at(10), at(9)}, 0);
+            box(-2, 2, 4, 6);
+            for (int i = -8; i <= 8; ++i)
+                box(i - 1, std::abs(i) - 9, 2, 3);
+        } else if (glyph == GLYPH_LOCK) {
+            frame(-5, -9, 10, 14, 5);
+            frame(-7, -2, 14, 11, 3);
+            box(-1, 2, 2, 3);
+        } else if (glyph == GLYPH_POWER) {
+            frame(-8, -7, 16, 16, 8);
+            glyphCutout(ren, {cx + at(-4), cy + at(-8), at(8), at(5)}, 0);
+            box(-1, -9, 2, 10);
+        } else if (glyph == GLYPH_DOWNLOAD) {
+            box(-1, -8, 2, 11);
+            for (int i = -5; i <= 5; ++i) box(i - 1, 2 - std::abs(i), 3, 3);
+            box(-8, 7, 16, 2);
+            box(-8, 4, 2, 5); box(6, 4, 2, 5);
+        } else if (glyph == GLYPH_MIRROR) {
+            frame(-9, -7, 14, 11, 2);
+            frame(-5, -3, 14, 11, 2);
+        } else if (glyph == GLYPH_EXTEND) {
+            frame(-9, -6, 12, 12, 2);
+            box(4, -6, 5, 2); box(7, -5, 2, 10); box(4, 4, 5, 2);
+        } else if (glyph == GLYPH_STITCH) {
+            frame(-6, -9, 12, 18, 6);
+            box(-1, -5, 2, 5);
+        } else if (glyph == GLYPH_TRASH) {
+            frame(-6, -5, 12, 13, 2);
+            box(-8, -6, 16, 2); box(-3, -8, 6, 2);
+            box(-1, -1, 2, 5);
+        } else if (glyph == GLYPH_CHEVRON || glyph == GLYPH_CHEVRON_UP || glyph == GLYPH_CHECK) {
+            const int x = glyph == GLYPH_CHECK ? -2 : 0;
+            const int y = glyph == GLYPH_CHECK ? 5 : 2;
+            for (int i = -5; i <= (glyph == GLYPH_CHECK ? 9 : 5); ++i) {
+                const int dy = y - std::abs(i);
+                box(x + i - 1, glyph == GLYPH_CHEVRON_UP ? -dy - 2 : dy, 3, 3);
+            }
+        } else {
+            frame(-8, -8, 13, 13, 6);
+            for (int i = 2; i <= 6; ++i) box(i, i, 3, 3);
+        }
+        break;
+    }
     case GLYPH_MONITOR:    glyphMonitor(ren, cx, cy, size, WHITE); break;
     case GLYPH_ARROW_UP:   glyphArrow(ren, cx, cy, size, true,  WHITE); break;
     case GLYPH_ARROW_DOWN: glyphArrow(ren, cx, cy, size, false, WHITE); break;
     case GLYPH_SLIDERS:    glyphSliders(ren, cx, cy, size, WHITE); break;
-    case GLYPH_POWER:      glyphPower(ren, cx, cy, size, WHITE); break;
     case GLYPH_SUN:        glyphSun(ren, cx, cy, size, WHITE); break;
     case GLYPH_MOON:       glyphMoon(ren, cx, cy, size, WHITE); break;
     case GLYPH_UPDATE:     glyphUpdate(ren, cx, cy, size, WHITE); break;
@@ -2223,21 +2274,8 @@ static void paintGlyph(SDL_Renderer *ren, int glyph, int cx, int cy, int size)
     }
 }
 
-/** The mask a glyph is drawn from.
- *
- * A glyph body's STROKE WIDTH is not a parameter — glyphArrow draws its 2px
- * stem by calling RenderDrawLine twice, one pixel apart, and the power ring is
- * one RenderDrawLine per chord. So one canvas pixel must be one LOGICAL pixel:
- * rasterising the body at MASK_SS x its logical size scales its coordinates but
- * leaves every stroke one canvas pixel wide, which comes out of the downsample
- * as a quarter-pixel hairline and turns the power ring almost invisible.
- *
- * There is therefore no supersampling here. The body is baked at the resolution
- * it was designed at — exactly what the old device-scale draw did — and the
- * mask is blitted up to device size with linear filtering, which is what turns
- * the hard staircase into a coverage ramp at a fractional display scale. At
- * scale 1.0 the blit is 1:1 and the result is bit-identical to the old draw.
- */
+/* 固定像素线宽的字形（如 glyphArrow）必须按逻辑尺寸烘焙，
+ * 否则下采样会把笔画缩成细线。设备缩放由线性插值完成。 */
 static SDL_Texture *glyphMask(SDL_Renderer *ren, int glyph, int size, int &halfLog)
 {
     const int hl = glyphHalf(size);
@@ -2246,18 +2284,17 @@ static SDL_Texture *glyphMask(SDL_Renderer *ren, int glyph, int size, int &halfL
     if (SDL_Texture *hit = maskCacheGet(ren, MK_GLYPH, glyph, size, key)) return hit;
 
     const int n = 2 * hl + 1;
+    /* 仅这组图标连线宽也按比例缩放，可先在高分辨率蒙版上绘制。 */
+    const int ss = glyph >= GLYPH_HOME && glyph <= GLYPH_CHECK ? MASK_SS : 1;
     SDL_Surface *cov = nullptr;
     {
-        MaskCanvas cv(n, n);
+        MaskCanvas cv(n * ss, n * ss);
         if (cv.ren) {
             g_baking = true;
-            paintGlyph(cv.ren, glyph, hl, hl, size);
+            const int center = hl * ss + ss / 2;
+            paintGlyph(cv.ren, glyph, center, center, size * ss);
             g_baking = false;
-            /* No downsample (ss=1): the mask is already a 0/255 silhouette, and
-             * it is the linear upscale at blit time that turns it into
-             * coverage. It still goes through coverageFrom so the transparent
-             * pixels carry WHITE rgb — see the note there. */
-            cov = coverageFrom(cv.surf, n, n, 1);
+            cov = coverageFrom(cv.surf, n, n, ss);
         }
     }
     return maskCachePut(ren, key, cov, true);
@@ -2321,113 +2358,56 @@ static void drawButton(SDL_Renderer *ren, const Button &b)
     const bool hot   = b.enabled && (g_hot == b.id);
     const bool press = b.enabled && (g_press == b.id);
     const int  r     = THEME.radius;
-    /* Buttons use the bold small face; a caller may override for tight cells. */
     TTF_Font *f = b.font ? b.font : g_fontBS;
-
+    const int cx = b.rect.x + b.rect.w / 2;
+    const int cy = b.rect.y + b.rect.h / 2;
     auto centred = [&](SDL_Color c) {
-        drawTextV(ren, b.label, b.rect.x + b.rect.w / 2, b.rect.y + b.rect.h / 2,
-                  c, f, ALIGN_CENTER);
+        if (b.glyph == GLYPH_NONE) {
+            drawTextIn(ren, b.label, b.rect, c, f, ALIGN_CENTER);
+            return;
+        }
+        const int size = (b.variant == BTN_V_MODE || b.rect.h <= 26) ? 16 : 18;
+        int w = 0, h = 0;
+        if (!b.label.empty()) TTF_SizeUTF8(f, b.label.c_str(), &w, &h);
+        const int gx = b.label.empty() ? cx : cx - (uiCoord(w) + 8) / 2;
+        drawGlyph(ren, b.glyph, gx, cy, size, c);
+        drawTextV(ren, b.label, gx + size / 2 + 8, cy, c, f);
     };
     if (!b.enabled) {
-        drawRoundRect(ren, b.rect, r, THEME.surfaceAlt, THEME.border);
-        centred(THEME.textDim);
+        fillRoundRect(ren, b.rect, r, THEME.surfaceAlt);
+        centred(withAlpha(THEME.textDim, 170));
         return;
     }
-    /* Hover is a translucent wash laid over the variant's own fill. The wash
-     * must move that fill AWAY from the label colour — darken under a white
-     * label, lighten under a dark one — or hovering would erode the label's
-     * contrast (a white wash on the primary fill drops it to 3.72:1, and a
-     * dark wash on a tint chip to 4.17:1). */
-    auto wash = [&](SDL_Color c, Uint8 a) {
-        if (!hot || press) return;
-        fillRoundRect(ren, b.rect, r, withAlpha(c, a));
-    };
-
     switch (b.variant) {
-    case BTN_V_NAV: {
-        if (b.on) {
-            fillRoundRect(ren, b.rect, r, THEME.primary);
-            SDL_Rect bar{b.rect.x - 9, b.rect.y + 9, 3, b.rect.h - 18};
-            fillRoundRect(ren, bar, 2, THEME.accent);
-        } else if (press) {
-            fillRoundRect(ren, b.rect, r, THEME.press);
-        } else if (hot) {
-            /* surfaceAlt, not hover: the inactive label is textDim, and
-             * textDim on the darker hover fill is only 4.46:1 */
-            fillRoundRect(ren, b.rect, r, THEME.surfaceAlt);
-        }
-        SDL_Color fg = b.on ? THEME.onPrimary : THEME.textDim;
-        if (b.glyph != GLYPH_NONE)
-            drawGlyph(ren, b.glyph, b.rect.x + 23, b.rect.y + b.rect.h / 2, 18, fg);
-        drawTextV(ren, b.label, b.rect.x + 42, b.rect.y + b.rect.h / 2,
-                  fg, g_fontBS, ALIGN_LEFT);
+    case BTN_V_NAV:
+        if (b.on || hot || press)
+            fillRoundRect(ren, b.rect, r, press ? THEME.press :
+                          b.on ? THEME.primaryTint : THEME.surfaceAlt);
+        centred(b.on ? THEME.onPrimaryTint : hot ? THEME.text : THEME.textDim);
         break;
-    }
 
     case BTN_V_CHOICE: {
-        /* A standalone selectable cell: it owns its border, so a row of them
-         * reads as a set of chips rather than as a track with a thumb.
-         * 'framed' = false is the same cell without that border, for the
-         * header switcher, whose three cells sit on a track that is already a
-         * frame — three borders inside one read as nested boxes. The fill is
-         * unchanged either way, and there it matches the track's own, so an
-         * unselected cell shows only its glyph. */
-        const SDL_Color fg = b.on ? THEME.onPrimary : THEME.text;
-        if (b.on) {
-            fillRoundRect(ren, b.rect, r - 3, THEME.primary);
-            /* Pressing the cell that is ALREADY selected has to respond too —
-             * it used to fall through this branch and do nothing at all.
-             * Black, not THEME.text: a white wash would lighten the primary
-             * fill and take the white label down to 3.2:1. */
-            if (press)
-                fillRoundRect(ren, b.rect, r - 3, withAlpha(BLACK, 0x26));
-        } else if (!b.framed) {
-            fillRoundRect(ren, b.rect, r - 3, THEME.surfaceAlt);
-            if (press)
-                fillRoundRect(ren, b.rect, r - 3, withAlpha(THEME.text, 0x2E));
-            else if (hot)
-                fillRoundRect(ren, b.rect, r - 3, withAlpha(THEME.text, 0x16));
+        if (!b.framed) {
+            /* 外观切换：选中态与轨道有独立边界。 */
+            if (b.on)
+                drawRoundRect(ren, b.rect, r - 2, press ? THEME.press : THEME.surface, THEME.accent);
+            else if (hot || press)
+                fillRoundRect(ren, b.rect, r - 2, press ? THEME.press : THEME.hover);
+            centred(b.on ? THEME.accent : THEME.textDim);
         } else {
-            drawRoundRect(ren, b.rect, r - 3, THEME.surfaceAlt, THEME.border);
-            /* Resting fill is surfaceAlt, which is also the colour of the track
-             * this cell sits on in the header, so a token-based hover moved the
-             * fill by 1.06:1 — invisible. THEME.hover is tuned for a cell on a
-             * white card and cannot serve both. A wash of the ink colour works
-             * on either background and in either mode (black in light, white in
-             * dark) and costs no legibility: the icon starts ~11:1 from the
-             * fill, so moving toward it still leaves well over AA. */
-            if (press)
-                fillRoundRect(ren, b.rect, r - 3, withAlpha(THEME.text, 0x2E));
-            else if (hot)
-                fillRoundRect(ren, b.rect, r - 3, withAlpha(THEME.text, 0x16));
-        }
-        if (b.glyph != GLYPH_NONE) {
-            /* Icon-only cell (the header switcher): the glyph is sized from the
-             * cell so a change to SEG_H carries through to the artwork. */
-            int gs = b.rect.h - 6;
-            if (gs < 14) gs = 14;
-            if (gs > 20) gs = 20;
-            drawGlyph(ren, b.glyph, b.rect.x + b.rect.w / 2,
-                      b.rect.y + b.rect.h / 2, gs, fg);
-        } else {
-            centred(fg);
+            const SDL_Color fill = b.on ? THEME.primaryTint : THEME.surface;
+            drawRoundRect(ren, b.rect, r - 1, press ? THEME.press : fill,
+                          b.on || hot ? THEME.accent : THEME.line);
+            centred(b.on || hot ? THEME.accent : THEME.text);
         }
         break;
     }
 
-    case BTN_V_CHIP_OK:
-    case BTN_V_CHIP_ACC:
-    case BTN_V_CHIP_STITCH: {
-        const bool ok  = (b.variant == BTN_V_CHIP_OK);
-        const bool acc = (b.variant == BTN_V_CHIP_ACC);
-        fillRoundRect(ren, b.rect, r - 3,
-                      ok ? THEME.successTint
-                         : (acc ? THEME.primaryTint : THEME.warningTint));
-        wash(WHITE, 0x1F);                 /* light fill, dark label → lighten */
-        centred(ok ? THEME.onSuccessTint
-                   : (acc ? THEME.onPrimaryTint : THEME.onWarningTint));
+    case BTN_V_MODE:
+        fillRoundRect(ren, b.rect, r, press ? THEME.primaryHover :
+                      hot ? THEME.primary : THEME.surfaceAlt);
+        centred(hot || press ? THEME.onPrimary : THEME.text);
         break;
-    }
 
     case BTN_V_PRIMARY: {
         fillRoundRect(ren, b.rect, r,
@@ -2436,27 +2416,23 @@ static void drawButton(SDL_Renderer *ren, const Button &b)
         break;
     }
 
-    case BTN_V_DANGER: {
+    case BTN_V_DANGER:
         fillRoundRect(ren, b.rect, r, DANGER_SOLID);
-        wash(BLACK, 0x1F);                 /* white label → darken */
+        if (hot || press) fillRoundRect(ren, b.rect, r, withAlpha(BLACK, press ? 50 : 28));
         centred(WHITE);
         break;
-    }
 
-    case BTN_V_LINK: {
-        wash(THEME.danger, 0x14);
-        centred(THEME.danger);
+    case BTN_V_LINK:
+        if (hot || press) fillRoundRect(ren, b.rect, r, THEME.dangerTint);
+        centred(hot || press ? THEME.onDangerTint : THEME.textDim);
         break;
-    }
 
     case BTN_V_SECONDARY:
-    default: {
-        drawRoundRect(ren, b.rect, r,
-                      press ? THEME.press : (hot ? THEME.hover : THEME.surfaceAlt),
-                      THEME.border);
-        centred(THEME.text);
+    default:
+        drawRoundRect(ren, b.rect, r, press ? THEME.press : THEME.surface,
+                      hot || press ? THEME.accent : THEME.line);
+        centred(hot || press ? THEME.accent : THEME.text);
         break;
-    }
     }
 }
 
@@ -2509,7 +2485,6 @@ static void addSegment(int x, int y, int w, int h, int id, bool on, int glyph)
     buttonTarget().back().framed = false;
 }
 
-/** A nav-rail item; 'on' marks the active tab. */
 static void addNav(int y, const std::string &label, int id, int glyph, bool on)
 {
     Button b;
@@ -2517,6 +2492,7 @@ static void addNav(int y, const std::string &label, int id, int glyph, bool on)
     b.label   = label;
     b.id      = id;
     b.variant = BTN_V_NAV;
+    b.font    = on ? g_fontBS : g_font;
     b.glyph   = glyph;
     b.on      = on;
     buttonTarget().push_back(b);
@@ -2556,7 +2532,7 @@ static SDL_Color sendPhaseColor()
         g_send_phase == SP_VERIFY || g_send_phase == SP_GRANTED)
         return THEME.warning;
     if (g_send_phase == SP_IDLE) return THEME.textDim;
-    return THEME.primary;
+    return THEME.accent;
 }
 
 static std::string sendTargetName()
@@ -2579,6 +2555,9 @@ static void recordStartedSession()
                   sendModeKey(g_child_mode));
     g_hist = historyLoad();
     g_hist_scroll = 0;
+    /* 新会话写入后，「全部」的范围已变，必须重新确认。 */
+    if (g_history_confirm && g_pending_remove.ip.empty()) g_history_confirm = false;
+    if (g_press >= BTN_HIST_BASE && g_press <= BTN_HIST_CLEAR) g_press = BTN_NONE;
 }
 
 static bool validIPv4Address(const std::string &ip)
@@ -2622,6 +2601,13 @@ static bool updateIsIgnored(const UpdateInfo &ui)
 {
     return ui.state == UpdateState::Available && !g_cfg.ignored_version.empty() &&
            ui.remote_tag == g_cfg.ignored_version;
+}
+
+static bool homeHasNotice()
+{
+    const auto &ui = g_frame_update;
+    return ui.state == UpdateState::Downloaded ||
+           (ui.state == UpdateState::Available && !updateIsIgnored(ui));
 }
 
 /** True while the header update button has something to say: a release is
@@ -2684,7 +2670,7 @@ static std::string updateStatusText(const UpdateInfo &ui, SDL_Color &col)
             return updateErrorText(ui.detail);
         }
         col = THEME.success;
-        return "更新包已下载，点击「立即安装」";
+        return "更新包已下载";
     case UpdateState::Failed:
         if (ui.detail == "manifest_unverified") {
             col = THEME.danger;
@@ -2717,19 +2703,6 @@ static std::string updateStatusText(const UpdateInfo &ui, SDL_Color &col)
         return s;
     }
     }
-}
-
-/* Right edge available to the status text: the leftmost button of the row
- * depends on the state, and the strings are long on purpose. The text starts
- * at BODY_X + 20 (180) and stops 16px short of the leftmost button. */
-static int updateTextMaxW(const UpdateInfo &ui)
-{
-    /* Stale or non-installable results have no 忽略此版本 button, so they
-     * get the wider row. */
-    if (ui.state == UpdateState::Available)
-        return (ui.stale || !ui.installable) ? 380 : 246; /* 重试 at x=576 */
-    if (ui.state == UpdateState::Failed) return 380;      /* 打开下载页 at x=576 */
-    return 514;                                           /* primary only (x=710) */
 }
 
 static std::string codecDisplay(const std::string &impl)
@@ -2790,10 +2763,9 @@ static std::string fitText(const std::string &s, TTF_Font *font, int maxW)
      * whenever a label needed more than one char of clipping. */
     std::string t = s;
     while (t.size() > 1) {
-        size_t end = t.size() - 1;                 /* drop the last char */
-        while (end > 0 && ((unsigned char)t[end - 1] & 0xC0) == 0x80) end--;
-        if (end > 0) end--;
-        t = t.substr(0, end);
+        size_t end = t.size() - 1;
+        while (end > 0 && ((unsigned char)t[end] & 0xC0) == 0x80) --end;
+        t.resize(end);
         std::string shown = t + "…";
         TTF_SizeUTF8(font, shown.c_str(), &w, &h);
         if (w <= limit) return shown;
@@ -2822,24 +2794,6 @@ static std::string tailFitText(const std::string &s, TTF_Font *font, int maxW)
         if (w <= limit) return shown;
     }
     return "…";
-}
-
-/* Shared by history hit-testing and painting: the folder icon follows the
- * ACTUAL ellipsized name, with device-pixel font metrics converted back to
- * logical coordinates. The body hit area is registered after this icon. */
-static void histNameLayout(const HistEntry &e, const SDL_Rect &row,
-                           std::string &name, SDL_Rect &icon)
-{
-    const int textX = row.x + 12;
-    const int right = HIST_BTN_X - 8;
-    name = fitText(truncateUtf8(e.name.empty() ? e.ip : e.name, 14), g_fontS,
-                   right - textX - HIST_FOLDER_W - HIST_FOLDER_GAP);
-    int w = 0, h = 0;
-    TTF_SizeUTF8(g_fontS, name.c_str(), &w, &h);
-    icon = SDL_Rect{textX + uiCoord(w) + HIST_FOLDER_GAP, row.y + 1,
-                    HIST_FOLDER_W, HIST_FOLDER_H};
-    const int maxX = right - HIST_FOLDER_W;
-    if (icon.x > maxX) icon.x = maxX;
 }
 
 /* ── log ring + STAT parsing ─────────────────────────────────────────────── */
@@ -2980,13 +2934,13 @@ static std::string senderErrorText(const std::string &msg)
 /* Reason text for an auxiliary service error token (never a password). */
 static std::string recvServiceErrorText(const std::string &err)
 {
-    if (err == "bind_failed")        return "端口被占用或被防火墙拦截";
+    if (err == "bind_failed")        return "端口占用或被拦截";
     if (err == "socket_init_failed") return "网络初始化失败";
     if (err == "unsupported")        return "当前平台不支持";
     return err;
 }
 
-/* "部分服务不可用：端口 8083（端口被占用…）、拼接 8084（…）"
+/* "端口 8083（端口被占用…）、拼接 8084（…）"
  * 8081 is the primary listener and is represented by RSV_FAILED, not here.
  * state=na (e.g. 拼接 on POSIX) is "not applicable", not a problem. */
 static std::string recvServicesIssue(const RecvServices &svc)
@@ -3000,7 +2954,7 @@ static std::string recvServicesIssue(const RecvServices &svc)
     std::string out;
     for (const Item &it : items) {
         if (it.st->state != 1) continue;     /* only fail() is a problem */
-        out += out.empty() ? "部分服务不可用：" : "、";
+        if (!out.empty()) out += "、";
         out += it.label;
         out += " " + std::to_string(it.st->port);
         const std::string why = recvServiceErrorText(it.st->err);
@@ -3009,7 +2963,12 @@ static std::string recvServicesIssue(const RecvServices &svc)
     return out;
 }
 
-/* Home-screen status bar state, driven by the receiver's STAT lines. */
+static std::string receiverPeerLabel(const LiveStats &s)
+{
+    if (s.dev.empty() || s.dev == s.ip) return s.ip;
+    return s.ip.empty() ? s.dev : s.dev + " · " + s.ip;
+}
+
 static void applyReceiverStat(const LiveStats &s)
 {
     if (s.event == "drop" || s.event == "files") {
@@ -3082,8 +3041,7 @@ static void applyReceiverStat(const LiveStats &s)
             g_recv_state = RSV_AUTH;
             {
                 std::lock_guard<std::mutex> lk(g_recv_mtx);
-                g_recv_peer = (s.dev.empty() ? s.ip : s.dev) +
-                              (s.ip.empty() ? "" : " · " + s.ip);
+                g_recv_peer = receiverPeerLabel(s);
             }
             /* The prompt has a 30 s deadline, so a hidden window must come
              * back immediately — a balloon alone would not let the user answer
@@ -3112,8 +3070,7 @@ static void applyReceiverStat(const LiveStats &s)
     if (s.event == "start") {
         g_recv_state = RSV_STREAMING;
         std::lock_guard<std::mutex> lk(g_recv_mtx);
-        g_recv_peer = (s.dev.empty() ? s.ip : s.dev) +
-                      (s.ip.empty() ? "" : " · " + s.ip);
+        g_recv_peer = receiverPeerLabel(s);
         /* A corrupt record cannot produce a real session; keep the token. */
         if (g_recv_error != "auth_config") g_recv_error.clear();
         return;
@@ -3124,9 +3081,6 @@ static void applyReceiverStat(const LiveStats &s)
             std::lock_guard<std::mutex> lk(g_recv_mtx);
             g_recv_peer.clear();
         }
-        /* The receive page is only for a live session: leaving it up would
-         * turn it into the very 「等待连接」 page this design removes. */
-        if (g_screen == SCR_RECEIVING) setScreen(SCR_HOME);
         return;
     }
     if (s.event == "svc") {
@@ -3721,7 +3675,8 @@ static void submitSetPassword()
     g_cfg_edit.auth_hash = mivaraHexEncode(hash, sizeof(hash));
     g_cfg_edit.auth_iter = (int)iter;
     closeSetPwAsk();
-    g_status_note = "密码已设置，点「保存设置」保存";
+    g_status_note.clear();
+    g_status_tone = StatusTone::Info;
 }
 
 /* Drop dialogs whose deadline the child owns (receiver: 30 s auto-deny,
@@ -3838,10 +3793,10 @@ static void renderLogWindow()
     auto hover = [&](const SDL_Rect &r) {
         return mx >= r.x && mx < r.x + r.w && my >= r.y && my < r.y + r.h;
     };
-    SDL_Color c1 = hover(bClear) ? THEME.hover : THEME.press;
-    SDL_Color c2 = hover(bClose) ? THEME.hover : THEME.press;
-    drawRoundRect(g_log_ren, bClear, 6, c1, THEME.border);
-    drawRoundRect(g_log_ren, bClose, 6, c2, THEME.border);
+    SDL_Color c1 = hover(bClear) ? THEME.hover : THEME.surface;
+    SDL_Color c2 = hover(bClose) ? THEME.hover : THEME.surface;
+    drawRoundRect(g_log_ren, bClear, 6, c1, THEME.line);
+    drawRoundRect(g_log_ren, bClose, 6, c2, THEME.line);
     drawText(g_log_ren, "清空", bClear.x + bClear.w / 2, bClear.y + 5,
              THEME.text, g_fontS, true);
     drawText(g_log_ren, "关闭", bClose.x + bClose.w / 2, bClose.y + 5,
@@ -4248,7 +4203,6 @@ static void tickRecvState()
     g_recv_state = RSV_FAILED;
     g_status_note = "启动接收超时，请重试";
     logPush("[gui] 启动接收超时（10 秒未就绪）");
-    if (g_screen == SCR_RECEIVING) setScreen(SCR_HOME);
 }
 
 static bool binaryExists(const std::string &p)
@@ -4385,27 +4339,30 @@ static void setScreen(Screen s)
 
 static Screen resolveHomeScreen()
 {
-    /* Every sender session lives on 主页; there is no session screen. */
+    /* 接收与发送状态都在主页；设置不能把用户送回已结束的搜索动画。 */
     if (g_sender.active) return SCR_HOME;
-    /* The receive page is a live-session page. While the receiver is only
-     * starting / waiting for a sender / waiting for authorization the home
-     * receive bar already carries the state, so 保存设置 must land on 主页
-     * instead of resurrecting a 「等待连接」 page. */
-    if (g_receiver.active && g_recv_state.load() == RSV_STREAMING)
-        return SCR_RECEIVING;
-    if (g_receiver.active) return SCR_HOME;
-    /* Never return to a receive page whose receiver is gone. */
-    if (g_session_screen == SCR_RECEIVING) return SCR_HOME;
+    if (g_session_screen == SCR_SEARCHING) {
+        if (g_found_count > 0) return SCR_FOUND;
+        if (!g_searching) return SCR_NOT_FOUND;
+    }
     return g_session_screen;
 }
 
 /* ── actions ─────────────────────────────────────────────────────────────── */
+static void cancelSearch()
+{
+    ++g_search_generation;
+    g_search_cancel = true;
+    g_searching = false;
+}
+
 static void startSearch()
 {
     g_search_cancel = true;
     if (g_search_thread.joinable()) g_search_thread.join();
     g_search_cancel = false;
     g_status_note.clear();
+    g_found_scroll = 0;
     g_searching = true;
     const unsigned long generation = ++g_search_generation;
     {
@@ -4604,7 +4561,6 @@ static bool launchStream(std::string ip, int port, int mode, std::string name)
         fail("无法启动发送程序，请查看日志");
         return false;
     }
-    g_status_note = "目标: " + sendTargetEndpoint();
     g_status_tone = StatusTone::Info;
     g_live_params = g_cfg;
     setScreen(SCR_HOME);
@@ -4821,7 +4777,7 @@ static bool openFileWindow()
 {
     if (g_file_win) return true;
     g_file_win = SDL_CreateWindow("文件传输 · Mivara", SDL_WINDOWPOS_CENTERED,
-                                  SDL_WINDOWPOS_CENTERED, uiPx(WIN_W),
+                                  SDL_WINDOWPOS_CENTERED, uiPx(CONTENT_W),
                                   uiPx(WIN_H), 0);
     if (!g_file_win) return false;
     applyMivaraWindowIcon(g_file_win);
@@ -5016,8 +4972,7 @@ static bool fileStartConnection()
 
 static void openFileTransfer(const std::string &ip, const std::string &name)
 {
-    /* Re-clicking the same peer's folder icon must not tear down a live page
-     * and its transfer queue; just bring the page back. */
+    /* 再次选择同一设备的「文件」只唤起窗口，保留正在运行的队列。 */
     if (g_file_open && !g_file_ip.empty() && g_file_ip == ip) {
         if (g_file_detached && g_file_win) {
             SDL_RestoreWindow(g_file_win);
@@ -5030,6 +4985,7 @@ static void openFileTransfer(const std::string &ip, const std::string &name)
     }
     if (g_file_open) closeFileTransfer();
     else ftClientStop();             /* discard events from an earlier page */
+    g_files_origin = g_screen == SCR_FOUND ? SCR_FOUND : SCR_HOME;
     g_file_open = true;
     g_file_ip = ip;
     g_file_name = name.empty() ? ip : name;
@@ -5105,24 +5061,6 @@ static std::vector<const FtEntry *> fileSelection(bool remote)
             out.push_back(&list.entries[(size_t)sel]);
     }
     return out;
-}
-
-static int fileSelectedCount()
-{
-    int n = 0;
-    for (int side = 0; side < 2; ++side) {
-        const bool remote = side != 0;
-        const FtListing &list = fileListing(remote);
-        const std::set<std::string> &marks = fileMarks(remote);
-        if (!marks.empty()) {
-            for (const FtEntry &e : list.entries)
-                if (marks.count(e.name)) ++n;
-        } else {
-            const int sel = fileSel(remote);
-            if (sel >= 0 && sel < (int)list.entries.size()) ++n;
-        }
-    }
-    return n;
 }
 
 static int fileSideSelectedFiles(bool remote)
@@ -5841,62 +5779,93 @@ static void stopReceiver()
     closeAuthAsk(-1);
     g_recv_started_at = 0;
     g_recv_state = RSV_OFF;
+    g_recv_details_open = false;
     {
         std::lock_guard<std::mutex> lk(g_recv_mtx);
         g_recv_peer.clear();
         g_recv_error.clear();
         g_recv_services = RecvServices{};
     }
-    if (g_screen == SCR_RECEIVING) setScreen(SCR_HOME);
+}
+
+/* 普通开关共用一个定义，负责绘制、命中、编辑和分类未保存标记。 */
+struct PreferenceRow {
+    SettingsCategory category;
+    int id;
+    int AppConfig::*value;
+    const char *label;
+    int y;
+    SDL_Rect rect() const { return {SET_LIST_X, y, SET_LIST_W, SET_PREF_H}; }
+    bool enabled() const {
+#ifdef _WIN32
+        return true;
+#else
+        return id != BTN_SET_AUTOSTART;
+#endif
+    }
+};
+static constexpr PreferenceRow kPreferences[] = {
+    {SettingsCategory::Startup, BTN_SET_AUTORECV, &AppConfig::auto_receive, "自动开启接收", SET_PREF_Y(0, 0)},
+    {SettingsCategory::Startup, BTN_SET_AUTOSTART, &AppConfig::auto_start, "开机自启动", SET_PREF_Y(0, 1)},
+    {SettingsCategory::Startup, BTN_SET_CONSOLE, &AppConfig::show_status_console, "状态控制台", SET_PREF_Y(1, 0)},
+    {SettingsCategory::Startup, BTN_SET_LOGWIN, &AppConfig::show_log_window, "日志窗口", SET_PREF_Y(1, 1)},
+    {SettingsCategory::Sharing, BTN_SET_FILEXFER_ACCEPT, &AppConfig::file_transfer_accept, "允许文件传输", SET_PREF_Y(0, 0)},
+    {SettingsCategory::Sharing, BTN_SET_FILEXFER_DETACH, &AppConfig::file_transfer_detach, "文件传输窗口默认分离", SET_PREF_Y(0, 1)},
+    {SettingsCategory::Sharing, BTN_SET_FILEDROP_ACCEPT, &AppConfig::file_drop_accept, "允许对端发送文件", SET_PREF_Y(1, 0)},
+    {SettingsCategory::Sharing, BTN_SET_FILEDROP_SEND, &AppConfig::file_drop_send, "拖拽到边缘发送文件", SET_PREF_Y(1, 1)},
+    {SettingsCategory::Sharing, BTN_SET_CLIPBOARD, &AppConfig::clipboard_sync, "连接时同步剪切板", SET_CLIP_Y},
+    {SettingsCategory::Updates, BTN_SET_AUTOCHECK, &AppConfig::auto_check_update, "自动检查更新", SET_CHECK_Y},
+};
+
+static bool sectionDirty(SettingsCategory category)
+{
+    for (const auto &pref : kPreferences)
+        if (pref.category == category && g_cfg_edit.*(pref.value) != g_cfg.*(pref.value)) return true;
+    switch (category) {
+    case SettingsCategory::Security:
+        return g_cfg_edit.auth_mode != g_cfg.auth_mode || g_cfg_edit.auth_salt != g_cfg.auth_salt ||
+               g_cfg_edit.auth_hash != g_cfg.auth_hash || g_cfg_edit.auth_iter != g_cfg.auth_iter;
+    case SettingsCategory::Quality:
+        return g_cfg_edit.codec != g_cfg.codec || g_cfg_edit.hw_accel != g_cfg.hw_accel ||
+               g_cfg_edit.bitrate_kbps != g_cfg.bitrate_kbps || g_cfg_edit.quality != g_cfg.quality ||
+               g_cfg_edit.fps_limit != g_cfg.fps_limit || g_cfg_edit.scale_percent != g_cfg.scale_percent ||
+               g_cfg_edit.chroma != g_cfg.chroma || g_cfg_edit.extend_res != g_cfg.extend_res ||
+               g_cfg_edit.vdd_mode_write != g_cfg.vdd_mode_write;
+    default: return false;
+    }
 }
 
 static bool settingsDirty()
 {
-    return g_cfg_edit.codec != g_cfg.codec ||
-           g_cfg_edit.hw_accel != g_cfg.hw_accel ||
-           g_cfg_edit.bitrate_kbps != g_cfg.bitrate_kbps ||
-           g_cfg_edit.quality != g_cfg.quality ||
-           g_cfg_edit.fps_limit != g_cfg.fps_limit ||
-           g_cfg_edit.scale_percent != g_cfg.scale_percent ||
-           g_cfg_edit.chroma != g_cfg.chroma ||
-           g_cfg_edit.show_status_console != g_cfg.show_status_console ||
-           g_cfg_edit.show_log_window != g_cfg.show_log_window ||
-           g_cfg_edit.auto_start != g_cfg.auto_start ||
-           g_cfg_edit.auto_receive != g_cfg.auto_receive ||
-           g_cfg_edit.auto_check_update != g_cfg.auto_check_update ||
-           g_cfg_edit.theme != g_cfg.theme ||
-           g_cfg_edit.extend_res != g_cfg.extend_res ||
-           g_cfg_edit.vdd_mode_write != g_cfg.vdd_mode_write ||
-           g_cfg_edit.stitch_side != g_cfg.stitch_side ||
-           g_cfg_edit.file_drop_send != g_cfg.file_drop_send ||
-           g_cfg_edit.file_drop_accept != g_cfg.file_drop_accept ||
-           g_cfg_edit.file_transfer_accept != g_cfg.file_transfer_accept ||
-           g_cfg_edit.file_transfer_detach != g_cfg.file_transfer_detach ||
-           g_cfg_edit.clipboard_sync != g_cfg.clipboard_sync ||
-           g_cfg_edit.auth_mode != g_cfg.auth_mode ||
-           g_cfg_edit.auth_salt != g_cfg.auth_salt ||
-           g_cfg_edit.auth_hash != g_cfg.auth_hash ||
-           g_cfg_edit.auth_iter != g_cfg.auth_iter;
+    for (const auto &section : kSettingsSections)
+        if (sectionDirty(section.category)) return true;
+    /* 全部恢复默认还会更改分类之外的选项。 */
+    return g_cfg_edit.theme != g_cfg.theme || g_cfg_edit.stitch_side != g_cfg.stitch_side;
 }
 
 static void restoreSettingsPreview()
 {
-    ThemeMode mode = ThemeMode::System;
-    themeModeFromKey(g_cfg.theme.c_str(), mode);
-    themeSetMode(mode);
-    if (g_cfg.show_log_window && !g_log_open) openLogWindow();
-    if (!g_cfg.show_log_window && g_log_open) closeLogWindow();
+    if (g_cfg_edit.theme != g_cfg.theme) {
+        ThemeMode mode = ThemeMode::System;
+        themeModeFromKey(g_cfg.theme.c_str(), mode);
+        themeSetMode(mode);
+    }
+    if (g_cfg_edit.show_log_window != g_cfg.show_log_window) {
+        if (g_cfg.show_log_window) openLogWindow();
+        else closeLogWindow();
+    }
 }
 
 static void cancelSettings(bool to_home)
 {
-    g_cfg_edit = g_cfg;
     restoreSettingsPreview();
+    g_cfg_edit = g_cfg;
     g_discard_open = false;
     g_status_note.clear();
     g_status_tone = StatusTone::Info;
     if (to_home) setScreen(SCR_HOME);
     else         g_screen = resolveHomeScreen();
+    if (g_screen == SCR_MANUAL_IP) SDL_StartTextInput();
 }
 
 static void requestLeaveSettings(bool to_home)
@@ -5909,13 +5878,23 @@ static void requestLeaveSettings(bool to_home)
     cancelSettings(to_home);
 }
 
-static void openSettings()
+static void selectSettingsCategory(SettingsCategory category)
 {
-    g_cfg_edit = g_cfg;
-    g_discard_open = false;
+    g_settings_category = category;
+    g_press = BTN_NONE;
     g_status_note.clear();
     g_status_tone = StatusTone::Info;
-    g_screen = SCR_SETTINGS;
+}
+
+static void openSettings(SettingsCategory category = SettingsCategory::Security)
+{
+    if (g_screen != SCR_SETTINGS) {
+        g_cfg_edit = g_cfg;
+        g_discard_open = false;
+        g_settings_retry = false;
+        g_screen = SCR_SETTINGS;
+    }
+    selectSettingsCategory(category);
 }
 
 /* ── receive status bar ──────────────────────────────────────────────────── */
@@ -5932,11 +5911,30 @@ static RecvView recvView()
     RecvView v;
     v.state = g_recv_state.load();
     std::lock_guard<std::mutex> lk(g_recv_mtx);
-    v.policy = g_recv_policy;
+    v.policy = g_receiver.active ? g_recv_policy : g_cfg.auth_mode;
     v.peer = g_recv_peer;
     v.error = g_recv_error;
     v.services = g_recv_services;
     return v;
+}
+
+/* 只在主页刷新地址，避免每次鼠标移动都枚举网卡。没有可用网卡时不能
+ * 把回环地址当作对端可以连接的地址。 */
+static std::string g_local_ip;
+static Uint32 g_copy_until = 0;
+static bool g_copy_ok = false;
+
+static void refreshLocalAddress()
+{
+    static Uint32 last = 0;
+    const Uint32 now = SDL_GetTicks();
+    if (g_copy_until && (Sint32)(now - g_copy_until) >= 0) g_copy_until = 0;
+    if (last && now - last < 5000) return;
+    last = now;
+    std::string ip = getLocalIPAddress();
+    if (ip.rfind("127.", 0) == 0 || ip == "0.0.0.0") ip.clear();
+    if (ip != g_local_ip) g_copy_until = 0;
+    g_local_ip = ip;
 }
 
 static const char *recvStateLabel(int st)
@@ -5951,39 +5949,23 @@ static const char *recvStateLabel(int st)
     }
 }
 
+static const char *receivePolicyName(const RecvView &v)
+{
+    if (v.error == "auth_config") return "密码配置异常";
+    if (v.policy == "open") return "允许任意连接";
+    return v.policy == "password" ? "仅允许密码连接" : "每次手动授权";
+}
+
 static std::string recvStateDetail(const RecvView &v)
 {
-    std::string base;
     switch (v.state) {
-    case RSV_STARTING:
-        base = "正在启动接收服务…";
-        break;
-    case RSV_WAITING:
-        base = v.policy == "open"
-                   ? "任何设备都可连接（无验证）"
-                   : (v.policy == "password" ? "仅允许密码连接"
-                                             : "每次连接都需要你在本机确认");
-        break;
+    case RSV_STARTING:  return "";
+    case RSV_WAITING:   return v.policy == "open" ? "无需验证" : "";
     case RSV_AUTH:
-        base = v.peer.empty() ? "有一台设备正在请求连接"
-                              : v.peer + " 请求连接";
-        break;
-    case RSV_STREAMING:
-        base = v.peer.empty() ? "会话进行中" : v.peer;
-        break;
-    case RSV_FAILED:
-        return v.error.empty() ? "接收服务无法启动" : receiverErrorText(v.error);
-    default:
-        return "未开启，其他设备无法连接到此电脑";
+    case RSV_STREAMING: return v.peer;
+    case RSV_FAILED:    return v.error.empty() ? "接收服务无法启动" : receiverErrorText(v.error);
+    default:            return "";
     }
-    /* A side service that failed to bind is not a dead receiver, but the user
-     * must still see that something is missing (and on which port). */
-    if (v.state == RSV_WAITING || v.state == RSV_AUTH ||
-        v.state == RSV_STREAMING) {
-        const std::string issue = recvServicesIssue(v.services);
-        if (!issue.empty()) base += " · " + issue;
-    }
-    return base;
 }
 
 /* One contextual action per state — the single source for the home status
@@ -6034,7 +6016,7 @@ static SDL_Color recvStateColor(int st)
     case RSV_STREAMING: return THEME.success;
     case RSV_AUTH:      return THEME.warning;
     case RSV_FAILED:    return THEME.danger;
-    case RSV_STARTING:  return THEME.primary;
+    case RSV_STARTING:  return THEME.accent;
     default:            return THEME.textDim;
     }
 }
@@ -6143,9 +6125,8 @@ static void raiseMainWindowForeground()
  * are device pixels, like uiPx(). */
 static bool headerPointIn(const SDL_Point &p, int x, int y, int w, int h)
 {
-    const int x0 = uiPx(x), y0 = uiPx(y);
-    const int x1 = uiPx(x + w), y1 = uiPx(y + h);
-    return p.x >= x0 && p.x < x1 && p.y >= y0 && p.y < y1;
+    const int px = uiCoord(p.x), py = uiCoord(p.y);
+    return px >= x && px < x + w && py >= y && py < y + h;
 }
 
 static SDL_HitTestResult SDLCALL mainWindowHitTest(
@@ -6159,7 +6140,7 @@ static SDL_HitTestResult SDLCALL mainWindowHitTest(
         return SDL_HITTEST_NORMAL;
     /* The update chip only occupies its slot while a release is waiting; the
      * rest of the time the same pixels must stay draggable. */
-    if (updateBadgeVisible(updateGetInfo()) &&
+    if (updateBadgeVisible(g_frame_update) &&
         headerPointIn(*area, UPD_BTN_X, UPD_BTN_Y, UPD_BTN_W, UPD_BTN_H))
         return SDL_HITTEST_NORMAL;
     return SDL_HITTEST_DRAGGABLE;
@@ -6291,6 +6272,7 @@ static void trayMenuSync()
 /* One modal stack shared by buildButtons(), renderScreen() and onButton(). */
 enum Modal {
     MODAL_NONE = 0,
+    MODAL_HISTORY,
     MODAL_DISCARD,
     MODAL_SETPW,
     MODAL_PW,
@@ -6303,6 +6285,7 @@ static Modal topModal()
     if (g_pw_ask.open)     return MODAL_PW;
     if (g_set_pw.open)     return MODAL_SETPW;
     if (g_discard_open)    return MODAL_DISCARD;
+    if (g_history_confirm) return MODAL_HISTORY;
     return MODAL_NONE;
 }
 
@@ -6325,7 +6308,7 @@ static void appendModalButtons()
         const int y = PW_DLG_Y + PW_DLG_H - 58;
         addButton(PW_DLG_X + 200, y, 110, 38, "取消", BTN_PW_CANCEL,
                   BTN_V_SECONDARY);
-        addButton(PW_DLG_X + 322, y, 114, 38, "连 接", BTN_PW_CONNECT,
+        addButton(PW_DLG_X + 322, y, 114, 38, "连接", BTN_PW_CONNECT,
                   BTN_V_PRIMARY);
         break;
     }
@@ -6337,12 +6320,19 @@ static void appendModalButtons()
         const int y = SETPW_DLG_Y + SETPW_DLG_H - 58;
         addButton(SETPW_DLG_X + 200, y, 110, 38, "取消", BTN_SETPW_CANCEL,
                   BTN_V_SECONDARY);
-        addButton(SETPW_DLG_X + 322, y, 114, 38, "应 用", BTN_SETPW_OK,
+        addButton(SETPW_DLG_X + 322, y, 114, 38, "应用", BTN_SETPW_OK,
                   BTN_V_PRIMARY);
         break;
     }
+    case MODAL_HISTORY: {
+        const int y = CONFIRM_ACTION_Y;
+        addButton(AUTH_DLG_X + 200, y, 110, 38, "取消", BTN_HIST_CANCEL, BTN_V_SECONDARY);
+        addButton(AUTH_DLG_X + 322, y, 114, 38, g_pending_remove.ip.empty() ? "清空记录" : "移除记录",
+                  BTN_HIST_CONFIRM, BTN_V_DANGER);
+        break;
+    }
     case MODAL_DISCARD: {
-        const int y = AUTH_DLG_Y + AUTH_DLG_H - 58;
+        const int y = CONFIRM_ACTION_Y;
         addButton(AUTH_DLG_X + 200, y, 110, 38, "继续编辑", BTN_DISCARD_KEEP,
                   BTN_V_SECONDARY);
         addButton(AUTH_DLG_X + 322, y, 114, 38, "放弃修改", BTN_DISCARD_CONFIRM,
@@ -6384,7 +6374,6 @@ static void buildFileButtons()
               ready && !busy && fileSideSelectedFiles(true) > 0 &&
                   !g_file_local.path.empty());
 
-    static const int home_ids[2] = {BTN_FILE_LOCAL_HOME, BTN_FILE_REMOTE_HOME};
     static const int back_ids[2] = {BTN_FILE_LOCAL_BACK, BTN_FILE_REMOTE_BACK};
     static const int up_ids[2] = {BTN_FILE_LOCAL_UP, BTN_FILE_REMOTE_UP};
     static const int refresh_ids[2] = {BTN_FILE_LOCAL_REFRESH,
@@ -6402,7 +6391,7 @@ static void buildFileButtons()
                                     BTN_FILE_REMOTE_ROW_BASE};
     static const int check_base[2] = {BTN_FILE_LOCAL_CHECK_BASE,
                                       BTN_FILE_REMOTE_CHECK_BASE};
-    static const char *tool_label[5] = {"←", "↑", "↻", "＋", "隐"};
+    static const char *tool_label[5] = {"←", "↑", "", "＋", "隐"};
     for (int side = 0; side < 2; ++side) {
         const bool remote = side != 0;
         const FtListing &list = fileListing(remote);
@@ -6419,7 +6408,7 @@ static void buildFileButtons()
                           g_fontS);
                 continue;
             }
-            int id = home_ids[side];
+            int id = BTN_NONE;
             bool on = true;
             switch (i) {
             case 0: id = back_ids[side]; on = has_hist; break;
@@ -6429,14 +6418,14 @@ static void buildFileButtons()
             default: break;
             }
             addButton(r.x, r.y, r.w, r.h, tool_label[i], id, BTN_V_SECONDARY,
-                      GLYPH_NONE, g_fontS, can_nav && on);
+                      i == 2 ? GLYPH_UPDATE : GLYPH_NONE, g_fontS, can_nav && on);
         }
         addButton(L.pathBox[side].x, L.pathBox[side].y, L.pathBox[side].w,
                   L.pathBox[side].h, "", path_ids[side], BTN_V_GHOST,
                   GLYPH_NONE, nullptr, can_nav);
         addButton(L.roots[side].x, L.roots[side].y, L.roots[side].w,
-                  L.roots[side].h, "▾", roots_ids[side], BTN_V_SECONDARY,
-                  GLYPH_NONE, g_fontS, can_nav);
+                  L.roots[side].h, "", roots_ids[side], BTN_V_SECONDARY,
+                  GLYPH_CHEVRON, g_fontS, can_nav);
         addButton(L.checkAll[side].x, L.checkAll[side].y, L.checkAll[side].w,
                   L.checkAll[side].h, "", check_all_ids[side], BTN_V_GHOST,
                   GLYPH_NONE, nullptr, !vis.empty());
@@ -6497,8 +6486,64 @@ static void buildFileButtons()
     }
 }
 
+/* 按钮按整页跳转，末页不重复上一页；滚轮逐行滚动。展开详情或
+ * 缩短列表后只校正越界的起点，避免每帧又把末页拉回上一页。 */
+static void scrollDeviceList(int delta, bool page = false)
+{
+    if (g_screen != SCR_HOME && g_screen != SCR_FOUND) return;
+    const bool home = g_screen == SCR_HOME;
+    int &offset = home ? g_hist_scroll : g_found_scroll;
+    const int visible = home ? homeHistVisible() : FOUND_VISIBLE;
+    const int total = home ? (int)g_hist.size() : (int)g_devices.size();
+    if (delta) g_press = BTN_NONE;
+    if (total <= visible) { offset = 0; return; }
+    const int last = ((total - 1) / visible) * visible;
+    if (offset >= total) offset = last;
+    if (!delta) return;
+    if (page) {
+        const int target = delta > 0 ? (offset / visible + 1) * visible
+                                     : ((offset - 1) / visible) * visible;
+        offset = std::clamp(target, 0, last);
+    } else {
+        const int end = std::max(offset, total - visible);
+        offset = std::clamp(offset + delta, 0, end);
+    }
+}
+
+static void addPager(int total, int offset, int visible)
+{
+    if (total <= visible) return;
+    addButton(PAGER_PREV_X, PAGER_Y - PAGER_H / 2, PAGER_BTN_W, PAGER_H,
+              "上一页", BTN_PAGE_PREV, BTN_V_SECONDARY, GLYPH_NONE, g_fontS, offset > 0);
+    addButton(PAGER_NEXT_X, PAGER_Y - PAGER_H / 2, PAGER_BTN_W, PAGER_H,
+              "下一页", BTN_PAGE_NEXT, BTN_V_SECONDARY, GLYPH_NONE, g_fontS, offset + visible < total);
+}
+
+static void drawPager(int total, int offset, int visible)
+{
+    if (total <= visible) return;
+    std::string label = std::to_string(offset + 1);
+    const int end = std::min(total, offset + visible);
+    if (end > offset + 1) label += "–" + std::to_string(end);
+    label += " / " + std::to_string(total);
+    drawTextV(g_ren, label, PAGER_PREV_X - 14, PAGER_Y, THEME.textDim, g_fontS, ALIGN_RIGHT);
+}
+
+static const int kModeGlyph[] = {GLYPH_MIRROR, GLYPH_EXTEND, GLYPH_STITCH};
+
+static void addModeButtons(const SDL_Rect &row, int x, int base)
+{
+    const int y = row.y + (row.h - MODE_BTN_H) / 2;
+    for (int i = 0; i < 3; ++i)
+        addButton(x + i * (MODE_BTN_W + MODE_BTN_GAP), y, MODE_BTN_W, MODE_BTN_H,
+                  sendModeLabel(i), base + i + 1, BTN_V_MODE, kModeGlyph[i], g_fontS);
+    addButton(x + MODE_GROUP_W + MODE_BTN_GAP, y, MODE_BTN_W, MODE_BTN_H,
+              "文件", base + 5, BTN_V_MODE, GLYPH_FOLDER, g_fontS);
+}
+
 static void buildButtons()
 {
+    g_frame_update = updateGetInfo();
     g_btn_target = &g_buttons;
     g_buttons.clear();
     g_modal_button_begin = 0;
@@ -6519,7 +6564,7 @@ static void buildButtons()
 
     /* ── header: update button (on every screen, only while one is waiting) ─ */
     {
-        UpdateInfo ui = updateGetInfo();
+        const UpdateInfo &ui = g_frame_update;
         if (updateBadgeVisible(ui))
             addButton(UPD_BTN_X, UPD_BTN_Y, UPD_BTN_W, UPD_BTN_H, "",
                       BTN_HDR_UPDATE, BTN_V_GHOST);
@@ -6533,34 +6578,21 @@ static void buildButtons()
               BTN_HDR_CLOSE, BTN_V_GHOST);
 #endif
 
-    /* ── nav rail (on every screen) ──────────────────────────────────────── */
+    /* 侧栏导航 */
     {
         const NavTab tab = navTabForScreen(g_screen);
-        addNav(NAV_HOME_Y, "主页", BTN_NAV_HOME,     GLYPH_MONITOR, tab == NAV_HOME);
+        addNav(NAV_HOME_Y, "主页", BTN_NAV_HOME,     GLYPH_HOME,    tab == NAV_HOME);
         addNav(NAV_SET_Y,  "设置", BTN_NAV_SETTINGS, GLYPH_SLIDERS, tab == NAV_SETTINGS);
     }
 
     const int cx = CONTENT_CX;
     switch (g_screen) {
     case SCR_HOME: {
-        /* Update band first: it is the topmost control and the hit test is
-         * first-match-wins. */
-        {
-            UpdateInfo ui = updateGetInfo();
-            const bool av = (ui.state == UpdateState::Available && !updateIsIgnored(ui));
-            const bool dn = (ui.state == UpdateState::Downloaded);
-            if (av || dn)
-                addButton(BODY_X, HOME_BAND_Y, BODY_W, 36, "", BTN_UPD_NOTICE,
-                          BTN_V_GHOST);
-        }
-        {
-            /* The stitch card is taller, so the history list can show one row
-             * fewer while it is up; keep a scrolled list on its last full page
-             * when the layout changes under it. */
-            const int maxScroll = std::max(0, (int)g_hist.size() - homeHistVisible());
-            if (g_hist_scroll > maxScroll) g_hist_scroll = maxScroll;
-            if (g_hist_scroll < 0) g_hist_scroll = 0;
-        }
+        if (homeHasNotice())
+            addButton(BODY_X, HOME_BAND_Y, BODY_W, HOME_BAND_H, "", BTN_UPD_NOTICE,
+                      BTN_V_GHOST);
+        refreshLocalAddress();
+        scrollDeviceList(0);
         if (homeSessionCard()) {
             /* A sender session never leaves 主页: the hero card is the whole
              * session UI. A failed attempt keeps the card for its 重试 / 日志 /
@@ -6593,105 +6625,80 @@ static void buildButtons()
                           BTN_HOME_SENDER_STOP, BTN_V_DANGER);
             }
         } else {
-            addButton(HOME_CARD_X(0), HOME_CARD_Y, HOME_CARD_W, homeCardH(), "",
-                      BTN_HOME_CONNECT, BTN_V_GHOST);
+            addButton(HOME_CONNECT_X, HOME_CONNECT_Y, HOME_CONNECT_W, HOME_CONNECT_H,
+                      "搜索设备", BTN_HOME_CONNECT, BTN_V_PRIMARY, GLYPH_SEARCH);
+            addButton(HOME_CONNECT_X + HOME_CONNECT_W + 12, HOME_CONNECT_Y,
+                      HOME_CONNECT_W, HOME_CONNECT_H, "手动输入 IP", BTN_FOUND_MANUAL,
+                      BTN_V_SECONDARY, GLYPH_NONE, g_font);
         }
 
-        /* 接收状态栏：右侧动作按钮必须先注册。命中测试是 first-match-wins，
-         * 而整条详情热区覆盖动作按钮；绘制顺序则让动作按钮盖在上面，所以
-         * “先动作、后详情”是唯一同时满足视觉与点击的顺序。 */
-        {
-            const RecvView rv = recvView();
-            const RecvAction act = recvActionFor(rv);
-            const int actId = recvActionButton(rv);
-            if (actId != BTN_NONE)
-                addButton(RECV_BAR_ACT_X, homeRecvBarActY(), RECV_BAR_ACT_W,
-                          RECV_BAR_ACT_H, recvActionLabel(rv),
-                          actId, (act == RA_STOP) ? BTN_V_DANGER
-                                                  : BTN_V_SECONDARY);
-            if (rv.state != RSV_OFF)
-                addButton(BODY_X, homeRecvBarY(), BODY_W, RECV_BAR_H, "",
-                          BTN_HOME_RECV_DETAIL, BTN_V_GHOST);
+        /* 操作、复制和详情的点击区域互不重叠，展开时不移动停止按钮。 */
+        const RecvView rv = recvView();
+        const int actId = recvActionButton(rv);
+        const int y = homeRecvBarActY();
+        if (actId != BTN_NONE)
+            addButton(RECV_BAR_ACT_X, y, RECV_BAR_ACT_W, RECV_BAR_ACT_H,
+                      recvActionLabel(rv), actId, BTN_V_SECONDARY, GLYPH_NONE, g_fontS);
+        addButton(RECV_COPY_X, y, 68, RECV_BAR_ACT_H,
+                  g_copy_until ? (g_copy_ok ? "已复制" : "复制失败") : "复制 IP",
+                  BTN_RECV_COPY_IP, BTN_V_SECONDARY, GLYPH_NONE, g_fontS, !g_local_ip.empty());
+        addButton(RECV_DETAIL_X, y, 80, RECV_BAR_ACT_H,
+                  g_recv_details_open ? "收起" : "详情", BTN_HOME_RECV_DETAIL,
+                  BTN_V_SECONDARY, g_recv_details_open ? GLYPH_CHEVRON_UP : GLYPH_CHEVRON, g_fontS);
+        if (g_recv_details_open) {
+            if (actId != BTN_HOME_RECV_SETTINGS)
+                addButton(RECV_SETTINGS_X, RECV_INFO_Y + 10, 104, 30, "接收与安全",
+                          BTN_HOME_RECV_SETTINGS, BTN_V_SECONDARY, GLYPH_NONE, g_fontS);
+            addButton(RECV_LOG_X, RECV_INFO_Y + 10, 92, 30,
+                      g_log_open ? "关闭日志" : "查看日志", BTN_RECV_LOG, BTN_V_SECONDARY, GLYPH_NONE, g_fontS);
         }
-        /* connection history rows */
-        for (int i = 0; i < homeHistVisible(); i++) {
+        for (int i = 0; i < homeHistVisible(); ++i) {
             const int idx = i + g_hist_scroll;
             if (idx >= (int)g_hist.size()) break;
-            const HistEntry &e = g_hist[idx];
-            SDL_Rect row = rcHistRow(i);
-            /* The name-following folder control must precede the row body:
-             * hit testing is first-match-wins and the body covers this area. */
-            std::string shownName;
-            SDL_Rect folder;
-            histNameLayout(e, row, shownName, folder);
-            addButton(folder.x, folder.y, folder.w, folder.h, "",
-                      BTN_HIST_BASE + idx * 10 + 5, BTN_V_GHOST);
-            /* body click area stops short of the trailing buttons */
-            addButton(row.x, row.y, HIST_BTN_X - 8 - row.x, row.h, "",
-                      BTN_HIST_BASE + idx * 10, BTN_V_GHOST);
-            SDL_Rect b1 = rcHistBtn(i, 0);
-            SDL_Rect b2 = rcHistBtn(i, 1);
-            SDL_Rect b3 = rcHistBtn(i, 2);
-            SDL_Rect b4 = rcHistBtn(i, 3);
-            addButton(b1.x, b1.y, b1.w, b1.h, "投屏", BTN_HIST_BASE + idx * 10 + 1,
-                      BTN_V_SECONDARY);
-            addButton(b2.x, b2.y, b2.w, b2.h, "扩展", BTN_HIST_BASE + idx * 10 + 2,
-                      BTN_V_SECONDARY);
-            addButton(b3.x, b3.y, b3.w, b3.h, "拼接", BTN_HIST_BASE + idx * 10 + 3,
-                      BTN_V_SECONDARY);
-            addButton(b4.x, b4.y, b4.w, b4.h, "删除", BTN_HIST_BASE + idx * 10 + 4,
-                      BTN_V_LINK);
+            const int id = BTN_HIST_BASE + idx * 10;
+            const SDL_Rect row = rcHistRow(i);
+            const int by = row.y + (row.h - MODE_BTN_H) / 2;
+            addButton(row.x, row.y, HIST_BTN_X - 8 - row.x, row.h, "", id, BTN_V_GHOST);
+            addModeButtons(row, HIST_BTN_X, id);
+            addButton(HIST_DEL_X, by, 40, MODE_BTN_H, "", id + 4, BTN_V_LINK, GLYPH_TRASH);
         }
         if (!g_hist.empty())
-            addButton(BODY_R - 88, homeHistCardY() + 12, 88, 28, "清空",
-                      BTN_HIST_CLEAR, BTN_V_LINK);
-        break;
-    }
-
-    case SCR_RECEIVING: {
-        addButton(BODY_X + 16, 326, BODY_W - 32, 36, "",
-                  BTN_RECV_DETAILS, BTN_V_GHOST);
-        addButton(cx - 178, 518, 170, 48, "停止接收", BTN_RECV_STOP, BTN_V_DANGER);
-        addButton(cx + 8,   518, 170, 48, "日志",     BTN_RECV_LOG,  BTN_V_SECONDARY);
+            addButton(BODY_R - 96, homeHistCardY() + 8, 84, 30, "清空记录",
+                      BTN_HIST_CLEAR, BTN_V_LINK, GLYPH_NONE, g_fontS);
+        addPager((int)g_hist.size(), g_hist_scroll, homeHistVisible());
         break;
     }
 
     case SCR_SEARCHING:
-        addButton(cx - 90, 480, 180, 48, "取 消", BTN_SEARCH_CANCEL, BTN_V_SECONDARY);
-        break;
-
-    case SCR_FOUND: {
-        size_t n;
-        {
-            std::lock_guard<std::mutex> lk(g_dev_mtx);
-            n = g_devices.size();
-        }
-        for (size_t i = 0; i < n && i < 6; i++) {
-            const int y = FOUND_ROW_Y0 + (int)i * FOUND_ROW_PITCH;
-            addButton(DEV_BTN_X(0), y + 8, DEV_BTN_W, 36, "投屏",
-                      BTN_DEV_BASE + (int)i * 10 + 1, BTN_V_SECONDARY);
-            addButton(DEV_BTN_X(1), y + 8, DEV_BTN_W, 36, "扩展",
-                      BTN_DEV_BASE + (int)i * 10 + 2, BTN_V_SECONDARY);
-            addButton(DEV_BTN_X(2), y + 8, DEV_BTN_W, 36, "拼接",
-                      BTN_DEV_BASE + (int)i * 10 + 3, BTN_V_SECONDARY);
-        }
-        {
-            const int y = foundActionsY((int)n);
-            addButton(cx - 168, y, 160, 44, "重新搜索", BTN_FOUND_RESEARCH, BTN_V_SECONDARY);
-            addButton(cx + 8, y, 160, 44, "手动输入 IPv4", BTN_FOUND_MANUAL, BTN_V_SECONDARY);
+    case SCR_FOUND:
+    case SCR_NOT_FOUND: {
+        /* 从搜索到首个结果出现，返回按钮的 ID 和位置都不变化。 */
+        addButton(BODY_X, TITLE_Y, SEARCH_BACK_W, SEARCH_BUTTON_H, "← 返回主页",
+                  BTN_SEARCH_HOME, BTN_V_SECONDARY, GLYPH_NONE, g_font);
+        if (g_screen == SCR_FOUND) {
+            scrollDeviceList(0);
+            g_painted_found_scroll = g_found_scroll;
+            const int n = (int)g_devices.size();
+            for (int i = 0; i < FOUND_VISIBLE && i + g_found_scroll < n; ++i)
+                addModeButtons(rcFoundRow(i), DEV_BTN_X, BTN_DEV_BASE + i * 10);
+            addPager(n, g_found_scroll, FOUND_VISIBLE);
+            addButton(BODY_R - 248, TITLE_Y, 112, SEARCH_BUTTON_H, "重新搜索", BTN_FOUND_RESEARCH,
+                      BTN_V_PRIMARY, GLYPH_SEARCH, g_fontS);
+            addButton(BODY_R - 124, TITLE_Y, 124, SEARCH_BUTTON_H, "手动输入 IP", BTN_FOUND_MANUAL,
+                      BTN_V_SECONDARY, GLYPH_NONE, g_fontS);
+        } else if (g_screen == SCR_NOT_FOUND) {
+            addButton(cx - 166, 444, 160, 44, "继续搜索", BTN_NF_CONTINUE, BTN_V_PRIMARY);
+            addButton(cx + 6, 444, 160, 44, "手动输入 IP", BTN_NF_MANUAL, BTN_V_SECONDARY);
         }
         break;
     }
 
-    case SCR_NOT_FOUND:
-        addButton(cx - 280, 484, 180, 52, "继续搜索",   BTN_NF_CONTINUE, BTN_V_PRIMARY);
-        addButton(cx - 90,  484, 180, 52, "手动输入 ip", BTN_NF_MANUAL,   BTN_V_SECONDARY);
-        addButton(cx + 100, 484, 180, 52, "退 出",      BTN_NF_QUIT,     BTN_V_SECONDARY);
-        break;
-
     case SCR_MANUAL_IP:
-        addButton(cx - 168, 440, 160, 48, "连 接", BTN_MANUAL_CONNECT, BTN_V_PRIMARY);
-        addButton(cx + 8,   440, 160, 48, "返 回", BTN_MANUAL_BACK,    BTN_V_SECONDARY);
+        addButton(MANUAL_PASTE_X, MANUAL_BOX_Y + 10, 68, 36, "粘贴", BTN_MANUAL_PASTE,
+                  BTN_V_SECONDARY, GLYPH_NONE, g_fontS);
+        addButton(MANUAL_BOX_X, 412, 124, 44, "返回", BTN_MANUAL_BACK, BTN_V_SECONDARY);
+        addButton(MANUAL_BOX_X + 136, 412, MANUAL_BOX_W - 136, 44, "下一步",
+                  BTN_MANUAL_CONNECT, BTN_V_PRIMARY);
         break;
 
     case SCR_FILES: {
@@ -6700,17 +6707,21 @@ static void buildButtons()
     }
 
     case SCR_SETTINGS: {
-        static const char *kTab[3] = {"常规", "画质与编码", "接收与安全"};
-        for (int i = 0; i < 3; i++)
-            addChoice(SET_TAB_X(i), SET_TAB_Y, SET_TAB_W, SET_TAB_H,
-                      kTab[i], BTN_SET_TAB_BASE + i, g_set_tab == i);
-
-        if (g_set_tab == 1) {
+        for (int i = 0; i < kSettingsCount; ++i) {
+            const auto row = settingsMenuRow(i);
+            addButton(row.x, row.y, row.w, row.h, "", kSettingsSections[i].id, BTN_V_GHOST);
+        }
+        addButton(BODY_X, SET_ACT_Y, 148, SET_ACT_H, "恢复全部默认", BTN_SET_RESET, BTN_V_SECONDARY);
+        for (const auto &pref : kPreferences) {
+            if (pref.category != g_settings_category) continue;
+            const auto r = pref.rect();
+            addButton(r.x, r.y, r.w, r.h, "", pref.id, BTN_V_GHOST, GLYPH_NONE, nullptr, pref.enabled());
+        }
+        if (g_settings_category == SettingsCategory::Quality) {
             const char *codecLabels[] = {"自动", "H.264", "H.265", "AV1"};
             const char *codecIds[]    = {"auto", "h264", "h265", "av1"};
             for (int i = 0; i < 4; i++) {
-                const int col = i % 3, row = i / 3;
-                addChoice(SET_LC_X + col * 101, SET_GRID_Y0 + row * 36, 93, 32,
+                addChoice(SET_CODEC_X(i), SET_GRID_Y0, SET_CODEC_W, 34,
                           codecLabels[i], BTN_SET_CODEC_BASE + i,
                           g_cfg_edit.codec == codecIds[i]);
             }
@@ -6720,10 +6731,10 @@ static void buildButtons()
                       BTN_SET_QUALITY_HELP, BTN_V_GHOST);
             addButton(SET_MINUS_X, SET_ROW_Y(0), SET_STEP_W, 32, "−",
                       BTN_SET_QUALITY_DEC, BTN_V_SECONDARY, GLYPH_NONE, nullptr,
-                      g_cfg_edit.quality > 0);
+                      g_cfg_edit.bitrate_kbps == 0 && g_cfg_edit.quality > 0);
             addButton(SET_PLUS_X, SET_ROW_Y(0), SET_STEP_W, 32, "+",
                       BTN_SET_QUALITY_INC, BTN_V_SECONDARY, GLYPH_NONE, nullptr,
-                      g_cfg_edit.quality < 51);
+                      g_cfg_edit.bitrate_kbps == 0 && g_cfg_edit.quality < 51);
             addButton(SET_MINUS_X, SET_ROW_Y(1), SET_STEP_W, 32, "−",
                       BTN_SET_FPS_DEC, BTN_V_SECONDARY, GLYPH_NONE, nullptr,
                       g_cfg_edit.fps_limit > 1);
@@ -6739,87 +6750,73 @@ static void buildButtons()
             const int scaleVals[] = {100, 75, 50};
             const char *scaleLabels[] = {"100%", "75%", "50%"};
             for (int i = 0; i < 3; i++)
-                addChoice(SET_ROW_R - 240 + i * 80, SET_ROW_Y(3), 80, 32,
+                addChoice(SET_LIST_R - 232 + i * 80, SET_STREAM_Y(1), 72, 32,
                           scaleLabels[i], BTN_SET_SCALE_BASE + i,
                           g_cfg_edit.scale_percent == scaleVals[i]);
             const char *chromaIds[] = {"420", "444"};
             const char *chromaLabels[] = {"4:2:0", "4:4:4"};
             for (int i = 0; i < 2; i++)
-                addChoice(SET_ROW_R - 160 + i * 80, SET_ROW_Y(4), 80, 32,
+                addChoice(SET_LIST_R - 152 + i * 80, SET_STREAM_Y(2), 72, 32,
                           chromaLabels[i], BTN_SET_CHROMA_BASE + i,
                           g_cfg_edit.chroma == chromaIds[i]);
-            addButton(SET_RC_X, SET_TOGGLE_Y0, SET_COL_W - SET_PAD * 2, 32, "",
+            addButton(SET_LIST_X, SET_TOGGLE_Y0, SET_LIST_W, SET_PREF_H, "",
                       BTN_SET_HW, BTN_V_GHOST);
-        } else if (g_set_tab == 0) {
-            const int startup[6] = {BTN_SET_AUTORECV, BTN_SET_AUTOSTART,
-                                    BTN_SET_FILEDROP_ACCEPT,
-                                    BTN_SET_FILEDROP_SEND,
-                                    BTN_SET_FILEXFER_ACCEPT,
-                                    BTN_SET_FILEXFER_DETACH};
-            for (int i = 0; i < 6; i++)
-                addButton(SET_LC_X, SET_TOGGLE_Y0 + i * 40, SET_LC_W, 32, "",
-                          startup[i], BTN_V_GHOST);
-            const int diagnostics[3] = {BTN_SET_CONSOLE, BTN_SET_LOGWIN,
-                                        BTN_SET_AUTOCHECK};
-            for (int i = 0; i < 3; i++)
-                addButton(SET_RC_X, SET_TOGGLE_Y0 + i * 40, SET_COL_W - SET_PAD * 2,
-                          32, "", diagnostics[i], BTN_V_GHOST);
-            {
-                const bool canDl = updateDownloadSupported();
-                UpdateInfo ui = updateGetInfo();
-                const int y = SET_UPD_Y + 44;
-                if (ui.state == UpdateState::Available && !ui.stale &&
-                    ui.installable)
-                    addButton(442, y, 126, 32,
-                              updateIsIgnored(ui) ? "取消忽略" : "忽略此版本",
-                              BTN_SET_UPD_IGNORE, BTN_V_SECONDARY);
-                if (ui.state == UpdateState::Failed ||
-                    (ui.state == UpdateState::Available && canDl &&
-                     ui.installable && !ui.stale))
-                    addButton(576, y, 126, 32, "打开下载页", BTN_SET_UPD_PAGE,
-                              BTN_V_SECONDARY);
-                if (ui.state == UpdateState::Available &&
-                    (ui.stale || !ui.installable))
-                    addButton(576, y, 126, 32, "重试", BTN_SET_UPD_CHECK,
-                              BTN_V_SECONDARY);
-                const char *lbl = "检查更新";
-                int id = BTN_SET_UPD_CHECK;
-                if (ui.state == UpdateState::Available) {
-                    if (canDl && ui.installable) {
-                        lbl = "下载更新"; id = BTN_SET_UPD_DL;
-                    } else {
-                        lbl = "打开下载页"; id = BTN_SET_UPD_PAGE;
-                    }
-                } else if (ui.state == UpdateState::Downloading) {
-                    lbl = "取消下载"; id = BTN_SET_UPD_CANCEL;
-                } else if (ui.state == UpdateState::Downloaded) {
-                    lbl = "立即安装"; id = BTN_SET_UPD_INSTALL;
-                } else if (ui.state == UpdateState::Failed) {
-                    lbl = "重试";
-                    id = (ui.is_download && !ui.remote_tag.empty()) ? BTN_SET_UPD_DL
-                                                                   : BTN_SET_UPD_CHECK;
+        } else if (g_settings_category == SettingsCategory::Updates) {
+            const bool canDl = updateDownloadSupported();
+            const UpdateInfo &ui = g_frame_update;
+            const int y = SET_UPD_BTN_Y;
+            if (ui.state == UpdateState::Available && !ui.stale &&
+                ui.installable)
+                addButton(SET_UPD_X(0), y, 126, 32,
+                          updateIsIgnored(ui) ? "取消忽略" : "忽略此版本",
+                          BTN_SET_UPD_IGNORE, BTN_V_SECONDARY);
+            if (ui.state == UpdateState::Failed ||
+                (ui.state == UpdateState::Available && canDl &&
+                 ui.installable && !ui.stale))
+                addButton(SET_UPD_X(1), y, 126, 32, "打开下载页", BTN_SET_UPD_PAGE,
+                          BTN_V_SECONDARY);
+            if (ui.state == UpdateState::Available &&
+                (ui.stale || !ui.installable))
+                addButton(SET_UPD_X(1), y, 126, 32, "重试", BTN_SET_UPD_CHECK,
+                          BTN_V_SECONDARY);
+            const char *lbl = "检查更新";
+            int id = BTN_SET_UPD_CHECK;
+            if (ui.state == UpdateState::Available) {
+                if (canDl && ui.installable) {
+                    lbl = "下载更新"; id = BTN_SET_UPD_DL;
+                } else {
+                    lbl = "打开下载页"; id = BTN_SET_UPD_PAGE;
                 }
-                addButton(710, y, 126, 32, lbl, id, BTN_V_PRIMARY);
+            } else if (ui.state == UpdateState::Downloading) {
+                lbl = "取消下载"; id = BTN_SET_UPD_CANCEL;
+            } else if (ui.state == UpdateState::Downloaded) {
+                lbl = "立即安装"; id = BTN_SET_UPD_INSTALL;
+            } else if (ui.state == UpdateState::Failed) {
+                lbl = "重试";
+                id = (ui.is_download && !ui.remote_tag.empty()) ? BTN_SET_UPD_DL
+                                                               : BTN_SET_UPD_CHECK;
             }
-        } else {
-            addButton(SEC_ROW_X, SEC_TOGGLE_Y(0), SEC_ROW_W, 32, "",
+            const bool checking = ui.state == UpdateState::Checking;
+            addButton(SET_UPD_X(2), y, 126, 32, checking ? "检查中…" : lbl, id,
+                      BTN_V_PRIMARY, GLYPH_NONE, nullptr, !checking);
+        } else if (g_settings_category == SettingsCategory::Security) {
+            addButton(SET_LIST_X, SEC_TOGGLE_Y, SET_LIST_W, SET_PREF_H, "",
                       BTN_SET_ALLOW_RECV, BTN_V_GHOST);
-            addButton(SEC_ROW_X, SEC_TOGGLE_Y(1), SEC_ROW_W, 32, "",
-                      BTN_SET_CLIPBOARD, BTN_V_GHOST);
             for (int i = 0; i < 3; i++)
-                addButton(SEC_ROW_X, SEC_POLICY_Y(i), SEC_ROW_W, 38, "",
+                addButton(SET_LIST_X, SEC_POLICY_Y(i), SET_LIST_W, 38, "",
                           kAuthModeBtn[i], BTN_V_GHOST);
-            addButton(SEC_ROW_X + SEC_ROW_W - 96, SEC_PW_ROW_Y - 8, 96, 28,
+            addButton(SET_LIST_R - 96, SEC_PW_ROW_Y - 8, 96, 28,
                       g_cfg_edit.auth_hash.empty() ? "设置" : "修改",
                       BTN_SET_PW_EDIT, BTN_V_SECONDARY);
         }
 
-        addButton(BODY_X, SET_ACT_Y, 140, SET_ACT_H, "恢复默认", BTN_SET_RESET,
-                  BTN_V_SECONDARY);
-        addButton(cx - 170, SET_ACT_Y, 150, SET_ACT_H, "取消", BTN_SET_CANCEL,
-                  BTN_V_SECONDARY);
-        addButton(cx - 10, SET_ACT_Y, 150, SET_ACT_H, "保存设置", BTN_SET_OK,
-                  BTN_V_PRIMARY);
+        /* 写入成功但热更新失败时，保留重试入口。 */
+        if (settingsDirty() || g_settings_retry) {
+            addButton(BODY_R - 252, SET_ACT_Y, 110, SET_ACT_H, "取消", BTN_SET_CANCEL, BTN_V_SECONDARY);
+            addButton(BODY_R - 130, SET_ACT_Y, 130, SET_ACT_H, "保存设置", BTN_SET_OK, BTN_V_PRIMARY);
+        } else {
+            addButton(BODY_R - 110, SET_ACT_Y, 110, SET_ACT_H, "完成", BTN_SET_CANCEL, BTN_V_SECONDARY);
+        }
         break;
     }
     }
@@ -6982,19 +6979,21 @@ static void drawHomeSessionCard(SDL_Renderer *ren, SDL_Rect card)
     const bool live = (g_send_phase == SP_LIVE);
     const bool reconnect = (stitch && live && g_stitch_reconnecting);
 
-    SDL_Rect tile{card.x + 18, card.y + 16, 34, 34};
+    const int left = card.x + PAD;
+    const int full_w = card.w - PAD * 2;
+    SDL_Rect tile{left, card.y + 18, 46, 46};
     fillRoundRect(ren, tile, 11,
                   failed ? THEME.dangerTint
                          : (live ? (reconnect ? THEME.warningTint
                                               : THEME.successTint)
                                  : THEME.primaryTint));
-    drawGlyph(ren, GLYPH_MONITOR, tile.x + tile.w / 2, tile.y + tile.h / 2, 18,
+    drawGlyph(ren, kModeGlyph[g_child_mode], tile.x + tile.w / 2, tile.y + tile.h / 2, 24,
               failed ? THEME.onDangerTint
                      : (live ? (reconnect ? THEME.onWarningTint
                                           : THEME.onSuccessTint)
                              : THEME.onPrimaryTint));
 
-    const int text_x = card.x + 64;
+    const int text_x = left + 62;
     /* "正在拼接" in green would claim the link is healthy during a reconnect;
      * the warning tone + label match the 控制状态 row and the tile. */
     const std::string phase = failed ? "连接失败"
@@ -7007,33 +7006,30 @@ static void drawHomeSessionCard(SDL_Renderer *ren, SDL_Rect card)
               failed ? THEME.danger
                      : (reconnect ? THEME.warning : sendPhaseColor()),
               g_fontB, ALIGN_LEFT);
-    const std::string sub = sendTargetName() + " · " + sendTargetEndpoint();
-    drawText(ren, fitText(sub, g_fontS, card.x + card.w - 20 - text_x),
-             text_x, card.y + 48, THEME.textDim, g_fontS);
-
+    const std::string addr = sendTargetEndpoint();
+    const std::string name = sendTargetName();
+    const std::string sub = (name == g_last_ip) ? addr :
+        fitText(truncateUtf8(name, 48), g_fontS, title_right - text_x - 202) + "   ·   " + addr;
+    drawTextV(ren, fitText(sub, g_fontS, title_right - 12 - text_x),
+              text_x, card.y + 56, THEME.textDim, g_fontS);
+    drawHairline(ren, left, card.y + 81, full_w, 1, THEME.border);
     if (stitch) {
         SDL_Color hint_color = THEME.textDim;
         const std::string hint = stitchControlHint(hint_color);
-        drawTextV(ren, "方向", card.x + 20,
-                  HOME_STITCH_DIR_Y + ST_DIR_CHIP_H / 2,
-                  THEME.textDim, g_fontS, ALIGN_LEFT);
+        const int dir_y = HOME_STITCH_DIR_Y + ST_DIR_CHIP_H / 2;
+        drawTextV(ren, "对方位置", left, dir_y, THEME.text, g_fontBS);
         if (!live)
             drawTextV(ren, std::string(kStitchSideLabel[stitchSideCurrent()]) +
                                "（连接后可切换）",
-                      HOME_STITCH_CHIP_X(0),
-                      HOME_STITCH_DIR_Y + ST_DIR_CHIP_H / 2,
-                      THEME.textDim, g_fontS, ALIGN_LEFT);
-        drawText(ren, "控制状态", card.x + 20, card.y + 100, THEME.textDim,
-                 g_fontS);
-        drawText(ren, fitText(hint, g_fontS,
-                              card.x + card.w - 20 - (card.x + 84)),
-                 card.x + 84, card.y + 100, hint_color, g_fontS);
+                      HOME_STITCH_CHIP_X(0), dir_y, THEME.textDim, g_fontS);
+        drawTextV(ren, "控制状态", left, card.y + 144, THEME.text, g_fontBS);
+        drawTextV(ren, fitText(hint, g_fontS, full_w - ST_DIR_CAPTION_W),
+                  HOME_STITCH_CHIP_X(0), card.y + 144, hint_color, g_fontS);
         return;
     }
 
-    const int row1_y = card.y + 72;
-    const int row2_y = card.y + 100;
-    const int full_w = card.w - 40;
+    const int row1_y = card.y + 96;
+    const int row2_y = card.y + 134;
     if (live) {
         LiveStats s;
         {
@@ -7043,51 +7039,48 @@ static void drawHomeSessionCard(SDL_Renderer *ren, SDL_Rect card)
         if (s.valid && s.event == "error") {
             drawText(ren, fitText("错误：" + senderErrorText(s.msg), g_font,
                                   full_w),
-                     card.x + 20, row1_y, THEME.danger, g_font);
+                     left, row1_y, THEME.danger, g_font);
         } else if (s.valid && s.event != "start" && s.event != "stop") {
             const std::string l1 = statLine1(s);
             if (!l1.empty())
-                drawText(ren, fitText(l1, g_fontB, full_w), card.x + 20,
+                drawText(ren, fitText(l1, g_fontB, full_w), left,
                          row1_y, THEME.text, g_fontB);
-            /* Leave room for the close-to-tray hint on the right. */
             const std::string l2 = statLine2(s);
             if (!l2.empty())
-                drawText(ren, fitText(l2, g_fontS, full_w - 140), card.x + 20,
+                drawText(ren, fitText(l2, g_fontS, full_w), left,
                          row2_y, THEME.textDim, g_fontS);
         } else {
-            drawText(ren, "等待统计数据…", card.x + 20, row1_y, THEME.textDim,
+            drawText(ren, "等待统计数据…", left, row1_y, THEME.textDim,
                      g_font);
         }
-        if (!(s.valid && s.event == "error"))
-            drawTextV(ren, "关闭窗口不会中断", card.x + card.w - 20,
-                      row2_y + 9, THEME.textDim, g_fontS, ALIGN_RIGHT);
         return;
     }
 
     SDL_Color note_color = THEME.textDim;
     const std::string note = senderSessionHint(note_color);
-    drawText(ren, fitText(note, g_font, full_w), card.x + 20, row1_y,
-             note_color, g_font);
-    if (failed)
-        drawText(ren, "未建立会话 · 可重试，或关闭后重新选择目标",
-                 card.x + 20, row2_y, THEME.textDim, g_fontS);
+    drawTextV(ren, fitText(note, g_font, full_w), left, card.y + 124, note_color, g_font);
 }
 
 /* ── authorization and settings modals ──────────────────────────────────────
  * Only topModal() is painted here, matching buildButtons() and onButton(). */
 static void drawAuthDialogs(SDL_Renderer *ren)
 {
-    if (topModal() == MODAL_DISCARD) {
-        fillRoundRect(ren, SDL_Rect{0, 0, WIN_W, WIN_H}, 0, withAlpha(BLACK, 0x66));
-        const SDL_Rect card{AUTH_DLG_X, AUTH_DLG_Y, AUTH_DLG_W, AUTH_DLG_H};
+    if (topModal() == MODAL_HISTORY || topModal() == MODAL_DISCARD) {
+        fillRoundRect(ren, {0, 0, WIN_W, WIN_H}, 0, withAlpha(BLACK, 0x66));
+        const SDL_Rect card{AUTH_DLG_X, CONFIRM_Y, AUTH_DLG_W, CONFIRM_H};
         drawCard(ren, card, CARD_R);
-        const int x = AUTH_DLG_X + 24;
-        drawText(ren, "放弃未保存修改？", x, AUTH_DLG_Y + 22,
-                 THEME.text, g_fontB);
-        drawText(ren, "当前设置尚未保存，离开后这些修改将丢失。", x,
-                 AUTH_DLG_Y + 72, THEME.textDim, g_fontS);
-        drawText(ren, "选择继续编辑，或明确放弃本次修改。", x,
-                 AUTH_DLG_Y + 102, THEME.textDim, g_fontS);
+        const int x = card.x + PAD;
+        if (topModal() == MODAL_DISCARD) {
+            drawTextV(ren, "放弃未保存的修改？", x, card.y + 56, THEME.text, g_fontB);
+        } else {
+            const bool all = g_pending_remove.ip.empty();
+            const std::string title = all ? "清空全部 " + std::to_string(g_hist.size()) + " 条连接记录？" : "移除连接记录？";
+            drawTextV(ren, title, x, card.y + 38, THEME.text, g_fontB);
+            const std::string label = all ? "不会断开会话或删除文件" :
+                g_pending_remove.ip + ":" + std::to_string(g_pending_remove.port) +
+                (g_pending_remove.name == g_pending_remove.ip ? "" : "    " + g_pending_remove.name);
+            drawTextV(ren, fitText(label, g_font, card.w - 2 * PAD), x, card.y + 78, THEME.textDim, g_font);
+        }
         return;
     }
     if (topModal() == MODAL_AUTH) {
@@ -7124,7 +7117,7 @@ static void drawAuthDialogs(SDL_Renderer *ren)
         drawCard(ren, card, CARD_R);
         const int x = PW_DLG_X + 24;
         drawText(ren, "对方要求连接密码", x, PW_DLG_Y + 22, THEME.text, g_fontB);
-        drawText(ren, "请输入接收端设置的 4–8 个字符连接密码（字母不区分大小写）", x, PW_DLG_Y + 54,
+        drawText(ren, "4–8 个字符，字母不区分大小写", x, PW_DLG_Y + 54,
                  THEME.textDim, g_fontS);
 
         const SDL_Rect field{PW_FIELD_X, PW_FIELD_Y, PW_FIELD_W, PW_FIELD_H};
@@ -7142,8 +7135,6 @@ static void drawAuthDialogs(SDL_Renderer *ren)
         fillRoundRect(ren, SDL_Rect{caretX, field.y + 10, 1, field.h - 20}, 0,
                       THEME.border);
 
-        drawText(ren, "支持 Ctrl+V 粘贴", x, PW_SHOW_Y + 2, THEME.textDim,
-                 g_fontS);
         if (!g_pw_ask.error.empty())
             drawText(ren, g_pw_ask.error, x, PW_SHOW_Y + 26, THEME.danger,
                      g_fontS);
@@ -7157,7 +7148,7 @@ static void drawAuthDialogs(SDL_Renderer *ren)
         const bool changing = !g_cfg_edit.auth_hash.empty();
         drawText(ren, changing ? "修改连接密码" : "设置连接密码", x,
                  SETPW_DLG_Y + 18, THEME.text, g_fontB);
-        drawText(ren, "4–8 个字符，字母不区分大小写；仅用于连接准入，不加密画面", x,
+        drawText(ren, "4–8 个字符，字母不区分大小写", x,
                  SETPW_DLG_Y + 52, THEME.textDim, g_fontS);
 
         auto pwField = [&](const std::string &val, int y) {
@@ -7174,9 +7165,7 @@ static void drawAuthDialogs(SDL_Renderer *ren)
         pwField(g_set_pw.a, SETPW_A_Y);
 
         drawTextV(ren, g_set_pw.show ? "隐藏密码" : "显示密码", SETPW_SHOW_X,
-                  SETPW_SHOW_Y + 8, THEME.primary, g_fontS, ALIGN_LEFT);
-        drawText(ren, "支持 Ctrl+V 粘贴", x, SETPW_SHOW_Y,
-                 THEME.textDim, g_fontS);
+                  SETPW_SHOW_Y + 8, THEME.accent, g_fontS, ALIGN_LEFT);
         if (!g_set_pw.err.empty())
             drawText(ren, fitText(g_set_pw.err, g_fontS, SETPW_FIELD_W), x,
                      SETPW_SHOW_Y + 24, THEME.danger, g_fontS);
@@ -7185,28 +7174,34 @@ static void drawAuthDialogs(SDL_Renderer *ren)
 
 /* ── screen rendering ────────────────────────────────────────────────────── */
 /* ── chrome ──────────────────────────────────────────────────────────────── */
+static void drawSidebar()
+{
+    fillRoundRect(g_ren, {0, HEADER_H, NAV_W, WIN_H - HEADER_H}, 0, THEME.surface);
+    drawHairline(g_ren, NAV_W - 1, HEADER_H, 1, WIN_H - HEADER_H, THEME.border);
+    drawTextV(g_ren, fitText("v" MIVARA_VERSION, g_fontS, NAV_ITEM_W), NAV_W / 2,
+              WIN_H - 30, THEME.textDim, g_fontS, ALIGN_CENTER);
+}
+
 static void drawHeader()
 {
     fillRoundRect(g_ren, SDL_Rect{0, 0, WIN_W, HEADER_H}, 0, THEME.surface);
     drawHairline(g_ren, 0, HEADER_H - 1, WIN_W, 1, THEME.border);
-    drawGlyph(g_ren, GLYPH_LOGO, HDR_GLYPH_CX, HEADER_H / 2, 24, THEME.primary);
-    drawTextV(g_ren, "Mivara 幻屏", HDR_WORD_X, HEADER_H / 2, THEME.text,
-              g_fontB, ALIGN_LEFT);
-    /* Version next to the wordmark — the native title's "Mivara vX.Y.Z" that
-     * used to live in the removed caption. */
-    {
-        int ww = 0, wh = 0;
-        if (TTF_SizeUTF8(g_fontB, "Mivara 幻屏", &ww, &wh) == 0) {
-            drawTextV(g_ren, "v" MIVARA_VERSION,
-                      HDR_WORD_X + uiCoord(ww) + 8, HEADER_H / 2 + 2,
-                      THEME.textDim, g_fontS, ALIGN_LEFT);
-        }
+    /* 复用应用自带的原版图标；纹理与字形一样，随渲染器释放。 */
+    long long key;
+    SDL_Texture *brand = maskCacheGet(g_ren, MK_BRAND, 0, 0, key);
+    if (!brand) brand = maskCachePut(g_ren, key, mivaraCreateIconSurface(), true);
+    if (brand) {
+        const SDL_Rect dst{PAD, (HEADER_H - 32) / 2, 32, 32};
+        SDL_RenderCopy(g_ren, brand, nullptr, &dst);
+    } else {
+        drawGlyph(g_ren, GLYPH_LOGO, PAD + 16, HEADER_H / 2, 28, THEME.accent);
     }
+    drawTextV(g_ren, "Mivara 幻屏", HDR_WORD_X, HEADER_H / 2, THEME.text, g_fontBS);
     /* update button — ghost hit area, painted here because its fill encodes the
      * update state: tinted while a release waits, green once it is on disk,
      * with a progress bar under the glyph while it downloads. */
     {
-        UpdateInfo ui = updateGetInfo();
+        const UpdateInfo &ui = g_frame_update;
         if (updateBadgeVisible(ui)) {
             const SDL_Rect r{UPD_BTN_X, UPD_BTN_Y, UPD_BTN_W, UPD_BTN_H};
             const int rad = THEME.radius - 4;
@@ -7230,8 +7225,7 @@ static void drawHeader()
         }
     }
     /* appearance switcher: a track with three choice cells on top of it */
-    drawRoundRect(g_ren, SDL_Rect{SEG_X, SEG_Y, SEG_W, SEG_H}, THEME.radius,
-                  THEME.surfaceAlt, THEME.border);
+    fillRoundRect(g_ren, {SEG_X, SEG_Y, SEG_W, SEG_H}, THEME.radius, THEME.surfaceAlt);
 #ifdef _WIN32
     /* custom caption buttons — ghost hit areas painted here so the close
      * button can use the danger tone on hover like a native caption */
@@ -7256,20 +7250,13 @@ static void drawHeader()
 #endif
 }
 
-static void drawNav()
-{
-    fillRoundRect(g_ren, SDL_Rect{0, HEADER_H, NAV_W, WIN_H - HEADER_H}, 0,
-                  THEME.surface);
-    drawHairline(g_ren, NAV_W - 1, HEADER_H, 1, WIN_H - HEADER_H, THEME.border);
-}
-
 /* ── file page drawing ───────────────────────────────────────────────────── */
 static SDL_Color fileStateColor()
 {
     if (g_file_state == FT_CLIENT_READY) return THEME.success;
     if (g_file_state == FT_CLIENT_ERROR) return THEME.danger;
     if (g_file_state == FT_CLIENT_DISCONNECTED) return THEME.textDim;
-    return THEME.primary;
+    return THEME.accent;
 }
 
 static SDL_Color fileTaskColor(const FileTask &t)
@@ -7277,7 +7264,7 @@ static SDL_Color fileTaskColor(const FileTask &t)
     switch (t.state) {
     case FTS_DONE:      return THEME.success;
     case FTS_FAILED:    return THEME.danger;
-    case FTS_ACTIVE:    return THEME.primary;
+    case FTS_ACTIVE:    return THEME.accent;
     case FTS_CANCELLED: return THEME.textDim;
     default:            return g_file_queue_paused ? THEME.warning
                                                    : THEME.textDim;
@@ -7290,7 +7277,7 @@ static void fileDrawCheck(SDL_Renderer *ren, const SDL_Rect &r, bool on,
     drawRoundRect(ren, r, 4, on ? THEME.primary : THEME.surface,
                   on ? (hot ? THEME.primaryHover : THEME.primary)
                      : (hot ? THEME.primary : THEME.border));
-    if (on) drawTextIn(ren, "✓", r, THEME.onPrimary, g_fontS, ALIGN_CENTER);
+    if (on) drawGlyph(ren, GLYPH_CHECK, r.x + r.w / 2, r.y + r.h / 2, 14, THEME.onPrimary);
 }
 
 static int fileDrawChip(SDL_Renderer *ren, int x, int y, const char *text,
@@ -7308,8 +7295,7 @@ struct FileCols {
 static FileCols fileCols(const SDL_Rect &p)
 {
     FileCols c{};
-    /* Attached panes are ~342 px wide: a full date and 文件夹 would ellipsize
-     * and squeeze the name column, so compact panes use MM/DD HH:MM + 目录. */
+    /* 仅在窄栏时压缩日期和类型，主窗口和分离窗口都按实际列宽计算。 */
     const bool compact = p.w < 380;
     /* Measured at 14 px: "MM/DD HH:MM" ~77 px, "YYYY/MM/DD HH:MM" ~115 px;
      * at a 125% display the font is rasterised at 18 px (105/157 px) while the
@@ -7317,9 +7303,9 @@ static FileCols fileCols(const SDL_Rect &p)
      * every quarter-step scale up to 300% (see the review measurements). */
     const int date_w = compact ? 88 : 130;
     const int type_w = compact ? 38 : 50;
-    const int size_w = 54, pad = 8;
-    c.name_x = p.x + 44;
-    c.name_w = p.w - 44 - date_w - type_w - size_w - pad;
+    const int size_w = 62, pad = 10;
+    c.name_x = p.x + 50;
+    c.name_w = p.w - 50 - date_w - type_w - size_w - pad;
     if (c.name_w < 40) c.name_w = 40;
     c.date_x = c.name_x + c.name_w;
     c.date_w = date_w;
@@ -7332,7 +7318,7 @@ static FileCols fileCols(const SDL_Rect &p)
 
 struct FileTaskCols {
     int name_x, name_w, status_x, status_w, size_x, size_w;
-    int from_x, from_w, to_x, to_w, ops_x, ops_w;
+    int from_x, from_w, to_x, to_w;
 };
 static FileTaskCols fileTaskCols(const SDL_Rect &cols)
 {
@@ -7344,12 +7330,10 @@ static FileTaskCols fileTaskCols(const SDL_Rect &cols)
     c.status_w = w * 14 / 100;
     c.size_x = c.status_x + c.status_w;
     c.size_w = w * 9 / 100;
-    c.from_x = c.size_x + c.size_w;
+    c.from_x = c.size_x + c.size_w + 12;
     c.from_w = w * 20 / 100;
     c.to_x = c.from_x + c.from_w;
     c.to_w = w * 20 / 100;
-    c.ops_x = c.to_x + c.to_w;
-    c.ops_w = cols.x + cols.w - c.ops_x;
     return c;
 }
 
@@ -7440,7 +7424,7 @@ static void fileDrawListing(SDL_Renderer *ren, const FileLayout &L, int side,
                       hot == check_id || press == check_id);
         if (e.directory) {
             drawGlyph(ren, GLYPH_FOLDER, row.x + 32, row.y + row.h / 2, 14,
-                      THEME.primary);
+                      THEME.accent);
         } else {
             drawRoundRect(ren, SDL_Rect{row.x + 26, row.y + 7, 12, 16}, 2,
                           THEME.surfaceAlt, THEME.border);
@@ -7493,9 +7477,7 @@ static void fileDrawListing(SDL_Renderer *ren, const FileLayout &L, int side,
                  L.foot[side].x, L.foot[side].y, THEME.textDim, g_fontS);
 }
 
-/* Device names are identity, so drop to the 15 px bold face when the 22 px one
- * cannot fit the whole hostname. Truncating "DESKTOP-…" hides exactly the part
- * that identifies the machine. */
+/* 设备名太长时先换用较小的粗体，尽量保留能区分机器的名称后缀。 */
 static TTF_Font *fileDeviceFont(const std::string &text, int maxW)
 {
     int w = 0, h = 0;
@@ -7506,64 +7488,58 @@ static TTF_Font *fileDeviceFont(const std::string &text, int maxW)
 static void fileDrawDeviceRow(SDL_Renderer *ren, const FileLayout &L)
 {
     const int cy = L.dev.y + L.dev.h / 2;
-    const int local_max = L.panes[0].w - 80 - 8 - 36 - 12;
-    const std::string local_raw =
-        g_file_local_name.empty() ? "本机" : g_file_local_name;
-    TTF_Font *local_font = fileDeviceFont(local_raw, local_max);
-    const std::string local = fitText(local_raw, local_font, local_max);
-    int lw = 0, lh = 0;
-    TTF_SizeUTF8(local_font, local.c_str(), &lw, &lh);
-    drawTextV(ren, local, L.dev.x, cy, THEME.text, local_font, ALIGN_LEFT);
-    fileDrawChip(ren, L.dev.x + uiCoord(lw) + 8, L.dev.y + 7, "本机",
-                 THEME.surfaceAlt, THEME.textDim);
-
-    const int selected = fileSelectedCount();
-    const int count_w = selected ? 56 : 0;
-    const int remote_max = std::max(
-        60, L.dev.x + L.dev.w -
-                (L.send[1].x + 80 + 8 + count_w + (count_w ? 8 : 0) + 36 + 8));
-    const std::string remote_raw =
-        g_file_remote_name.empty()
-            ? (g_file_name.empty() ? "对端" : g_file_name)
-            : g_file_remote_name;
-    TTF_Font *remote_font = fileDeviceFont(remote_raw, remote_max);
-    const std::string remote = fitText(remote_raw, remote_font, remote_max);
-    int rw = 0, rh = 0;
-    TTF_SizeUTF8(remote_font, remote.c_str(), &rw, &rh);
-    const int name_x = L.dev.x + L.dev.w - uiCoord(rw);
-    const int chip_x = name_x - 8 - 36;
-    fileDrawChip(ren, chip_x, L.dev.y + 7, "远程", THEME.successTint,
-                 THEME.onSuccessTint);
-    drawTextV(ren, remote, name_x, cy, THEME.text, remote_font, ALIGN_LEFT);
-    if (selected) {
-        const std::string count = "已选 " + std::to_string(selected);
-        drawTextV(ren, count, chip_x - 10, cy, THEME.primary, g_fontS,
-                  ALIGN_RIGHT);
+    /* 两侧的选择互相独立；已选数量紧跟对应设备，不把本机数量标到对端。 */
+    for (int side = 0; side < 2; ++side) {
+        const bool remote = side != 0;
+        const int selected = fileSideSelectedFiles(remote);
+        const int countW = selected ? 84 : 0;
+        const std::string name = remote ? (!g_file_remote_name.empty() ? g_file_remote_name : g_file_name)
+                                        : g_file_local_name;
+        const auto &pane = L.panes[side];
+        const int room = pane.w - L.send[side].w - 12 - 44 - countW;
+        TTF_Font *font = fileDeviceFont(name, room);
+        const std::string shown = fitText(name, font, room);
+        int width = 0, height = 0;
+        if (!shown.empty()) TTF_SizeUTF8(font, shown.c_str(), &width, &height);
+        const int chipX = remote ? pane.x + pane.w - 36 : pane.x;
+        fileDrawChip(ren, chipX, cy - 9, remote ? "远程" : "本机",
+                     remote ? THEME.successTint : THEME.primaryTint,
+                     remote ? THEME.onSuccessTint : THEME.onPrimaryTint);
+        const int x = remote ? chipX - 8 : chipX + 44;
+        drawTextV(ren, shown, x, cy, THEME.text, font, remote ? ALIGN_RIGHT : ALIGN_LEFT);
+        if (selected) {
+            const int gap = uiCoord(width) + 10;
+            drawTextV(ren, "已选 " + std::to_string(selected), remote ? x - gap : x + gap,
+                      cy, THEME.accent, g_fontS, remote ? ALIGN_RIGHT : ALIGN_LEFT);
+        }
     }
 }
 
 static void fileDrawTasks(SDL_Renderer *ren, const FileLayout &L, int hot)
 {
     drawCard(ren, L.card, CARD_R);
-    drawText(ren, "传输列表", L.card.x + 14, L.card.y + 7, THEME.text,
-             g_fontBS);
+    drawTextIn(ren, "传输列表", L.cardHdr, THEME.text, g_fontBS, ALIGN_LEFT, 14);
     int tw = 0, th = 0;
     TTF_SizeUTF8(g_fontBS, "传输列表", &tw, &th);
-    drawText(ren, "已传输 " + std::to_string(g_file_done_count) + " 个文件",
-             L.card.x + 14 + uiCoord(tw) + 14, L.card.y + 9, THEME.textDim,
-             g_fontS);
+    drawTextIn(ren, "已传输 " + std::to_string(g_file_done_count) + " 个文件",
+               L.cardHdr, THEME.textDim, g_fontS, ALIGN_LEFT, 28 + uiCoord(tw));
 
     const FileTaskCols c = fileTaskCols(L.cardCols);
-    const int hy = L.cardCols.y + L.cardCols.h / 2;
-    drawTextV(ren, "名称", c.name_x + 20, hy, THEME.textDim, g_fontS,
-              ALIGN_LEFT);
-    drawTextV(ren, "状态", c.status_x, hy, THEME.textDim, g_fontS, ALIGN_LEFT);
-    drawTextV(ren, "大小", c.size_x + c.size_w - 6, hy, THEME.textDim,
-              g_fontS, ALIGN_RIGHT);
-    drawTextV(ren, "发送路径", c.from_x, hy, THEME.textDim, g_fontS,
-              ALIGN_LEFT);
-    drawTextV(ren, "接收路径", c.to_x, hy, THEME.textDim, g_fontS, ALIGN_LEFT);
-    drawTextV(ren, "操作", c.ops_x, hy, THEME.textDim, g_fontS, ALIGN_LEFT);
+    if (g_file_tasks.empty()) {
+        const int cy = (L.cardHdr.y + L.cardHdr.h + L.cardFooter.y) / 2;
+        drawTextV(ren, "暂无传输任务", L.card.x + L.card.w / 2, cy, THEME.textDim, g_font, ALIGN_CENTER);
+    } else {
+        const int hy = L.cardCols.y + L.cardCols.h / 2;
+        drawTextV(ren, "名称", c.name_x + 20, hy, THEME.textDim, g_fontS,
+                  ALIGN_LEFT);
+        drawTextV(ren, "状态", c.status_x, hy, THEME.textDim, g_fontS, ALIGN_LEFT);
+        drawTextV(ren, "大小", c.size_x + c.size_w - 6, hy, THEME.textDim,
+                  g_fontS, ALIGN_RIGHT);
+        drawTextV(ren, "发送路径", c.from_x, hy, THEME.textDim, g_fontS,
+                  ALIGN_LEFT);
+        drawTextV(ren, "接收路径", c.to_x, hy, THEME.textDim, g_fontS, ALIGN_LEFT);
+        drawTextV(ren, "操作", L.taskLoc[0].x, hy, THEME.textDim, g_fontS, ALIGN_LEFT);
+    }
 
     for (int slot = 0; slot < L.task_visible; ++slot) {
         const int idx = g_file_task_scroll + slot;
@@ -7623,13 +7599,9 @@ static void fileDrawTasks(SDL_Renderer *ren, const FileLayout &L, int hot)
             fillRoundRect(ren, fill, 2, THEME.primary);
         }
     } else {
-        const std::string line = g_file_message.empty()
-            ? "选择文件后点顶部的发送按钮"
-            : g_file_message;
-        drawText(ren, fitText(line, g_fontS, msgW), f.x + 14, f.y + 7,
-                 g_file_state == FT_CLIENT_ERROR ? THEME.danger
-                                                 : THEME.textDim,
-                 g_fontS);
+        const std::string &line = g_file_message;
+        drawTextV(ren, fitText(line, g_fontS, msgW), f.x + 14, f.y + f.h / 2,
+                  g_file_state == FT_CLIENT_ERROR ? THEME.danger : THEME.textDim, g_fontS);
     }
 }
 
@@ -7644,8 +7616,20 @@ static void drawFilePage(SDL_Renderer *ren, const FileLayout &L, int hot,
     const int cy = L.title.y + L.title.h / 2;
     setColor(ren, fileStateColor());
     fillCircle(ren, dot_x, cy, 4);
-    drawTextV(ren, fitText(fileStateText(), g_fontS, detached ? 150 : 220),
-              dot_x + 10, cy, fileStateColor(), g_fontS, ALIGN_LEFT);
+    drawTextV(ren, fitText(fileStateText(), g_fontS, 150), dot_x + 10, cy, fileStateColor(), g_fontS);
+    const char *hint = nullptr;
+    switch (hot) {
+    case BTN_FILE_LOCAL_NEWDIR: case BTN_FILE_REMOTE_NEWDIR: hint = "新建文件夹"; break;
+    case BTN_FILE_LOCAL_HIDDEN: case BTN_FILE_REMOTE_HIDDEN:
+        hint = (hot == BTN_FILE_LOCAL_HIDDEN ? g_file_local_show_hidden : g_file_remote_show_hidden)
+             ? "隐藏系统隐藏项" : "显示系统隐藏项";
+        break;
+    case BTN_FILE_LOCAL_ROOTS: case BTN_FILE_REMOTE_ROOTS: hint = "查看所有磁盘和位置"; break;
+    case BTN_FILE_PAUSE: hint = "暂停队列，当前文件会继续传输"; break;
+    case BTN_FILE_BACK: hint = "返回会断开文件连接并清除队列"; break;
+    default: break;
+    }
+    if (hint) drawTextV(ren, hint, L.backMain.x - 16, cy, THEME.accent, g_fontS, ALIGN_RIGHT);
 
     fileDrawDeviceRow(ren, L);
     for (int side = 0; side < 2; ++side) {
@@ -7656,6 +7640,271 @@ static void drawFilePage(SDL_Renderer *ren, const FileLayout &L, int hot,
     fileDrawTasks(ren, L, hot);
 }
 
+/* 两块屏幕截取同一幅风景。每种配色只生成一次，之后和图标共用纹理缓存。
+ * 山脊按像素覆盖率混色，保证在小屏幕和非整数缩放下也没有锯齿。 */
+static SDL_Texture *landscapeTexture(SDL_Renderer *ren)
+{
+    const auto &p = THEME.landscape;
+    long long key;
+    const int sky = (p.sky.r << 16) | (p.sky.g << 8) | p.sky.b;
+    if (auto *tex = maskCacheGet(ren, MK_SCENE, sky, 0, key)) return tex;
+
+    constexpr int w = 640, h = 240;
+    SDL_Surface *image = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_RGBA32);
+    if (!image) return nullptr;
+    auto mix = [](SDL_Color a, SDL_Color b, double t) {
+        t = std::clamp(t, 0.0, 1.0);
+        auto blend = [t](int u, int v) { return (Uint8)(u + (v - u) * t + 0.5); };
+        return SDL_Color{blend(a.r, b.r), blend(a.g, b.g), blend(a.b, b.b), 255};
+    };
+    for (int x = 0; x < w; ++x) {
+        const double ridge = 134 + 23 * std::sin(x * .018) + 6 * std::cos(x * .042);
+        const double hills = 161 - 35 * std::cos(x * .015) + 7 * std::sin(x * .028);
+        const double front = 194 + 30 * std::sin(x * .017) - 18 * std::cos(x * .009);
+        for (int y = 0; y < h; ++y) {
+            SDL_Color color = mix(p.sky, p.haze, y / 144.0);
+            if (std::abs(x - 485) <= 28 && std::abs(y - 80) <= 28)
+                color = mix(color, p.sun, 28.0 - std::hypot(x - 485, y - 80));
+            color = mix(color, p.ridge, (y - ridge + 1) / 2);
+            color = mix(color, p.hills, (y - hills + 1) / 2);
+            color = mix(color, p.foreground, (y - front + 1) / 2);
+            auto *row = (Uint8 *)image->pixels + y * image->pitch;
+            std::memcpy(row + 4 * x, &color, 4);
+        }
+    }
+    return maskCachePut(ren, key, image, true);
+}
+
+static void drawConnectArt(SDL_Renderer *ren, int x, int y)
+{
+    const auto &p = THEME.landscape;
+    auto *scene = landscapeTexture(ren);
+    auto screen = [&](SDL_Rect dst, SDL_Rect src) {
+        fillRoundRect(ren, dst, 8, p.frame);
+        if (scene) {
+            const SDL_Rect inset{dst.x + 5, dst.y + 5, dst.w - 10, dst.h - 10};
+            SDL_RenderCopy(ren, scene, &src, &inset);
+        }
+    };
+    /* 无线波纹和两块屏幕的落影。 */
+    for (int r : {48, 59, 70}) drawRing(ren, x + 158, y + 78, r, THEME.accentSoft);
+    for (SDL_Point pt : {SDL_Point{6, 42}, {60, 28}, {302, 48}, {297, 116}}) {
+        fillRoundRect(ren, {x + pt.x - 4, y + pt.y - 1, 10, 2}, 1, p.stand);
+        fillRoundRect(ren, {x + pt.x, y + pt.y - 5, 2, 10}, 1, p.stand);
+    }
+    fillRoundRect(ren, {x - 4, y + 130, 266, 6}, 3, THEME.accentSoft);
+    fillRoundRect(ren, {x + 180, y + 104, 26, 26}, 3, p.stand);
+    fillRoundRect(ren, {x + 154, y + 127, 78, 5}, 2, p.frame);
+    screen({x + 104, y + 20, 178, 96}, {262, 0, 378, 198});
+    screen({x + 14, y + 58, 126, 74}, {0, 34, 307, 170});
+    fillRoundRect(ren, {x + 3, y + 127, 148, 7}, 4, p.stand);
+    fillRoundRect(ren, {x + 61, y + 127, 32, 3}, 1, p.frame);
+}
+
+static void drawDeviceIcon(SDL_Renderer *ren, const SDL_Rect &row, bool active)
+{
+    const int cy = row.y + row.h / 2;
+    fillRoundRect(ren, {row.x + 10, cy - 18, 36, 36}, 10, THEME.primaryTint);
+    drawGlyph(ren, GLYPH_MONITOR, row.x + 28, cy, 18, THEME.onPrimaryTint);
+    if (active) {
+        setColor(ren, THEME.surface);
+        fillCircle(ren, row.x + 43, cy + 13, 6);
+        setColor(ren, THEME.success);
+        fillCircle(ren, row.x + 43, cy + 13, 4);
+    }
+}
+
+static void drawPreference(SDL_Renderer *ren, const SDL_Rect &r, int id, const char *label,
+                           bool on, bool enabled = true)
+{
+    if (enabled && (g_hot == id || g_press == id))
+        fillRoundRect(ren, {r.x - 8, r.y, r.w + 16, r.h}, THEME.radius, THEME.hover);
+    const int cy = r.y + r.h / 2;
+    drawTextV(ren, label, r.x, cy, enabled ? THEME.text : THEME.textDim, g_font);
+    if (enabled) drawToggle(ren, {r.x + r.w - 44, cy - 12, 44, 24}, on);
+    else drawTextV(ren, "不支持", r.x + r.w, cy, THEME.textDim, g_fontS, ALIGN_RIGHT);
+}
+
+/* 分类栏只显示短状态，详细的告警和更新进度留给右侧。 */
+static std::string settingsSummary(SettingsCategory category)
+{
+    const auto &cfg = g_cfg_edit;
+    switch (category) {
+    case SettingsCategory::Security:
+        return recvStateLabel(g_recv_state.load());
+    case SettingsCategory::Quality:
+        return (cfg.codec == "auto" ? "自动" : codecDisplay(cfg.codec)) +
+               "  ·  " + std::to_string(cfg.fps_limit) + " fps";
+    case SettingsCategory::Sharing:
+        return cfg.clipboard_sync ? "剪切板同步开启" : "剪切板同步关闭";
+    case SettingsCategory::Startup:
+        return cfg.auto_receive ? "启动时自动接收" : "启动时不接收";
+    case SettingsCategory::Updates:
+        if (g_frame_update.state == UpdateState::Checking) return "检查中…";
+        if (g_frame_update.state == UpdateState::Downloading) return "下载中…";
+        if (g_frame_update.state == UpdateState::Downloaded) return "待安装";
+        if (homeHasNotice()) return "有新版本";
+        return "v" MIVARA_VERSION;
+    }
+    return {};
+}
+
+static void drawSettingsMenu(SDL_Renderer *ren)
+{
+    const int height = kSettingsCount * SET_MENU_H + 2 * SET_MENU_PAD + SET_MENU_GAP;
+    drawCard(ren, {BODY_X, SET_CARD_Y, SET_MENU_W, height}, CARD_R);
+    for (int i = 0; i < kSettingsCount; ++i) {
+        const auto &section = kSettingsSections[i];
+        const SDL_Rect row = settingsMenuRow(i);
+        const int cy = row.y + row.h / 2;
+        const bool selected = section.category == g_settings_category;
+        if (i == kConnectionSections)
+            drawHairline(ren, row.x + 12, row.y - SET_MENU_GAP / 2, row.w - 24, 1, THEME.border);
+        if (selected || g_hot == section.id || g_press == section.id)
+            fillRoundRect(ren, row, THEME.radius, g_press == section.id ? THEME.press :
+                          selected ? THEME.primaryTint : THEME.surfaceAlt);
+        const SDL_Color ink = selected ? THEME.onPrimaryTint : THEME.text;
+        drawGlyph(ren, section.glyph, row.x + 26, cy, 18, selected ? ink : THEME.textDim);
+        drawTextV(ren, section.title, row.x + 48, cy - 11, ink, selected ? g_fontBS : g_font);
+        drawTextV(ren, settingsSummary(section.category), row.x + 48, cy + 12, THEME.textDim, g_fontS);
+        if (sectionDirty(section.category)) {
+            setColor(ren, THEME.warning);
+            fillCircle(ren, row.x + row.w - 14, cy - 11, 4);
+        }
+    }
+}
+
+static void drawSettingsPreferences(SDL_Renderer *ren)
+{
+    const bool sharing = g_settings_category == SettingsCategory::Sharing;
+    for (int i = 0; i < 2; ++i) {
+        const int y = SET_GROUP_Y(i);
+        drawCard(ren, {SET_PANE_X, y, SET_PANE_W, SET_GROUP_H}, CARD_R);
+        const char *title = sharing ? (i ? "拼接时拖拽文件" : "文件传输") : (i ? "诊断" : "启动");
+        drawTextV(ren, title, SET_LIST_X, y + 29, THEME.text, g_fontBS);
+        drawHairline(ren, SET_LIST_X, y + 101, SET_LIST_W, 1, THEME.border);
+    }
+    if (sharing) {
+        drawCard(ren, {SET_PANE_X, SET_GROUP_Y(2), SET_PANE_W, 80}, CARD_R);
+    }
+}
+
+static void drawSettingsHeader(SDL_Renderer *ren)
+{
+    drawTextV(ren, "设置", BODY_X, SET_TITLE_Y, THEME.text, g_fontB);
+    const bool dirty = settingsDirty();
+    const int right = BODY_R - (dirty ? 72 : 0);
+    if (dirty)
+        drawTextV(ren, "未保存", BODY_R, SET_TITLE_Y, THEME.warning, g_fontS, ALIGN_RIGHT);
+    if (!g_status_note.empty())
+        drawTextV(ren, fitText(g_status_note, g_fontS, right - BODY_X - 90), right, SET_TITLE_Y,
+                  statusToneColor(), g_fontS, ALIGN_RIGHT);
+}
+
+static void drawReceiveBar(SDL_Renderer *ren)
+{
+    const RecvView rv = recvView();
+    const int y = homeRecvBarY();
+    const int cy = y + RECV_BAR_H / 2;
+    const int left = BODY_X + PAD;
+    const SDL_Color state = recvStateColor(rv.state);
+    drawCard(ren, {BODY_X, y, BODY_W, RECV_BAR_H + (g_recv_details_open ? RECV_DETAILS_H : 0)}, CARD_R);
+    setColor(ren, withAlpha(state, 30));
+    fillCircle(ren, left + 12, cy, 10);
+    setColor(ren, state);
+    fillCircle(ren, left + 12, cy, 5);
+    const bool ready = rv.state == RSV_WAITING || rv.state == RSV_STREAMING || rv.state == RSV_AUTH;
+    const std::string issue = ready ? recvServicesIssue(rv.services) : "";
+    const bool explain = !issue.empty() && rv.state == RSV_WAITING;
+    const std::string detail = explain ? issue : recvStateDetail(rv);
+    const int titleY = detail.empty() ? cy : cy - 11;
+    drawTextV(ren, "本机接收", left + 36, titleY, THEME.text, g_fontBS);
+    drawTextV(ren, recvStateLabel(rv.state), left + 116, titleY, state, g_font);
+    if (!issue.empty() && !explain)
+        drawTextV(ren, "部分服务异常", left + 204, titleY, THEME.warning, g_fontS);
+    if (!detail.empty())
+        drawTextV(ren, fitText(detail, g_fontS, RECV_IP_X - left - 56), left + 36, cy + 11,
+                  rv.state == RSV_FAILED ? THEME.danger : explain || rv.state == RSV_WAITING ? THEME.warning : THEME.textDim,
+                  g_fontS);
+    drawTextV(ren, "本机 IPv4", RECV_IP_X, cy - 11, THEME.textDim, g_fontS);
+    drawTextV(ren, g_local_ip.empty() ? "暂无可用地址" : g_local_ip, RECV_IP_X, cy + 11,
+              g_local_ip.empty() ? THEME.textDim : THEME.text, g_fontS);
+    if (!g_recv_details_open) return;
+
+    const int top = RECV_INFO_Y;
+    drawHairline(ren, left, top, BODY_W - 2 * PAD, 1, THEME.border);
+    drawTextV(ren, std::string("授权方式：") + receivePolicyName(rv), left, top + 25,
+              rv.policy == "open" || rv.error == "auth_config" ? THEME.warning : THEME.text, g_fontBS);
+    drawTextV(ren, "画面和文件均未加密", left + 222, top + 25, THEME.textDim, g_fontS);
+    /* 端口信息来自现有状态快照，不做新探测。未确认、不适用和启动失败分开显示。 */
+    auto service = [&](int col, int row, const char *name, const RecvServiceState &svc) {
+        const int x = left + col * 194, sy = top + 58 + row * 27;
+        const int st = (g_receiver.active || svc.state == 1) ? svc.state : -1;
+        const char *label = st == 0 ? "正常" : st == 1 ? "异常" : st == 2 ? "不适用" :
+                            g_receiver.active ? "未确认" : "未启动";
+        drawTextV(ren, std::string(name) + "  " + std::to_string(svc.port), x, sy, THEME.text, g_fontS);
+        drawTextV(ren, label, x + 106, sy, st == 1 ? THEME.danger : st == 0 ? THEME.success : THEME.textDim,
+                  g_fontS);
+    };
+    service(0, 0, "画面", {ready ? 0 : rv.state == RSV_FAILED ? 1 : -1, 8081, {}});
+    service(1, 0, "拼接", rv.services.kvm);
+    service(2, 0, "文件传输", rv.services.files);
+    service(0, 1, "端口管理", rv.services.ports);
+    service(1, 1, "文件投放", rv.services.drop);
+    service(2, 1, "剪切板", rv.services.clip);
+    drawTextV(ren, "设备发现  UDP 1900", left + 582, top + 58, THEME.textDim, g_fontS);
+    if (!issue.empty()) drawTextV(ren, "异常原因见日志", left + 582, top + 85, THEME.warning, g_fontS);
+}
+
+static void drawHomeHistory(SDL_Renderer *ren)
+{
+    const int y = homeHistCardY();
+    const int n = std::min(homeHistVisible(), (int)g_hist.size() - g_hist_scroll);
+    const int h = g_hist.empty() ? 124
+                                 : HIST_HEADER_H + n * HIST_ROW_H + HIST_FOOT_H;
+    drawCard(ren, {BODY_X, y, BODY_W, h}, CARD_R);
+    const int titleY = y + HIST_HEADER_H / 2;
+    drawTextV(ren, "最近连接", BODY_X + PAD, titleY, THEME.text, g_fontBS);
+    if (g_hist.empty()) {
+        drawTextV(ren, "暂无连接记录", CONTENT_CX, y + 76, THEME.textDim, g_font, ALIGN_CENTER);
+        return;
+    }
+    const SDL_Rect count{BODY_X + PAD + 74, y + 13, 30, 20};
+    fillRoundRect(ren, count, 10, THEME.surfaceAlt);
+    drawTextIn(ren, std::to_string(g_hist.size()), count, THEME.textDim, g_fontS, ALIGN_CENTER);
+    for (int i = 0; i < n; ++i) {
+        const int idx = i + g_hist_scroll;
+        const auto &e = g_hist[idx];
+        const int id = BTN_HIST_BASE + idx * 10;
+        const SDL_Rect row = rcHistRow(i);
+        const int cy = row.y + row.h / 2;
+        const int mode = sendModeFromKey(e.mode);
+        const bool current = g_send_phase == SP_LIVE && !g_stitch_reconnecting &&
+                             streamTargetIsCurrent(e.ip, e.port, g_child_mode);
+        if (i > 0) drawHairline(ren, HIST_NAME_X, row.y, BODY_R - PAD - HIST_NAME_X, 1, THEME.border);
+        if (g_hot == id)
+            fillRoundRect(ren, {row.x, row.y, HIST_BTN_X - 8 - row.x, row.h}, THEME.radius,
+                          g_press == id ? THEME.press : THEME.hover);
+        drawDeviceIcon(ren, row, current);
+        const bool named = !e.name.empty() && e.name != e.ip;
+        const std::string address = e.ip + (e.port == 8081 ? "" : ":" + std::to_string(e.port));
+        const std::string name = named ? truncateUtf8(e.name, 48) : address;
+        drawTextV(ren, fitText(name, g_fontBS, HIST_TEXT_W), HIST_NAME_X, cy - 11,
+                  g_hot == id ? THEME.accent : THEME.text, g_fontBS);
+        const std::string sub = (named ? address + "  ·  " : "") +
+            (current ? "正在" : "上次") + sendModeLabel(current ? g_child_mode : mode) + "  ·  " +
+            relTime(e.last_used_unix);
+        drawTextV(ren, fitText(sub, g_fontS, HIST_TEXT_W), HIST_NAME_X, cy + 11,
+                  current ? THEME.success : THEME.textDim, g_fontS);
+        if (g_sender.active && g_hot >= id && g_hot <= id + 3) {
+            const int target = g_hot == id ? mode : g_hot - id - 1;
+            if (!streamTargetIsCurrent(e.ip, e.port, target))
+                drawTextV(ren, "将替换当前会话", BODY_X + 144, titleY, THEME.warning, g_fontS);
+        }
+    }
+    drawPager((int)g_hist.size(), g_hist_scroll, homeHistVisible());
+}
+
 static void renderScreen(int mousex, int mousey)
 {
     (void)mousex; (void)mousey;
@@ -7664,284 +7913,114 @@ static void renderScreen(int mousex, int mousey)
 
     const int cx = CONTENT_CX;
     drawHeader();
-    drawNav();
+    drawSidebar();
 
     switch (g_screen) {
     case SCR_HOME: {
-        /* update band (the ghost hit-area is added in buildButtons) */
-        {
-            UpdateInfo ui = updateGetInfo();
-            const bool av = (ui.state == UpdateState::Available && !updateIsIgnored(ui));
-            const bool dn = (ui.state == UpdateState::Downloaded);
-            if (av || dn) {
-                SDL_Rect r{BODY_X, HOME_BAND_Y, BODY_W, 36};
-                fillRoundRect(g_ren, r, THEME.radius,
-                              dn ? THEME.successTint : THEME.primaryTint);
-                if (g_hot == BTN_UPD_NOTICE || g_press == BTN_UPD_NOTICE)
-                    fillRoundRect(g_ren, r, THEME.radius, withAlpha(WHITE, 0x1F));
-                const std::string note = !ui.installable
-                    ? "（需手动下载）" : (ui.stale ? "（无法刷新）" : "");
-                std::string msg = dn ? ("新版本 " + ui.remote_tag + " 已下载 · 前往设置安装")
-                                     : ("发现新版本 " + ui.remote_tag + note +
-                                        " · 前往设置更新");
-                drawTextIn(g_ren, msg, r, dn ? THEME.onSuccessTint : THEME.onPrimaryTint,
-                           g_fontBS, ALIGN_CENTER);
-            }
+        if (homeHasNotice()) {
+            const auto &ui = g_frame_update;
+            const bool done = ui.state == UpdateState::Downloaded;
+            const SDL_Rect r{BODY_X, HOME_BAND_Y, BODY_W, HOME_BAND_H};
+            const SDL_Color fg = done ? THEME.onSuccessTint : THEME.onPrimaryTint;
+            fillRoundRect(g_ren, r, THEME.radius, done ? THEME.successTint : THEME.primaryTint);
+            if (g_hot == BTN_UPD_NOTICE || g_press == BTN_UPD_NOTICE)
+                fillRoundRect(g_ren, r, THEME.radius, withAlpha(fg, 16));
+            const std::string note = !ui.installable ? "（需手动下载）" : ui.stale ? "（无法刷新）" : "";
+            const std::string msg = done ? ("新版本 " + ui.remote_tag + " 已下载 · 前往设置安装")
+                                         : ("发现新版本 " + ui.remote_tag + note + " · 前往设置更新");
+            drawTextIn(g_ren, fitText(msg, g_fontBS, BODY_W - 32), r, fg, g_fontBS, ALIGN_CENTER);
         }
-        drawText(g_ren, "发送到其他电脑", BODY_X, HOME_TITLE_Y,
-                 THEME.text, g_fontB);
-        if (!g_status_note.empty())
-            drawTextV(g_ren, fitText(g_status_note, g_fontS, BODY_W - 220),
-                      BODY_R, HOME_TITLE_Y + 10, statusToneColor(),
-                      g_fontS, ALIGN_RIGHT);
-        drawText(g_ren, homeSessionCard() ? g_child_label + "会话" : "快捷操作",
-                 BODY_X, HOME_CAPTION_Y, THEME.textDim, g_fontBS);
-
-        /* 连接设备 — the one primary entry. 接收 used to sit next to it as an
-         * equal-weight card, which read as "start a second app"; it is now a
-         * background state with its own status bar below. While a sender
-         * session runs the same rect becomes a session card. */
-        {
-            const SDL_Rect card = rcHomeCard(0);
+        const SDL_Rect card{BODY_X, homeCardY(), BODY_W, homeCardH()};
+        if (homeSessionCard()) {
             drawCard(g_ren, card, CARD_R);
-
-            if (homeSessionCard()) {
-                /* The whole sender-session UI: status, target, stats or the
-                 * stitch direction switch, 日志 and 停止 (or 重试 / 关闭 after
-                 * a failure). The buttons themselves are painted by the common
-                 * button pass; this only paints what has no hit area. */
-                drawHomeSessionCard(g_ren, card);
-            } else {
-                if (g_hot == BTN_HOME_CONNECT || g_press == BTN_HOME_CONNECT)
-                    fillRoundRect(g_ren, card, CARD_R, THEME.hover);
-                SDL_Rect tile{card.x + 18, card.y + 26, 46, 46};
-                fillRoundRect(g_ren, tile, 14, THEME.primaryTint);
-                drawGlyph(g_ren, GLYPH_ARROW_UP, tile.x + 23, tile.y + 23, 22,
-                          THEME.onPrimaryTint);
-                drawTextV(g_ren, "选择目标设备", card.x + 82, card.y + 42,
-                          THEME.text, g_fontB, ALIGN_LEFT);
-                drawText(g_ren, "搜索后直接选择投屏、扩展或拼接",
-                         card.x + 82, card.y + 66, THEME.textDim, g_fontS);
-                drawTextV(g_ren, "›", card.x + card.w - 22, card.y + card.h / 2,
-                          THEME.textDim, g_fontL, ALIGN_RIGHT);
-            }
+            drawHomeSessionCard(g_ren, card);
+        } else {
+            fillRoundRect(g_ren, card, CARD_R, THEME.primaryTint);
+            drawTextV(g_ren, "连接其他设备", HOME_CONNECT_X, card.y + 48, THEME.text, g_fontL);
+            drawConnectArt(g_ren, BODY_R - 366, card.y);
         }
 
-        /* 接收状态栏 —低权重，但各种状态都可见、可操作。 */
-        {
-            const RecvView rv = recvView();
-            const SDL_Rect bar{BODY_X, homeRecvBarY(), BODY_W, RECV_BAR_H};
-            drawRoundRect(g_ren, bar, THEME.radiusCard - 6, THEME.surface,
-                          THEME.border);
-
-            setColor(g_ren, recvStateColor(rv.state));
-            fillCircle(g_ren, bar.x + 20, bar.y + 24, 5);
-
-            const int textW = RECV_BAR_ACT_X - 12 - (bar.x + 36);
-            drawText(g_ren, fitText(std::string("本机接收 · ") +
-                                        recvStateLabel(rv.state),
-                                    g_fontBS, textW),
-                     bar.x + 36, bar.y + 14, THEME.text, g_fontBS);
-            drawText(g_ren, fitText(recvStateDetail(rv), g_fontS, textW),
-                     bar.x + 36, bar.y + 38, THEME.textDim, g_fontS);
-        }
-
-        /* connection history — the card shrinks when there is nothing to list,
-         * otherwise the empty state is a 288px box with one line in it */
-        {
-            const SDL_Rect card{BODY_X, homeHistCardY(), BODY_W,
-                                g_hist.empty()
-                                    ? std::min(HIST_CARD_H_EMPTY, homeHistCardH())
-                                    : homeHistCardH()};
-            drawCard(g_ren, card, CARD_R);
-            drawText(g_ren, "最近连接", card.x + 16, card.y + 16, THEME.text,
-                     g_fontBS);
-            drawText(g_ren, "仅记录已开始的会话", card.x + 100, card.y + 18,
-                     THEME.textDim, g_fontS);
-            if (g_hist.empty()) {
-                drawTextIn(g_ren, "暂无连接记录 · 真正开始一次会话后会自动出现在这里",
-                           card, THEME.textDim, g_font, ALIGN_CENTER);
-            } else {
-                const int visible = homeHistVisible();
-                for (int i = 0; i < visible; i++) {
-                    const int idx = i + g_hist_scroll;
-                    if (idx >= (int)g_hist.size()) break;
-                    const HistEntry &e = g_hist[idx];
-                    const SDL_Rect row = rcHistRow(i);
-                    if (g_hot >= BTN_HIST_BASE + idx * 10 &&
-                        g_hot < BTN_HIST_BASE + idx * 10 + 6)
-                        fillRoundRect(g_ren, row, THEME.radius, THEME.hover);
-                    if (idx + 1 < (int)g_hist.size())
-                        drawHairline(g_ren, row.x, row.y + row.h, row.w, 1,
-                                     THEME.border);
-
-                    std::string nm;
-                    SDL_Rect folder;
-                    histNameLayout(e, row, nm, folder);
-                    drawText(g_ren, nm, row.x + 12, row.y + 5,
-                             THEME.text, g_fontS);
-                    const int folderId = BTN_HIST_BASE + idx * 10 + 5;
-                    if (g_hot == folderId || g_press == folderId)
-                        fillRoundRect(g_ren, folder, THEME.radius - 3,
-                                      g_press == folderId ? THEME.press : THEME.hover);
-                    drawGlyph(g_ren, GLYPH_FOLDER, folder.x + folder.w / 2,
-                              folder.y + folder.h / 2, 15,
-                              g_hot == folderId ? THEME.primary : THEME.textDim);
-                    std::string sub = e.ip + ":" + std::to_string(e.port) + " · " +
-                                      sendModeLabel(sendModeFromKey(e.mode)) + " · " +
-                                      relTime(e.last_used_unix) + " · " +
-                                      std::to_string(e.use_count) + " 次";
-                    drawText(g_ren, fitText(sub, g_fontS, HIST_TEXT_W), row.x + 12,
-                             row.y + 23,
-                             THEME.textDim, g_fontS);
-                }
-                if ((int)g_hist.size() > visible) {
-                    std::string pg = "第 " + std::to_string(g_hist_scroll + 1) + "–" +
-                                     std::to_string(std::min((int)g_hist.size(),
-                                                             g_hist_scroll + visible)) +
-                                     " 条 / 共 " + std::to_string(g_hist.size()) +
-                                     " 条 · 滚轮翻页";
-                    drawTextV(g_ren, pg, BODY_R, HIST_PAGER_Y, THEME.textDim,
-                              g_fontS, ALIGN_RIGHT);
-                }
-            }
-        }
-        break;
-    }
-
-    case SCR_RECEIVING: {
-        const RecvView rv = recvView();
-        std::string ip = getLocalIPAddress();
-        drawText(g_ren, recvStateLabel(rv.state), cx, 162,
-                 recvStateColor(rv.state), g_fontL, true);
-        drawText(g_ren, recvStateDetail(rv), cx, 210, THEME.textDim, g_font, true);
-
-        const SDL_Rect card{BODY_X, 246, BODY_W, 256};
-        drawCard(g_ren, card, CARD_R);
-        const int lx = card.x + 20;
-        drawText(g_ren, "本机 IP", lx, card.y + 24, THEME.textDim, g_fontS);
-        drawText(g_ren, ip, lx, card.y + 48, THEME.text, g_fontB);
-        const SDL_Rect detail{lx, 326, card.w - 40, 36};
-        if (g_hot == BTN_RECV_DETAILS || g_press == BTN_RECV_DETAILS)
-            fillRoundRect(g_ren, detail, THEME.radius - 3, THEME.hover);
-        drawText(g_ren, "服务详情", lx, 336, THEME.text, g_fontBS);
-        drawTextV(g_ren, g_recv_details_open ? "收起 ▲" : "展开 ▼",
-                  lx + detail.w, 344, THEME.textDim, g_fontS, ALIGN_RIGHT);
-        if (g_recv_details_open) {
-            auto svcText = [](const char *label, const RecvServiceState &st) {
-                std::string t = std::string(label) + " " + std::to_string(st.port);
-                if (st.state == 0)      t += " 正常";
-                else if (st.state == 2) t += " 不适用";
-                else if (st.state == 1) {
-                    t += " 未启动";
-                    const std::string why = recvServiceErrorText(st.err);
-                    if (!why.empty()) t += "（" + why + "）";
-                } else                  t += " 未确认";
-                return t;
-            };
-            const bool videoUp = (rv.state == RSV_WAITING || rv.state == RSV_AUTH ||
-                                  rv.state == RSV_STREAMING);
-            const std::string svcLine =
-                std::string("视频 8081 ") + (videoUp ? "已就绪" : "未就绪") + " · " +
-                svcText("端口", rv.services.ports) + " · " +
-                svcText("拼接", rv.services.kvm) + " · " +
-                svcText("文件投放", rv.services.drop) + " · " +
-                svcText("文件传输", rv.services.files) + " · 发现 UDP 1900";
-            drawText(g_ren, fitText(svcLine, g_fontS, card.w - 40), lx,
-                     376, THEME.textDim, g_fontS);
-            const std::string issue = recvServicesIssue(rv.services);
-            if (!issue.empty())
-                drawText(g_ren, fitText(issue, g_fontS, card.w - 40), lx,
-                         398, THEME.warning, g_fontS);
-        }
-        const int dividerY = g_recv_details_open ? 420 : 386;
-        drawHairline(g_ren, lx, dividerY, card.w - 40, 1, THEME.border);
-        drawText(g_ren, "授权方式：" +
-                            std::string(rv.policy == "open" ? "允许任意连接"
-                                        : rv.policy == "password" ? "仅允许密码连接"
-                                                                  : "每次手动授权"),
-                 lx, dividerY + 24, THEME.text, g_font);
-        drawText(g_ren, "密码验证只用于连接准入，画面数据并未加密",
-                 lx, dividerY + 58, THEME.textDim, g_fontS);
+        drawReceiveBar(g_ren);
+        drawHomeHistory(g_ren);
+        const bool repeated = homeSenderFailed() && !g_sender_fail_reason.empty() &&
+                              (g_status_note == g_sender_fail_reason ||
+                               g_status_note == "连接失败：" + g_sender_fail_reason);
+        if (!repeated && !g_status_note.empty())
+            drawTextV(g_ren, fitText(g_status_note, g_fontS, BODY_W - 278), BODY_X, PAGER_Y,
+                      statusToneColor(), g_fontS);
         break;
     }
 
     case SCR_SEARCHING: {
-        /* radar mark: two rings plus a solid centre */
-        drawRing(g_ren, cx, 290, 56, THEME.accentSoft);
-        drawRing(g_ren, cx, 290, 38, THEME.accentSoft);
-        setColor(g_ren, THEME.accent);
-        fillCircle(g_ren, cx, 290, 9);
-        const int dots = ((int)(SDL_GetTicks() / 400)) % 4;
-        drawText(g_ren, "搜索中" + std::string(dots, '.'), cx, 370, THEME.text,
-                 g_fontL, true);
-        drawText(g_ren, "正在搜索同一局域网中的设备", cx, 420,
-                 THEME.textDim, g_font, true);
+        /* 沿用搜索中的 10 fps 重绘节奏，只改变固定半径波纹的透明度。 */
+        const int pulse = (int)(SDL_GetTicks() / 100 % 18);
+        for (int i = 0; i < 3; ++i) {
+            const int phase = (pulse + 18 - i * 6) % 18;
+            drawRing(g_ren, cx, 285, 38 + i * 16, withAlpha(THEME.accent, 118 - phase * 6));
+        }
+        fillRoundRect(g_ren, {cx - 25, 260, 50, 50}, 15, THEME.primaryTint);
+        drawGlyph(g_ren, GLYPH_SEARCH, cx, 285, 26, THEME.accent);
+        drawTextV(g_ren, "正在搜索设备", cx, 396, THEME.text, g_fontL, ALIGN_CENTER);
         break;
     }
 
     case SCR_FOUND: {
-        std::vector<DiscoveredDevice> devs;
-        {
-            std::lock_guard<std::mutex> lk(g_dev_mtx);
-            devs = g_devices;
+        const int total = (int)g_devices.size();
+        const int n = std::min(total - g_found_scroll, FOUND_VISIBLE);
+        const int titleX = BODY_X + SEARCH_BACK_W + 20;
+        const int titleY = TITLE_Y + SEARCH_BUTTON_H / 2;
+        drawTextV(g_ren, "选择设备", titleX, titleY, THEME.text, g_fontB);
+        if (g_searching)
+            drawTextV(g_ren, "搜索中…", titleX + 104, titleY, THEME.textDim, g_font);
+        if (n) drawCard(g_ren, {BODY_X, FOUND_ROW_Y0 - 6, BODY_W, n * FOUND_ROW_H + 12}, CARD_R);
+        for (int i = 0; i < n; ++i) {
+            const SDL_Rect row = rcFoundRow(i);
+            const int cy = row.y + row.h / 2;
+            if (i) drawHairline(g_ren, HIST_NAME_X, row.y, BODY_R - PAD - HIST_NAME_X, 1, THEME.border);
+            drawDeviceIcon(g_ren, row, true);
+            const auto &dev = g_devices[g_found_scroll + i];
+            const bool named = !dev.name.empty() && dev.name != dev.ip_address;
+            const std::string name = named ? truncateUtf8(dev.name, 48) : dev.ip_address;
+            const int textW = DEV_BTN_X - HIST_NAME_X - 16;
+            drawTextV(g_ren, fitText(name, g_fontBS, textW), HIST_NAME_X, cy - 12, THEME.text, g_fontBS);
+            const std::string desc = named ? dev.toString() : "端口 " + std::to_string(dev.tcp_port);
+            drawTextV(g_ren, fitText(desc, g_fontS, textW), HIST_NAME_X, cy + 12, THEME.textDim, g_fontS);
         }
-        drawText(g_ren, "选择目标设备", BODY_X, TITLE_Y, THEME.text, g_fontB);
-        drawTextV(g_ren, std::to_string(devs.size()) + " 个可用地址 · 点击模式即连接",
-                  BODY_R, TITLE_Y + 12, THEME.textDim, g_fontS, ALIGN_RIGHT);
-        drawText(g_ren, "投屏 · 镜像画面", BODY_X, 116, THEME.textDim, g_fontS);
-        drawText(g_ren, "扩展 · 新增桌面", BODY_X + 218, 116, THEME.textDim, g_fontS);
-        drawText(g_ren, "拼接 · 共享键鼠，不传画面", BODY_X + 436, 116,
-                 THEME.textDim, g_fontS);
-        for (size_t i = 0; i < devs.size() && i < 6; i++) {
-            const int y = FOUND_ROW_Y0 + (int)i * FOUND_ROW_PITCH;
-            const SDL_Rect row{BODY_X, y, BODY_W, FOUND_ROW_H};
-            drawRoundRect(g_ren, row, THEME.radiusCard - 4, THEME.surface,
-                          THEME.border);
-            const std::string name = devs[i].name.empty()
-                                         ? "未命名设备" : truncateUtf8(devs[i].name, 14);
-            const int textW = DEV_BTN_X(0) - (row.x + 20) - 20;
-            drawText(g_ren, fitText(name, g_font, textW), row.x + 20, row.y + 7,
-                     THEME.text, g_font);
-            drawText(g_ren, fitText(devs[i].toString(), g_fontS, textW),
-                     row.x + 20, row.y + 31, THEME.textDim, g_fontS);
-        }
-        if (devs.size() > 6)
-            drawText(g_ren, "仅显示前 6 个地址", BODY_X, FOUND_ACTIONS_MAX_Y - 22,
-                     THEME.textDim, g_fontS);
+        drawPager(total, g_found_scroll, FOUND_VISIBLE);
         if (!g_status_note.empty())
-            drawText(g_ren, fitText(g_status_note, g_fontS, BODY_W - 40), cx,
-                     foundActionsY((int)devs.size()) - 26, statusToneColor(),
-                     g_fontS, true);
+            drawTextV(g_ren, fitText(g_status_note, g_fontS, BODY_W), BODY_X,
+                      FOUND_ROW_Y0 + n * FOUND_ROW_H + 30, statusToneColor(), g_fontS);
         break;
     }
 
     case SCR_NOT_FOUND: {
-        glyphWarning(g_ren, cx, 270, 64, THEME.warning, THEME.bg);
+        fillRoundRect(g_ren, {cx - 40, 230, 80, 80}, 24, THEME.warningTint);
+        glyphWarning(g_ren, cx, 267, 38, THEME.onWarningTint, THEME.warningTint);
         drawText(g_ren, "未找到可用设备", cx, 328, THEME.text, g_fontL, true);
-        drawText(g_ren, "请确认接收端已启动，且两台机器在同一局域网", cx, 376,
-                 THEME.textDim, g_font, true);
-        if (!g_status_note.empty())
-            drawText(g_ren, g_status_note, cx, 428, THEME.danger, g_font, true);
+        drawTextV(g_ren, g_status_note.empty() ? "请确认对方已开启接收，且在同一局域网" :
+                      fitText(g_status_note, g_font, BODY_W), cx, 395,
+                  g_status_note.empty() ? THEME.textDim : THEME.danger, g_font, ALIGN_CENTER);
         break;
     }
 
     case SCR_MANUAL_IP: {
-        drawText(g_ren, "手动输入接收端 IPv4", cx, 230, THEME.text, g_fontL, true);
-        drawText(g_ren, "对方开启接收后，在接收详情中查看本机 IPv4", cx, 278,
-                 THEME.textDim, g_font, true);
-        const SDL_Rect box{cx - 200, 312, 400, 60};
-        drawRoundRect(g_ren, box, THEME.radius, THEME.surface,
-                      g_manual_field_error ? THEME.danger : THEME.border);
+        drawCard(g_ren, {cx - 244, 204, 488, 292}, CARD_R);
+        drawTextV(g_ren, "接收端 IPv4 地址", MANUAL_BOX_X, 258, THEME.text, g_fontB);
+        const SDL_Rect box{MANUAL_BOX_X, MANUAL_BOX_Y, MANUAL_BOX_W, MANUAL_BOX_H};
+        drawRoundRect(g_ren, box, THEME.radius, THEME.inputBg,
+                      g_manual_field_error ? THEME.danger : THEME.accent);
         const bool empty = g_manual_ip.empty();
         drawTextIn(g_ren, empty ? "例如 192.168.1.105" : g_manual_ip, box,
-                   empty ? THEME.textDim : THEME.text, g_font, ALIGN_CENTER);
+                   empty ? THEME.textDim : THEME.text, g_font, ALIGN_LEFT, 16);
+        if (topModal() == MODAL_NONE) {
+            int width = 0, height = 0;
+            if (!empty) TTF_SizeUTF8(g_font, g_manual_ip.c_str(), &width, &height);
+            fillRoundRect(g_ren, {box.x + (empty ? 13 : 18) + uiCoord(width), box.y + 17, 2, 22},
+                          1, THEME.accent);
+        }
         if (!g_status_note.empty())
-            drawText(g_ren, fitText(g_status_note, g_font, BODY_W - 60), cx, 396,
-                     statusToneColor(), g_font, true);
-        if (!g_manual_field_error && !g_status_note.empty())
-            drawText(g_ren, "请确认对方已开启接收、处于同一局域网，并检查防火墙",
-                     cx, 420, THEME.textDim, g_fontS, true);
+            drawTextV(g_ren, fitText(g_status_note, g_fontS, MANUAL_BOX_W), MANUAL_BOX_X,
+                      380, statusToneColor(), g_fontS);
         break;
     }
 
@@ -7952,260 +8031,140 @@ static void renderScreen(int mousex, int mousey)
     }
 
     case SCR_SETTINGS: {
-        drawText(g_ren, "设置", BODY_X, TITLE_Y, THEME.text, g_fontB);
-        int noteX = BODY_X + 64;
-        if (settingsDirty()) {
-            drawText(g_ren, "未保存", noteX, TITLE_Y + 8, THEME.warning, g_fontS);
-            noteX += 64;
-        }
-        if (!g_status_note.empty())
-            drawText(g_ren, fitText(g_status_note, g_fontS,
-                                    SET_TAB_X(0) - 16 - noteX),
-                     noteX, TITLE_Y + 8, statusToneColor(), g_fontS);
-
-        if (g_set_tab == 0) {
-            {
-                const SDL_Rect card{SET_COL_L, SET_CARD_Y, SET_COL_W, SET_L_H};
-                drawCard(g_ren, card, CARD_R);
-                drawText(g_ren, "启动", SET_LC_X, card.y + 20,
-                         THEME.textDim, g_fontBS);
-                static const char *labels[6] = {
-                    "自动开启接收", "开机自启动",
-                    "允许对端发送文件", "拖拽到边缘发送文件",
-                    "允许文件传输", "文件传输窗口默认分离"};
-                const bool on[6] = {g_cfg_edit.auto_receive != 0,
-                                    g_cfg_edit.auto_start != 0,
-                                    g_cfg_edit.file_drop_accept != 0,
-                                    g_cfg_edit.file_drop_send != 0,
-                                    g_cfg_edit.file_transfer_accept != 0,
-                                    g_cfg_edit.file_transfer_detach != 0};
-                const int ids[6] = {BTN_SET_AUTORECV, BTN_SET_AUTOSTART,
-                                    BTN_SET_FILEDROP_ACCEPT,
-                                    BTN_SET_FILEDROP_SEND,
-                                    BTN_SET_FILEXFER_ACCEPT,
-                                    BTN_SET_FILEXFER_DETACH};
-                for (int i = 0; i < 6; i++) {
-                    const int y = SET_TOGGLE_Y0 + i * 40;
-                    const SDL_Rect row{SET_LC_X, y, SET_LC_W, 32};
-                    if (g_hot == ids[i] || g_press == ids[i])
-                        fillRoundRect(g_ren, row, THEME.radius - 3, THEME.hover);
-                    drawTextV(g_ren, labels[i], row.x, y + 16, THEME.text,
-                              g_font, ALIGN_LEFT);
-                    drawToggle(g_ren, SDL_Rect{row.x + row.w - 44, y + 4, 44, 24}, on[i]);
-                }
-                drawText(g_ren, "自动开启接收只影响下次启动。",
-                         SET_LC_X, SET_TOGGLE_Y0 + 242, THEME.textDim, g_fontS);
-                drawText(g_ren, "开机自启动只负责启动程序。",
-                         SET_LC_X, SET_TOGGLE_Y0 + 266, THEME.textDim, g_fontS);
-                drawText(g_ren, "本次接收开关位于「接收与安全」。",
-                         SET_LC_X, SET_TOGGLE_Y0 + 290, THEME.textDim, g_fontS);
-                drawText(g_ren, "文件投放仅用于拼接；文件传输支持双向复制。",
-                         SET_LC_X, SET_TOGGLE_Y0 + 326, THEME.warning, g_fontS);
-                drawText(g_ren, "文件传输仍需通过连接授权。",
-                         SET_LC_X, SET_TOGGLE_Y0 + 350, THEME.warning, g_fontS);
-            }
-            {
-                const SDL_Rect card{SET_COL_R, SET_CARD_Y, SET_COL_W, SET_R_H};
-                drawCard(g_ren, card, CARD_R);
-                drawText(g_ren, "更新与诊断", SET_RC_X, card.y + 20,
-                         THEME.textDim, g_fontBS);
-                static const char *labels[3] = {"状态控制台", "日志窗口", "自动检查更新"};
-                const bool on[3] = {g_cfg_edit.show_status_console != 0,
-                                    g_cfg_edit.show_log_window != 0,
-                                    g_cfg_edit.auto_check_update != 0};
-                const int ids[3] = {BTN_SET_CONSOLE, BTN_SET_LOGWIN,
-                                    BTN_SET_AUTOCHECK};
-                for (int i = 0; i < 3; i++) {
-                    const int y = SET_TOGGLE_Y0 + i * 40;
-                    const SDL_Rect row{SET_RC_X, y, SET_COL_W - SET_PAD * 2, 32};
-                    if (g_hot == ids[i] || g_press == ids[i])
-                        fillRoundRect(g_ren, row, THEME.radius - 3, THEME.hover);
-                    drawTextV(g_ren, labels[i], row.x, y + 16, THEME.text,
-                              g_font, ALIGN_LEFT);
-                    drawToggle(g_ren, SDL_Rect{row.x + row.w - 44, y + 4, 44, 24}, on[i]);
-                }
-                drawText(g_ren, fitText("控制台开启后，发送端统计在控制台显示。",
-                                        g_fontS, SET_COL_W - SET_PAD * 2),
-                         SET_RC_X, SET_TOGGLE_Y0 + 130, THEME.textDim, g_fontS);
-            }
-            {
-                const SDL_Rect card{BODY_X, SET_UPD_Y, BODY_W, SET_UPD_H};
-                drawCard(g_ren, card, CARD_R);
-                drawText(g_ren, "更新", card.x + 20, card.y + 14,
-                         THEME.textDim, g_fontBS);
-                UpdateInfo ui = updateGetInfo();
-                SDL_Color col = THEME.textDim;
-                std::string txt = updateStatusText(ui, col);
-                drawText(g_ren, fitText(txt, g_fontS, updateTextMaxW(ui)),
-                         card.x + 20, card.y + 40, col, g_fontS);
-                if (ui.state == UpdateState::Downloading) {
-                    int p = updateProgress();
-                    p = p < 0 ? 0 : (p > 100 ? 100 : p);
-                    const SDL_Rect bar{card.x + 20, card.y + 66, 240, 5};
-                    fillRoundRect(g_ren, bar, 2, THEME.surfaceAlt);
-                    if (p > 0) {
-                        const SDL_Rect fill{bar.x, bar.y, bar.w * p / 100, bar.h};
-                        fillRoundRect(g_ren, fill, 2, THEME.primary);
-                    }
-                }
-            }
-        } else if (g_set_tab == 1) {
-        /* ── left column: 画质与编码 ────────────────────────────────────── */
-        {
-            const SDL_Rect card{SET_COL_L, SET_CARD_Y, SET_COL_W, SET_L_H};
+        drawSettingsHeader(g_ren);
+        drawSettingsMenu(g_ren);
+        switch (g_settings_category) {
+        case SettingsCategory::Startup:
+        case SettingsCategory::Sharing:
+            drawSettingsPreferences(g_ren);
+            break;
+        case SettingsCategory::Updates: {
+            drawCard(g_ren, {SET_PANE_X, SET_CARD_Y + SET_UPD_H + 16, SET_PANE_W, 80}, CARD_R);
+            const SDL_Rect card{SET_PANE_X, SET_CARD_Y, SET_PANE_W, SET_UPD_H};
             drawCard(g_ren, card, CARD_R);
-            drawText(g_ren, "画质与编码", SET_LC_X, card.y + 20, THEME.textDim,
-                     g_fontBS);
-            /* Round ? chip — the hit area itself is the ghost button added by
-             * buildButtons(); hover/press only change the disc underneath. */
-            {
-                const SDL_Rect help{SET_HELP_X, SET_HELP_Y, SET_HELP_W,
-                                    SET_HELP_W};
-                const int hcx = help.x + help.w / 2;
-                const int hcy = help.y + help.h / 2;
-                setColor(g_ren, g_press == BTN_SET_QUALITY_HELP ? THEME.press
-                                : g_hot == BTN_SET_QUALITY_HELP  ? THEME.hover
-                                                               : THEME.surfaceAlt);
-                fillCircle(g_ren, hcx, hcy, SET_HELP_W / 2 - 1);
-                drawRing(g_ren, hcx, hcy, SET_HELP_W / 2 - 1, THEME.border);
-                drawTextIn(g_ren, "?", help, THEME.textDim, g_fontS,
-                           ALIGN_CENTER);
+            drawTextV(g_ren, "软件更新", SET_LIST_X, card.y + 28, THEME.text, g_fontBS);
+            const UpdateInfo &ui = g_frame_update;
+            SDL_Color col = THEME.textDim;
+            const auto txt = updateStatusText(ui, col);
+            drawTextV(g_ren, fitText(txt, g_fontS, SET_LIST_W), SET_LIST_X, card.y + 60, col, g_fontS);
+            if (ui.state == UpdateState::Downloading) {
+                int p = updateProgress();
+                p = p < 0 ? 0 : (p > 100 ? 100 : p);
+                const SDL_Rect bar{SET_LIST_X, card.y + 79, SET_LIST_W, 5};
+                fillRoundRect(g_ren, bar, 2, THEME.surfaceAlt);
+                if (p > 0) {
+                    const SDL_Rect fill{bar.x, bar.y, bar.w * p / 100, bar.h};
+                    fillRoundRect(g_ren, fill, 2, THEME.primary);
+                }
             }
-            drawText(g_ren, "编码", SET_LC_X, SET_CODEC_LABEL_Y, THEME.text, g_font);
-
-            std::string vQ = std::to_string(g_cfg_edit.quality);
-            std::string vF = std::to_string(g_cfg_edit.fps_limit) + " fps";
-            std::string vB = (g_cfg_edit.bitrate_kbps == 0)
-                                 ? std::string("质量模式")
-                                 : std::to_string(g_cfg_edit.bitrate_kbps) + " kbps";
-            static const char *kRow[5] = {"画质 (CRF)", "帧率上限", "码率", "缩放",
-                                          "色度"};
-            for (int i = 0; i < 5; i++)
-                drawTextV(g_ren, kRow[i], SET_LC_X, SET_ROW_Y(i) + 16, THEME.text,
-                          g_font, ALIGN_LEFT);
-            const std::string *vals[3] = {&vQ, &vF, &vB};
-            for (int i = 0; i < 3; i++) {
-                const SDL_Rect box{SET_VAL_X, SET_ROW_Y(i), SET_VAL_W, 32};
+            break;
+        }
+        case SettingsCategory::Quality: {
+            drawCard(g_ren, {SET_PANE_X, SET_CARD_Y, SET_PANE_W, SET_ENCODE_H}, CARD_R);
+            drawCard(g_ren, {SET_PANE_X, SET_TRANSFER_Y, SET_PANE_W, SET_TRANSFER_H}, CARD_R);
+            drawTextV(g_ren, "画质与编码", SET_LIST_X, SET_CARD_Y + 28, THEME.text, g_fontBS);
+            drawTextV(g_ren, "编码方式", SET_LIST_X, SET_GRID_Y0 + 17, THEME.text, g_font);
+            const SDL_Rect help{SET_HELP_X, SET_HELP_Y, SET_HELP_W, SET_HELP_W};
+            setColor(g_ren, g_press == BTN_SET_QUALITY_HELP ? THEME.press :
+                            g_hot == BTN_SET_QUALITY_HELP ? THEME.hover : THEME.surfaceAlt);
+            fillCircle(g_ren, help.x + help.w / 2, help.y + help.h / 2, SET_HELP_W / 2);
+            drawTextIn(g_ren, "?", help, THEME.accent, g_fontBS, ALIGN_CENTER);
+            const bool fixed = g_cfg_edit.bitrate_kbps != 0;
+            const char *labels[] = {"画质 (CRF)", "帧率上限", "码率"};
+            const std::string values[] = {
+                fixed ? "由码率控制" : std::to_string(g_cfg_edit.quality),
+                std::to_string(g_cfg_edit.fps_limit) + " fps",
+                fixed ? std::to_string(g_cfg_edit.bitrate_kbps) + " kbps" : "质量模式"
+            };
+            for (int i = 0; i < 3; ++i) {
+                const SDL_Rect box{SET_VALUE_X, SET_ROW_Y(i), SET_VAL_W, 32};
+                drawTextV(g_ren, labels[i], SET_LIST_X, box.y + 16, THEME.text, g_font);
                 fillRoundRect(g_ren, box, THEME.radius - 3, THEME.surfaceAlt);
-                drawTextIn(g_ren, *vals[i], box, THEME.text, g_fontS, ALIGN_CENTER);
+                drawTextIn(g_ren, values[i], box, THEME.text, g_fontS, ALIGN_CENTER);
             }
+            drawTextV(g_ren, "传输", SET_LIST_X, SET_TRANSFER_Y + 28, THEME.text, g_fontBS);
+            drawPreference(g_ren, {SET_LIST_X, SET_TOGGLE_Y0, SET_LIST_W, SET_PREF_H}, BTN_SET_HW,
+                           "硬件加速", g_cfg_edit.hw_accel != 0);
+            drawTextV(g_ren, "缩放", SET_LIST_X, SET_STREAM_Y(1) + 16, THEME.text, g_font);
+            drawTextV(g_ren, "色度", SET_LIST_X, SET_STREAM_Y(2) + 16, THEME.text, g_font);
+            if (g_cfg_edit.chroma == "444" && (g_cfg_edit.hw_accel || g_cfg_edit.codec == "av1"))
+                drawTextV(g_ren, "4:4:4 需使用 H.264 / H.265 软件编码", SET_LIST_X,
+                          SET_TRANSFER_Y + 188, THEME.warning, g_fontS);
+            break;
         }
-
-        /* ── right column: 传输 ─────────────────────────────────────────── */
-        {
-            const SDL_Rect card{SET_COL_R, SET_CARD_Y, SET_COL_W, SET_R_H};
-            drawCard(g_ren, card, CARD_R);
-            drawText(g_ren, "传输", SET_RC_X, card.y + 20, THEME.textDim, g_fontBS);
-            const int y = SET_TOGGLE_Y0;
-            const SDL_Rect row{SET_RC_X, y, SET_COL_W - SET_PAD * 2, 32};
-            if (g_hot == BTN_SET_HW || g_press == BTN_SET_HW)
-                fillRoundRect(g_ren, row, THEME.radius - 3, THEME.hover);
-            drawTextV(g_ren, "硬件加速", row.x, y + 16, THEME.text, g_font, ALIGN_LEFT);
-            drawToggle(g_ren, SDL_Rect{row.x + row.w - 44, y + 4, 44, 24},
-                       g_cfg_edit.hw_accel != 0);
-            drawText(g_ren, fitText("优先使用可用的 GPU 编码器。",
-                                    g_fontS, SET_COL_W - SET_PAD * 2),
-                     SET_RC_X, y + 52, THEME.textDim, g_fontS);
-            drawText(g_ren, fitText("不可用时自动回退到软件编码。",
-                                    g_fontS, SET_COL_W - SET_PAD * 2),
-                     SET_RC_X, y + 76, THEME.textDim, g_fontS);
-            drawText(g_ren, "保存后应用；活动会话按现有通道更新。",
-                     SET_RC_X, y + 112, THEME.textDim, g_fontS);
-        }
-
-        } else {
-            /* ── 接收与安全 ─────────────────────────────────────────────── */
+        case SettingsCategory::Security:
             {
-                const SDL_Rect card{BODY_X, SEC_SWITCH_Y, BODY_W, SEC_SWITCH_H};
+                const SDL_Rect card{SET_PANE_X, SET_CARD_Y, SET_PANE_W, SEC_SWITCH_H};
                 drawCard(g_ren, card, CARD_R);
-                drawText(g_ren, "本次接收", SEC_ROW_X, card.y + 18,
-                         THEME.textDim, g_fontBS);
-                const int y = SEC_TOGGLE_Y(0);
-                if (g_hot == BTN_SET_ALLOW_RECV || g_press == BTN_SET_ALLOW_RECV)
-                    fillRoundRect(g_ren, SDL_Rect{SEC_ROW_X, y, SEC_ROW_W, 32},
-                                  THEME.radius - 3, THEME.hover);
-                drawTextV(g_ren, "允许其他设备连接到此电脑", SEC_ROW_X + 4, y + 16,
-                          THEME.text, g_font, ALIGN_LEFT);
-                drawToggle(g_ren,
-                           SDL_Rect{SEC_ROW_X + SEC_ROW_W - 48, y + 4, 44, 24},
-                           receiveRunning());
-                {
-                    const int cy = SEC_TOGGLE_Y(1);
-                    if (g_hot == BTN_SET_CLIPBOARD || g_press == BTN_SET_CLIPBOARD)
-                        fillRoundRect(g_ren,
-                                      SDL_Rect{SEC_ROW_X, cy, SEC_ROW_W, 32},
-                                      THEME.radius - 3, THEME.hover);
-                    drawTextV(g_ren, "连接时同步剪切板（文本 / 图片 / 文件）",
-                              SEC_ROW_X + 4, cy + 16, THEME.text, g_font,
-                              ALIGN_LEFT);
-                    drawToggle(g_ren,
-                               SDL_Rect{SEC_ROW_X + SEC_ROW_W - 48, cy + 4,
-                                        44, 24},
-                               g_cfg_edit.clipboard_sync != 0);
-                }
-                drawText(g_ren, std::string("当前状态：") + recvStateLabel(g_recv_state),
-                         SEC_ROW_X + 4, SEC_SWITCH_Y + 136,
-                         recvStateColor(g_recv_state), g_fontS);
-                drawText(g_ren, "双向同步文本、图片与普通文件；文件会立即复制到本机临时目录，受大小限制。",
-                         SEC_ROW_X + 4, SEC_SWITCH_Y + 158,
-                         THEME.textDim, g_fontS);
+                drawText(g_ren, "本次接收", SET_LIST_X, card.y + 16, THEME.text, g_fontBS);
+                const RecvView rv = recvView();
+                drawTextV(g_ren, recvStateLabel(rv.state), SET_LIST_X + 84, card.y + 27,
+                          recvStateColor(rv.state), g_fontS);
+                if (rv.state == RSV_FAILED)
+                    drawTextV(g_ren, fitText(recvStateDetail(rv), g_fontS, SET_LIST_W - 184),
+                              SET_LIST_X + 168, card.y + 27, THEME.danger, g_fontS);
+                drawPreference(g_ren, {SET_LIST_X, SEC_TOGGLE_Y, SET_LIST_W, SET_PREF_H},
+                               BTN_SET_ALLOW_RECV, "允许其他设备连接到此电脑", receiveRunning());
+                drawTextV(g_ren, "立即生效", SET_LIST_R - 64, SEC_TOGGLE_Y + SET_PREF_H / 2,
+                          THEME.textDim, g_fontS, ALIGN_RIGHT);
             }
 
             {
-                const SDL_Rect card{BODY_X, SEC_AUTH_Y, BODY_W, SEC_AUTH_H};
+                const SDL_Rect card{SET_PANE_X, SEC_AUTH_Y, SET_PANE_W, SEC_AUTH_H};
                 drawCard(g_ren, card, CARD_R);
-                drawText(g_ren, "连接授权方式", SEC_ROW_X, card.y + 18,
-                         THEME.textDim, g_fontBS);
+                drawText(g_ren, "连接授权方式", SET_LIST_X, card.y + 18,
+                         THEME.text, g_fontBS);
 
                 static const char *kPolicy[3] = {
                     "允许任意连接",
                     "仅允许密码连接",
                     "每次手动授权（推荐）"};
-                static const char *kPolicySub[3] = {
-                    "同一网络中任何人都可以连接，不需要任何确认",
-                    "知道连接密码的设备才能连接",
-                    "每次连接都需要你在本机弹窗确认"};
                 const int cur = (g_cfg_edit.auth_mode == "open")     ? 0
                                 : (g_cfg_edit.auth_mode == "password") ? 1
                                                                        : 2;
                 for (int i = 0; i < 3; i++) {
                     const int y = SEC_POLICY_Y(i);
-                    const SDL_Rect row{SEC_ROW_X, y, SEC_ROW_W, 38};
-                    if (cur == i) fillRoundRect(g_ren, row, THEME.radius - 4,
-                                                THEME.surfaceAlt);
-                    /* radio mark */
-                    setColor(g_ren, cur == i ? THEME.primary : THEME.border);
-                    fillCircle(g_ren, SEC_POLICY_X, y + 15, 7);
-                    if (cur == i) {
-                        setColor(g_ren, THEME.bg);
-                        fillCircle(g_ren, SEC_POLICY_X, y + 15, 3);
-                    }
-                    drawText(g_ren, kPolicy[i], SEC_POLICY_X + 18, y + 2,
-                             THEME.text, g_fontS);
-                    drawText(g_ren, kPolicySub[i], SEC_POLICY_X + 18, y + 20,
-                             i == 0 ? THEME.danger : THEME.textDim, g_fontS);
+                    const SDL_Rect row{SET_LIST_X, y, SET_LIST_W, 38};
+                    if (cur == i || g_hot == kAuthModeBtn[i])
+                        fillRoundRect(g_ren, row, THEME.radius, cur == i ? THEME.primaryTint : THEME.hover);
+                    setColor(g_ren, cur == i ? THEME.accent : THEME.border);
+                    fillCircle(g_ren, SEC_POLICY_X, y + 19, 7);
+                    setColor(g_ren, cur == i ? THEME.primaryTint : THEME.surface);
+                    fillCircle(g_ren, SEC_POLICY_X, y + 19, cur == i ? 3 : 5);
+                    drawTextV(g_ren, kPolicy[i], SEC_POLICY_X + 20, y + 19,
+                              cur == i ? THEME.accent : THEME.text, g_font);
                 }
 
-                /* password record row: only meaningful in 密码 mode */
-                const bool pwMode = (cur == 1);
-                drawText(g_ren, "连接密码", SEC_ROW_X + 4, SEC_PW_ROW_Y,
-                         pwMode ? THEME.text : THEME.textDim, g_fontS);
                 const bool havePw = !g_cfg_edit.auth_hash.empty();
-                drawText(g_ren, havePw ? "已设置（4–8 个字符）" : "尚未设置",
-                         SEC_ROW_X + 92, SEC_PW_ROW_Y,
-                         havePw ? THEME.textDim
-                                : (pwMode ? THEME.warning : THEME.textDim), g_fontS);
-                drawText(g_ren, "密码只用于连接准入，画面传输并未加密",
-                         SEC_ROW_X + 4, SEC_PW_ROW_Y + 30, THEME.textDim, g_fontS);
-                if (cur == 0)
-                    drawText(g_ren,
-                             "风险：任何能访问本机的设备都会直接接入，请只在完全可信的网络中使用",
-                             SEC_ROW_X + 4, SEC_PW_ROW_Y + 54, THEME.danger,
-                             g_fontS);
+                drawTextV(g_ren, "连接密码", SET_LIST_X + 4, SEC_PW_ROW_Y + 6, THEME.text, g_font);
+                drawTextV(g_ren, havePw ? "已设置" : "未设置", SET_LIST_X + 92, SEC_PW_ROW_Y + 6,
+                          cur == 1 && !havePw ? THEME.warning : THEME.textDim, g_fontS);
+                drawTextV(g_ren, cur == 0 ? "任何设备无需验证即可接入，仅限可信网络" : "画面和文件均未加密",
+                          SET_LIST_X + 4, SEC_PW_ROW_Y + 46, cur == 0 ? THEME.danger : THEME.textDim, g_fontS);
             }
+            break;
+        }
+        for (const auto &pref : kPreferences) {
+            if (pref.category != g_settings_category) continue;
+            const auto r = pref.rect();
+            const bool on = g_cfg_edit.*(pref.value) != 0;
+            drawPreference(g_ren, r, pref.id, pref.label, on, pref.enabled());
+            if (on && pref.id == BTN_SET_FILEXFER_ACCEPT && g_cfg_edit.auth_mode == "open")
+                drawTextV(g_ren, "无需验证即可读写本机文件", r.x + r.w - 64, r.y + r.h / 2,
+                          THEME.warning, g_fontS, ALIGN_RIGHT);
+            if (on && pref.id == BTN_SET_CLIPBOARD)
+                drawTextV(g_ren, "复制的文件会自动传到对端", r.x + r.w - 64, r.y + r.h / 2,
+                          THEME.textDim, g_fontS, ALIGN_RIGHT);
         }
 
-        /* ── 保存设置 / 恢复默认 / 取消 ─────────────────────────────────── */
+        if (g_sender.active) {
+            const bool stitch = g_child_mode == SEND_STITCH;
+            const bool restart = stitch ? g_cfg_edit.file_drop_send != g_cfg.file_drop_send :
+                g_cfg.show_status_console && buildSetpLine(g_cfg_edit, g_live_params).size() > 4;
+            if (restart)
+                drawTextV(g_ren, stitch ? "保存后将重新连接拼接" : "保存后将重启发送端",
+                          BODY_X + 164, SET_ACT_Y + SET_ACT_H / 2, THEME.warning, g_fontS);
+        }
         break;
     }
     }
@@ -8213,22 +8172,17 @@ static void renderScreen(int mousex, int mousey)
     for (size_t i = 0; i < g_modal_button_begin && i < g_buttons.size(); i++)
         drawButton(g_ren, g_buttons[i]);
 
-    /* dot on the 设置 nav item while an update is pending */
-    {
-        UpdateInfo ui = updateGetInfo();
-        const bool dot = (ui.state == UpdateState::Downloaded) ||
-                         (ui.state == UpdateState::Available && !updateIsIgnored(ui));
-        if (dot) {
-            setColor(g_ren, ui.state == UpdateState::Downloaded ? THEME.success
-                                                                : THEME.danger);
-            fillCircle(g_ren, NAV_ITEM_X + NAV_ITEM_W - 8, NAV_SET_Y + 22, 5);
-        }
+    if (homeHasNotice()) {
+        setColor(g_ren, g_frame_update.state == UpdateState::Downloaded ? THEME.success
+                                                                       : THEME.danger);
+        fillCircle(g_ren, NAV_ITEM_X + NAV_ITEM_W - 10, NAV_SET_Y + 10, 4);
     }
 
     switch (topModal()) {
     case MODAL_AUTH:
     case MODAL_PW:
     case MODAL_SETPW:
+    case MODAL_HISTORY:
     case MODAL_DISCARD:
         drawAuthDialogs(g_ren);
         break;
@@ -8362,6 +8316,26 @@ static void openQualityHelp()
     g_status_tone = StatusTone::Info;
 }
 
+/* 只接受完整的 IPv4，避免把地址加端口、网址或多行剪贴板拼成另一个地址。 */
+static void pasteManualAddress()
+{
+    char *text = SDL_GetClipboardText();
+    std::string ip = text ? text : "";
+    SDL_free(text);
+    const size_t first = ip.find_first_not_of(" \t\r\n");
+    if (first != std::string::npos)
+        ip = ip.substr(first, ip.find_last_not_of(" \t\r\n") - first + 1);
+    if (!validIPv4Address(ip)) {
+        g_status_note = "请粘贴不含端口的 IPv4 地址";
+        g_status_tone = StatusTone::Error;
+        g_manual_field_error = true;
+        return;
+    }
+    g_manual_ip = ip;
+    g_manual_field_error = false;
+    g_status_note.clear();
+}
+
 static void onButton(int id, bool file_window = false)
 {
     /* Exactly one modal owns the input — the same one buildButtons() rendered
@@ -8382,6 +8356,23 @@ static void onButton(int id, bool file_window = false)
         else if (id == BTN_SETPW_CANCEL)   closeSetPwAsk();
         else if (id == BTN_SETPW_SHOW)     g_set_pw.show = !g_set_pw.show;
         return;
+    case MODAL_HISTORY:
+        if (id == BTN_HIST_CANCEL) g_history_confirm = false;
+        if (id == BTN_HIST_CONFIRM) {
+            const bool all = g_pending_remove.ip.empty();
+            if (all) historyClear();
+            else historyDelete(g_pending_remove.ip, g_pending_remove.port);
+            g_hist = historyLoad();
+            const bool failed = all ? !g_hist.empty() : std::any_of(g_hist.begin(), g_hist.end(),
+                [](const HistEntry &e) {
+                    return e.ip == g_pending_remove.ip && e.port == g_pending_remove.port;
+                });
+            g_status_note = failed ? "未能移除记录，请检查历史文件的写入权限" : "";
+            g_status_tone = failed ? StatusTone::Error : StatusTone::Info;
+            g_history_confirm = false;
+            scrollDeviceList(0);
+        }
+        return;
     case MODAL_DISCARD:
         if (id == BTN_DISCARD_KEEP) {
             g_discard_open = false;
@@ -8393,7 +8384,27 @@ static void onButton(int id, bool file_window = false)
     default:
         break;
     }
-    /* Live side switch on the home stitch card */
+    if (g_screen == SCR_SETTINGS && !file_window) {
+        for (const auto &section : kSettingsSections) {
+            if (id == section.id) {
+                if (section.category != g_settings_category) selectSettingsCategory(section.category);
+                return;
+            }
+        }
+        for (const auto &pref : kPreferences) {
+            if (pref.category != g_settings_category || id != pref.id || !pref.enabled()) continue;
+            auto &value = g_cfg_edit.*(pref.value);
+            value = !value;
+            g_status_note.clear();
+            g_status_tone = StatusTone::Info;
+            if (id == BTN_SET_LOGWIN) {
+                if (value) openLogWindow();
+                else closeLogWindow();
+            }
+            return;
+        }
+    }
+    /* 在主页直接切换拼接方向。 */
     if (id >= BTN_STITCH_SWITCH_BASE && id < BTN_STITCH_SWITCH_BASE + 4) {
         const int side = id - BTN_STITCH_SWITCH_BASE;
         const std::string key = kStitchSideKey[side];
@@ -8454,6 +8465,12 @@ static void onButton(int id, bool file_window = false)
 
     switch (id) {
     case BTN_NAV_HOME:
+        if (g_screen == SCR_MANUAL_IP) {
+            SDL_StopTextInput();
+            g_manual_field_error = false;
+            g_status_note.clear();
+        }
+        if (g_searching) cancelSearch();
         /* A detached page owns its own window; navigating the main window must
          * not end that session. */
         if (g_file_open && !g_file_detached) closeFileTransfer();
@@ -8461,27 +8478,26 @@ static void onButton(int id, bool file_window = false)
         else                          setScreen(SCR_HOME);
         break;
     case BTN_NAV_SETTINGS:
+        if (g_screen == SCR_MANUAL_IP) SDL_StopTextInput();
         if (g_file_open && !g_file_detached) closeFileTransfer();
-        /* Only re-snapshot when arriving from another screen. openSettings()
-         * does g_cfg_edit = g_cfg, so re-clicking the tab that is already open
-         * used to throw away every pending edit with no visible cause — the
-         * 画质 box just snapped back to its saved value. */
         if (g_screen != SCR_SETTINGS) openSettings();
         break;
-    case BTN_HOME_RECEIVE:
     case BTN_HOME_CONNECT:
-        g_status_note.clear();
-        startSearch();
-        break;
-    case BTN_HOME_SEND:
-        g_status_note.clear();
+    case BTN_FOUND_RESEARCH:
+    case BTN_NF_CONTINUE:
         startSearch();
         break;
     case BTN_HOME_RECV_START:
         launchReceiver();
         break;
     case BTN_HOME_RECV_DETAIL:
-        setScreen(SCR_RECEIVING);
+        g_recv_details_open = !g_recv_details_open;
+        break;
+    case BTN_RECV_COPY_IP:
+        if (!g_local_ip.empty()) {
+            g_copy_ok = SDL_SetClipboardText(g_local_ip.c_str()) == 0;
+            g_copy_until = SDL_GetTicks() + 1800;
+        }
         break;
     case BTN_HOME_RECEIVE_STOP:
         stopReceiver();
@@ -8510,29 +8526,23 @@ static void onButton(int id, bool file_window = false)
         g_status_tone = StatusTone::Info;
         break;
 
-    case BTN_RECV_STOP:
-        stopReceiver();
-        break;
     case BTN_RECV_LOG:
         toggleLogWindow();
         break;
-    case BTN_RECV_DETAILS:
-        g_recv_details_open = !g_recv_details_open;
-        break;
 
-    case BTN_SEARCH_CANCEL:
-        ++g_search_generation;
-        g_search_cancel = true;
-        g_searching = false;
+    case BTN_SEARCH_HOME:
+        cancelSearch();
+        g_status_note.clear();
         setScreen(SCR_HOME);
         break;
 
-    case BTN_FOUND_RESEARCH:
-        g_status_note.clear();
-        startSearch();
+    case BTN_PAGE_PREV:
+    case BTN_PAGE_NEXT:
+        scrollDeviceList(id == BTN_PAGE_PREV ? -1 : 1, true);
         break;
     case BTN_FOUND_MANUAL:
     case BTN_NF_MANUAL:
+        g_manual_origin = g_screen == SCR_FOUND || g_screen == SCR_NOT_FOUND ? g_screen : SCR_HOME;
         g_manual_ip.clear();
         g_manual_field_error = false;
         g_status_note.clear();
@@ -8540,14 +8550,9 @@ static void onButton(int id, bool file_window = false)
         setScreen(SCR_MANUAL_IP);
         break;
 
-    case BTN_NF_CONTINUE:
-        g_status_note.clear();
-        startSearch();
+    case BTN_MANUAL_PASTE:
+        pasteManualAddress();
         break;
-    case BTN_NF_QUIT:
-        requestQuit();
-        break;
-
     case BTN_MANUAL_CONNECT: {
         std::string ip = g_manual_ip;
         if (ip.empty()) {
@@ -8564,10 +8569,13 @@ static void onButton(int id, bool file_window = false)
         }
         g_manual_field_error = false;
         if (!testTcpConnection(ip, 8081, 1500)) {
-            g_status_note = "无法连接 " + ip + ":8081";
+            g_status_note = "无法连接 " + ip + "，请检查网络和接收开关";
             g_status_tone = StatusTone::Error;
             break;
         }
+        /* 用户已选择手动地址，丢弃仍在队列中的这一轮搜索结果。 */
+        cancelSearch();
+        g_found_scroll = 0;
         {
             std::lock_guard<std::mutex> lk(g_dev_mtx);
             g_devices.clear();
@@ -8583,7 +8591,8 @@ static void onButton(int id, bool file_window = false)
         SDL_StopTextInput();
         g_manual_field_error = false;
         g_status_note.clear();
-        setScreen(SCR_HOME);
+        g_status_tone = StatusTone::Info;
+        setScreen(g_manual_origin);
         break;
 
     /* settings */
@@ -8611,56 +8620,6 @@ static void onButton(int id, bool file_window = false)
     case BTN_SET_BITRATE_INC:
         g_cfg_edit.bitrate_kbps = std::min(100000, g_cfg_edit.bitrate_kbps + 1000);
         break;
-    case BTN_SET_CONSOLE:
-        g_cfg_edit.show_status_console = !g_cfg_edit.show_status_console;
-        /* The flag is read when a child is spawned; a running receiver keeps
-         * the mode it was started with. Say so instead of implying it is live. */
-        if (g_receiver.active)
-            g_status_note = "状态控制台将在下次启动接收时生效";
-        break;
-    case BTN_SET_LOGWIN:
-        g_cfg_edit.show_log_window = !g_cfg_edit.show_log_window;
-        if (g_cfg_edit.show_log_window) openLogWindow();
-        else closeLogWindow();
-        break;
-    case BTN_SET_AUTOSTART:
-        g_cfg_edit.auto_start = !g_cfg_edit.auto_start;
-        break;
-    case BTN_SET_AUTORECV:
-        g_cfg_edit.auto_receive = !g_cfg_edit.auto_receive;
-        /* 自动开启接收 is a next-launch preference only — never toggle the
-         * service from here (PRD: 手动开关只改变当前状态). */
-        g_status_note = "「自动开启接收」只影响下次启动，本次不会开启或关闭接收";
-        break;
-    case BTN_SET_FILEDROP_ACCEPT:
-        g_cfg_edit.file_drop_accept = !g_cfg_edit.file_drop_accept;
-        g_status_note = "文件投放只复制，不会移动或删除源文件";
-        break;
-    case BTN_SET_FILEDROP_SEND:
-        g_cfg_edit.file_drop_send = !g_cfg_edit.file_drop_send;
-        g_status_note = "拖拽文件到屏幕边缘即可复制到对端";
-        break;
-    case BTN_SET_FILEXFER_ACCEPT:
-        g_cfg_edit.file_transfer_accept = !g_cfg_edit.file_transfer_accept;
-        g_status_note = "允许已授权设备浏览、上传和下载文件";
-        break;
-    case BTN_SET_FILEXFER_DETACH:
-        g_cfg_edit.file_transfer_detach = !g_cfg_edit.file_transfer_detach;
-        g_status_note = g_cfg_edit.file_transfer_detach
-                            ? "下次打开文件传输页时使用独立窗口"
-                            : "下次打开文件传输页时嵌入主窗口";
-        break;
-    case BTN_SET_CLIPBOARD:
-        g_cfg_edit.clipboard_sync = !g_cfg_edit.clipboard_sync;
-        g_status_note = g_cfg_edit.clipboard_sync
-                            ? "连接期间与对端双向同步文本、图片与文件剪切板"
-                            : "已关闭剪切板同步";
-        break;
-    case BTN_SET_TAB_BASE:
-    case BTN_SET_TAB_BASE + 1:
-    case BTN_SET_TAB_BASE + 2:
-        g_set_tab = id - BTN_SET_TAB_BASE;
-        break;
     case BTN_SET_ALLOW_RECV: {
         /* The switch is the live run state: start/stop now, and stay on this
          * settings page. 保存设置 later only reloads the policy of a running
@@ -8678,6 +8637,8 @@ static void onButton(int id, bool file_window = false)
     case BTN_SET_POLICY_MANUAL: {
         const int idx = id - BTN_SET_POLICY_OPEN;
         g_cfg_edit.auth_mode = kAuthModeKey[idx];
+        g_status_note.clear();
+        g_status_tone = StatusTone::Info;
         /* 密码 mode without a record is not a usable policy: open the editor
          * now rather than letting 保存设置 fail later. */
         if (idx == 1 && g_cfg_edit.auth_hash.empty()) openSetPwAsk();
@@ -8687,11 +8648,7 @@ static void onButton(int id, bool file_window = false)
         openSetPwAsk();
         break;
     case BTN_HOME_RECV_SETTINGS:
-        openSettings();
-        g_set_tab = 2;
-        break;
-    case BTN_SET_AUTOCHECK:
-        g_cfg_edit.auto_check_update = !g_cfg_edit.auto_check_update;
+        openSettings(SettingsCategory::Security);
         break;
     case BTN_SET_UPD_IGNORE: {
         UpdateInfo ui = updateGetInfo();
@@ -8723,7 +8680,7 @@ static void onButton(int id, bool file_window = false)
         if (!updateOpenReleasePage()) logPush("[gui] 打开浏览器失败");
         break;
     case BTN_UPD_NOTICE:
-        openSettings();
+        openSettings(SettingsCategory::Updates);
         break;
     case BTN_HDR_UPDATE: {
         UpdateInfo ui = updateGetInfo();
@@ -8756,6 +8713,7 @@ static void onButton(int id, bool file_window = false)
         requestWindowClose();
         break;
     case BTN_SET_OK: {
+        if (g_screen != SCR_SETTINGS || (!settingsDirty() && !g_settings_retry)) break;
         /* 仅允许密码连接 is only a policy when a usable KDF record exists.
          * Refusing here keeps a half-configured receiver from either rejecting
          * every peer or (on an older build) degrading to 任意连接. */
@@ -8768,8 +8726,9 @@ static void onButton(int id, bool file_window = false)
                 mivaraAuthRecordUsable(hash, salt,
                                        (uint32_t)g_cfg_edit.auth_iter, &why);
             if (!ok) {
-                g_set_tab = 2;
+                selectSettingsCategory(SettingsCategory::Security);
                 g_status_note = "请先设置连接密码，再启用「仅允许密码连接」";
+                g_status_tone = StatusTone::Error;
                 break;
             }
         }
@@ -8896,26 +8855,33 @@ static void onButton(int id, bool file_window = false)
             return;
         }
         if (reloadFailed) {
+            g_settings_retry = true;
             g_status_tone = StatusTone::Error;
             g_screen = SCR_SETTINGS;
             break;
         }
         g_screen = resolveHomeScreen();
+        if (g_screen == SCR_MANUAL_IP) SDL_StartTextInput();
         break;
     }
     case BTN_SET_CANCEL:
-        cancelSettings(false);
+        requestLeaveSettings(false);
         break;
-    case BTN_SET_RESET:
+    case BTN_SET_RESET: {
+        const bool previewLog = g_cfg_edit.show_log_window != 0;
         g_cfg_edit = AppConfig{};
+        /* 手工配置的更新代理不属于可编辑项，恢复后不覆盖。 */
+        g_cfg_edit.update_proxy = g_cfg.update_proxy;
         themeSetMode(ThemeMode::System);
-        if (g_log_open) closeLogWindow();
-        g_status_note = "已恢复默认值，保存后生效";
+        if (g_log_open && previewLog) closeLogWindow();
+        g_status_note = settingsDirty() ? "默认值将在保存后生效" : "已是默认设置";
         g_status_tone = StatusTone::Info;
         break;
+    }
 
     case BTN_FILE_BACK:
         closeFileTransfer();
+        setScreen(g_files_origin);
         break;
     case BTN_FILE_DETACH:
         fileToggleDetached();
@@ -9007,9 +8973,10 @@ static void onButton(int id, bool file_window = false)
         break;
 
     case BTN_HIST_CLEAR:
-        historyClear();
-        g_hist.clear();
-        g_hist_scroll = 0;
+        if (!g_hist.empty()) {
+            g_pending_remove = HistEntry{};
+            g_history_confirm = true;
+        }
         break;
 
     default:
@@ -9051,19 +9018,17 @@ static void onButton(int id, bool file_window = false)
             fileRemoveTask(id - BTN_FILE_TASK_REMOVE_BASE);
             break;
         }
-        /* device rows: BTN_DEV_BASE + idx*10 + 1(投屏) / +2(扩展) / +3(拼接) */
-        if (id >= BTN_DEV_BASE && id < BTN_HIST_BASE) {
-            int rel = id - BTN_DEV_BASE;
-            int idx = rel / 10;
-            int kind = rel % 10;
-            std::vector<DiscoveredDevice> devs;
-            {
-                std::lock_guard<std::mutex> lk(g_dev_mtx);
-                devs = g_devices;
+        if (id >= BTN_DEV_BASE && id < BTN_DEV_BASE + FOUND_VISIBLE * 10) {
+            const int rel = id - BTN_DEV_BASE;
+            /* 滚轮和单击可能同批到达，只能操作用户实际看到的那一行。 */
+            const int idx = g_painted_found_scroll + rel / 10;
+            const int kind = rel % 10;
+            if (g_screen == SCR_FOUND && idx < (int)g_devices.size()) {
+                const auto &device = g_devices[idx];
+                if (kind == 5) openFileTransfer(device.ip_address, device.name);
+                else if (kind >= 1 && kind <= 3)
+                    launchStream(device.ip_address, device.tcp_port, kind - 1, device.name);
             }
-            if (idx >= 0 && idx < (int)devs.size() && kind >= 1 && kind <= 3)
-                launchStream(devs[idx].ip_address, devs[idx].tcp_port,
-                             kind - 1, devs[idx].name);
             break;
         }
         /* history rows: +0(row) / +1 投屏 / +2 扩展 / +3 拼接 / +4 删除 / +5 文件 */
@@ -9074,13 +9039,8 @@ static void onButton(int id, bool file_window = false)
             if (idx >= 0 && idx < (int)g_hist.size()) {
                 const HistEntry &e = g_hist[idx];
                 if (kind == 4) {
-                    historyDelete(e.ip, e.port);
-                    g_hist = historyLoad();
-                    /* Clamp to the last full page, not to the entry count —
-                     * otherwise deleting a middle entry leaves a blank list. */
-                    const int maxScroll =
-                        std::max(0, (int)g_hist.size() - homeHistVisible());
-                    if (g_hist_scroll > maxScroll) g_hist_scroll = maxScroll;
+                    g_pending_remove = e;
+                    g_history_confirm = true;
                 } else if (kind == 5) {
                     openFileTransfer(e.ip, e.name);
                 } else if (kind >= 1 && kind <= 3) {
@@ -9146,7 +9106,7 @@ int main(int argc, char *argv[])
         /* The layout is fixed, so scaling must never push the window past the
          * screen: at 125% on a 768-tall panel the bottom row (保存设置 / 取消)
          * would land off-screen with no way to reach it. Round DOWN to the
-         * previous quarter step, and never below 1:1 — an unscaled 880x700
+         * previous quarter step, and never below 1:1 — an unscaled 992x700
          * window is the most this layout can promise. */
         SDL_Rect usable{};
         if (SDL_GetDisplayUsableBounds(0, &usable) == 0 &&
@@ -9161,10 +9121,10 @@ int main(int argc, char *argv[])
     }
 
     g_font   = openFont(uiPx(FONT_BODY));       /* 16 — row labels, values  */
-    g_fontL  = openFont(uiPx(FONT_DISPLAY));    /* 30 — screen titles       */
-    g_fontS  = openFont(uiPx(FONT_SMALL));      /* 13 — captions, chips     */
+    g_fontL  = openFontBold(uiPx(FONT_DISPLAY));
+    g_fontS  = openFont(uiPx(FONT_SMALL));
     g_fontB  = openFontBold(uiPx(FONT_TITLE));  /* 22 — card titles         */
-    g_fontBS = openFontBold(uiPx(FONT_SMALL + 2));  /* 15 — buttons         */
+    g_fontBS = openFontBold(uiPx(FONT_BODY));
     if (!g_font || !g_fontL || !g_fontS || !g_fontB || !g_fontBS) {
         std::cerr << "找不到中文字体（msyh/simhei/NotoSansCJK）\n";
         TTF_Quit(); SDL_Quit();
@@ -9231,8 +9191,7 @@ int main(int argc, char *argv[])
     ensureMainWindowTaskbarEntry();
     applyRoundedWindowCorners();
 #endif
-    /* Required by fillRoundRect: the tint chips, hairlines and the stacked
-     * drop shadow all rely on SDL honouring the alpha channel. */
+    /* 细线、半透明填充和投影都需要混合。 */
     SDL_SetRenderDrawBlendMode(g_ren, SDL_BLENDMODE_BLEND);
     /* Every shape primitive below is in logical units; this is what maps them
      * onto the larger back buffer. */
@@ -9352,14 +9311,10 @@ int main(int argc, char *argv[])
                     int mx = 0, my = 0;
                     SDL_GetMouseState(&mx, &my);
                     fileScrollWheel(dir, uiCoord(mx), uiCoord(my), false);
-                } else if (g_screen == SCR_HOME && !g_hist.empty()) {
-                    int dir = ev.wheel.y;
-                    if (ev.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) dir = -dir;
-                    g_hist_scroll -= dir;
-                    int maxScroll =
-                        std::max(0, (int)g_hist.size() - homeHistVisible());
-                    if (g_hist_scroll < 0) g_hist_scroll = 0;
-                    if (g_hist_scroll > maxScroll) g_hist_scroll = maxScroll;
+                } else if (topModal() == MODAL_NONE &&
+                           (g_screen == SCR_HOME || g_screen == SCR_FOUND)) {
+                    const int dir = ev.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -ev.wheel.y : ev.wheel.y;
+                    scrollDeviceList(-dir);
                 }
             }
             else if (ev.type == SDL_MOUSEBUTTONDOWN &&
@@ -9574,28 +9529,45 @@ int main(int argc, char *argv[])
                         answerAuthAsk(false);   /* default answer is 拒绝 */
                     continue;
                 }
+                if (modal == MODAL_HISTORY) {
+                    if (ev.key.keysym.sym == SDLK_ESCAPE) g_history_confirm = false;
+                    continue;
+                }
                 if (modal == MODAL_DISCARD) {
                     if (ev.key.keysym.sym == SDLK_ESCAPE)
                         g_discard_open = false;
                     continue;
                 }
+                if (g_screen == SCR_SETTINGS && !ev.key.repeat && ev.key.keysym.sym == SDLK_s &&
+                    (ev.key.keysym.mod & (KMOD_CTRL | KMOD_GUI))) {
+                    onButton(BTN_SET_OK);
+                    continue;
+                }
                 if (ev.key.keysym.sym == SDLK_ESCAPE) {
                     if (g_screen == SCR_MANUAL_IP) {
-                        SDL_StopTextInput();
-                        g_manual_field_error = false;
-                        g_status_note.clear();
-                        g_status_tone = StatusTone::Info;
-                        setScreen(SCR_HOME);
+                        onButton(BTN_MANUAL_BACK);
+                    } else if (g_screen == SCR_HOME && g_recv_details_open) {
+                        g_recv_details_open = false;
+                    } else if (g_screen == SCR_SEARCHING || g_screen == SCR_FOUND ||
+                               g_screen == SCR_NOT_FOUND) {
+                        onButton(BTN_SEARCH_HOME);
                     } else if (g_screen == SCR_SETTINGS) {
-                        requestLeaveSettings(false);
+                        if (!ev.key.repeat) requestLeaveSettings(false);
                     } else if (g_screen == SCR_FILES) {
-                        closeFileTransfer();
-                        setScreen(SCR_HOME);
+                        onButton(BTN_FILE_BACK);
                     } else if (g_screen != SCR_HOME) {
                         /* Session screens return to Home without stopping the
                          * child; stopping stays an explicit button action. */
                         setScreen(SCR_HOME);
                     }
+                }
+                else if ((g_screen == SCR_HOME || g_screen == SCR_FOUND) &&
+                         (ev.key.keysym.sym == SDLK_PAGEUP || ev.key.keysym.sym == SDLK_PAGEDOWN)) {
+                    onButton(ev.key.keysym.sym == SDLK_PAGEUP ? BTN_PAGE_PREV : BTN_PAGE_NEXT);
+                }
+                else if (g_screen == SCR_MANUAL_IP && ev.key.keysym.sym == SDLK_v &&
+                         (ev.key.keysym.mod & (KMOD_CTRL | KMOD_GUI))) {
+                    pasteManualAddress();
                 }
                 else if (g_screen == SCR_MANUAL_IP &&
                          ev.key.keysym.sym == SDLK_BACKSPACE) {
@@ -9604,7 +9576,7 @@ int main(int argc, char *argv[])
                     if (!g_manual_ip.empty()) g_manual_ip.pop_back();
                 }
                 else if (g_screen == SCR_MANUAL_IP &&
-                         ev.key.keysym.sym == SDLK_RETURN) {
+                         (ev.key.keysym.sym == SDLK_RETURN || ev.key.keysym.sym == SDLK_KP_ENTER)) {
                     onButton(BTN_MANUAL_CONNECT);
                 }
             }
@@ -9788,10 +9760,6 @@ int main(int argc, char *argv[])
             }
             g_recv_started_at = 0;
             logPush("[gui] 接收服务意外退出：" + receiverErrorText(err));
-            if (g_screen == SCR_RECEIVING) {
-                g_status_note = "接收服务已退出：" + receiverErrorText(err);
-                setScreen(SCR_HOME);
-            }
         }
 
         /* tray requests: 显示主界面 / 退出 / a history host from the menu
@@ -9973,6 +9941,8 @@ int main(int argc, char *argv[])
     if (g_font)  TTF_CloseFont(g_font);
     if (g_fontL) TTF_CloseFont(g_fontL);
     if (g_fontS) TTF_CloseFont(g_fontS);
+    if (g_fontB) TTF_CloseFont(g_fontB);
+    if (g_fontBS) TTF_CloseFont(g_fontBS);
     TTF_Quit();
     dropMasks(g_ren);           /* a mask texture may not outlive its renderer */
     SDL_DestroyRenderer(g_ren);

@@ -5,12 +5,8 @@
  * every widget reads its colours from the single Theme instance returned by
  * theme(). Nothing in app.cpp may hardcode a colour.
  *
- * Palette provenance: the tokens are derived from NetEase's UU远程 product
- * palette (uuyc.163.com) — light page #f2f2f7, near-black ink #2f2f30, a single
- * confident blue, generous rounding, quiet borders. Contrast was then tuned so
- * every text/background pair used by the UI clears WCAG AA (4.5:1 for body
- * text, 3:1 for large text and UI edges) in BOTH modes; see the ratios recorded
- * next to each palette below.
+ * 亮色和暗色共用同一套层级。区分面板分隔线和输入框边界，也区分
+ * 蓝底按钮与用作文字的强调色，避免暗色下蓝字对比度不足。
  *
  * "Follow system" reads the OS light/dark preference. Only Windows offers a
  * cheap change signal (a registry DWORD), so that is the only platform polled
@@ -22,14 +18,10 @@
 
 #include <SDL2/SDL.h>
 
-/**
- * Semantic colour tokens. This is a design system, not a per-screen shopping
- * list: a few tokens are currently unused (inputBg, successSoft, dangerSoft,
- * the danger/warning tints) and are kept because they complete a set whose
- * contrast has been validated — add a chip by picking the tint pair, do not
- * re-derive one. Every token that IS used is contrast-checked in both modes;
- * see the ratios recorded next to the palettes in theme.cpp.
- */
+/* 插画按从远到近的顺序叠放山脊，日景和夜景共用构图。 */
+struct Landscape {
+    SDL_Color sky, haze, sun, ridge, hills, foreground, frame, stand;
+};
 struct Theme
 {
     /* surfaces */
@@ -54,7 +46,9 @@ struct Theme
     SDL_Color textDim;
     SDL_Color inputBg;
     SDL_Color border;      /* sole edge of controls sitting on bg      */
-    SDL_Color shadow;      /* translucent; painted as a stacked soft shadow */
+    SDL_Color line;        /* 面板、按钮和列表的浅分隔线 */
+    SDL_Color shadow;
+    Landscape landscape;
     /* Opaque tint pairs: a chip's fill and the text that sits on it. The
      * translucent *Soft tokens above blend into whatever is behind them and so
      * cannot be contrast-checked; these are pre-composited against the surface

@@ -25,7 +25,7 @@ Turn any computer on your LAN into a second screen. The sender captures and stre
 - **Extended desktop** — a real virtual display; windows and the pointer move straight onto it, positions are remembered, and every exit path cleans it up.
 - **Stitching (software KVM)** — one keyboard and mouse for two PCs (Windows / Linux-X11), switchable sides, no picture sent.
 - **File drop and transfer** — during a stitch session, drag files across the screen edge to copy them to the peer (Windows / Linux-X11, copy-only); or browse both machines side by side with a queue and SHA-256 verification. Both are on by default.
-- **Clipboard sync** — once a cast, extend or stitch session is established, **text, images and regular files** copied on PC A can be pasted on PC B, and vice versa; admitted only from the current session's peer, on by default and switchable under Receiving & Security (files are copied eagerly into the peer's temp folder, directories skipped, size-capped).
+- **Clipboard sync** — once a cast, extend or stitch session is established, **text, images and regular files** copied on PC A can be pasted on PC B, and vice versa; admitted only from the current session's peer, on by default and switchable under Settings → Files & Clipboard (files are copied eagerly into the peer's temp folder, directories skipped, size-capped).
 - **Zero-config discovery** — SSDP finds peers automatically; direct IP works when multicast is blocked.
 - **High quality, low latency** — H.264 / H.265 / AV1, hardware encoding first, up to 120 FPS, live reconfiguration.
 - **Connection authorization** — allow any connection (the new-install default), password only, or manual approval (recommended); casting, extending, stitching and file transfer share one policy.
