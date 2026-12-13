@@ -21,8 +21,7 @@ Mivara/
 │   │   └── history.cpp/.h    # Connection history (history.ini)
 │   ├── net/                  # Discovery and sidecar network services
 │   │   ├── discover.cpp/.h   # SSDP discovery engine
-│   │   ├── ports.cpp/.h      # Remote port inspection service (8083)
-│   │   └── gpu_accelerate.c/.h # Remote CPU offload (8082, RLE compress / color convert)
+│   │   └── ports.cpp/.h      # Remote port inspection service (8083)
 │   ├── capture/              # Capture and virtual display
 │   │   ├── capture_dda.cpp/.h # Windows DXGI Desktop Duplication capture
 │   │   └── vdd.cpp/.h        # Windows virtual-display lifecycle (MttVDD, shared by sender + GUI)
@@ -71,7 +70,7 @@ Mivara/
 |---------|----------------|
 | `app` | GUI launcher: left nav (Home/Settings), connect-device entry, low-weight receive status bar, connection history on Home, SSDP search, device list (cast/extend/stitch), manual IP, approval dialogs, two-pane file transfer (optionally its own window, with multi-select, queue, new folder, path entry and hidden items), tray + single instance, live reconfigure |
 | `sender` | Captures the screen (GDI/X11/CoreGraphics), negotiates mode, streams; manages virtual-display activation and positioning in extend mode via the vdd module; with `--mode stitch` it runs the stitch controller (kvm module) and never captures |
-| `receiver` | SSDP broadcast, fullscreen rendering, hosts the compute-offload, port-inspector, stitch-input and independent file-transfer sidecar services |
+| `receiver` | SSDP broadcast, fullscreen rendering, hosts the port-inspector, stitch-input and independent file-transfer sidecar services |
 
 ## Network Ports
 
@@ -79,7 +78,6 @@ Mivara/
 |------|----------|---------|
 | 1900 | UDP multicast | SSDP discovery (M-SEARCH / NOTIFY) |
 | 8081 | TCP | Video frame stream |
-| 8082 | TCP | CPU compute offload service (session token required) |
 | 8083 | TCP | Remote port inspection service (session token required) |
 | 8084 | TCP | Stitch (software KVM) keyboard/mouse input channel (same receive policy as 8081) |
 | 8085 | TCP | Stitch file drop (optional, on by default; guarded by a one-shot token from the active stitch session; copy-only) |
@@ -87,9 +85,9 @@ Mivara/
 | 8087 | TCP | Reverse stitch file-drop listener (target → controller; on by default with stitch file drop; uses the controller's session token) |
 | 8088 | TCP | Clipboard sync (optional, on by default; admits only the live cast/extend/stitch session's peer address; bidirectional, text / images / regular files, plaintext) |
 
-Every port in the table except 8087 must be allowed on the receiver; 8087 is the controller-side (sender) reverse listener and must be allowed on the controller. See [Network & Firewall](network.md) for firewall rules and network requirements. 8082/8083 are no longer unauthenticated: they only accept the 32-byte token issued by the current authorized 8081 session, and the token is cleared when the session ends.
+Every port in the table except 8087 must be allowed on the receiver; 8087 is the controller-side (sender) reverse listener and must be allowed on the controller. See [Network & Firewall](network.md) for firewall rules and network requirements. 8083 is no longer unauthenticated: it only accepts the 32-byte token issued by the current authorized 8081 session, and the token is cleared when the session ends.
 
-New-install defaults (also used when a key is missing from `config.ini`): the connection policy is **allow any connection**; launch at logon (Windows only; cleared at startup on other platforms, where the switch shows off) and "Start receiving automatically" are both on; "Accept files from the peer", "Send files by dragging to the edge", independent file transfer (8086) and "Sync clipboard while connected" (8088) are on too. 8085 follows stitch file drop and is on by default, and 8087 follows it. Because the open policy admits peers without authentication and hands them the session token, 8082 (compute offload) and 8083 (port inspector, which can terminate processes) are reachable by that device too. With the default configuration, any device on the same LAN that can reach 8081/8084/8086/8085/8087 is therefore admitted: it can mirror the screen, inject keyboard/mouse input, browse/upload/download files and, during stitch, write files; 8088 answers only an authorized session's peer and does not widen admission on its own. **Neither video, clipboard text nor file content is encrypted**. On untrusted networks use "password only" or "manual approval" instead. The only exception is an unknown/corrupt `auth_mode` value, which still falls back to manual approval (fail closed).
+New-install defaults (also used when a key is missing from `config.ini`): the connection policy is **allow any connection**; launch at logon (Windows only; cleared at startup on other platforms, where the switch shows off) and "Start receiving automatically" are both on; "Accept files from the peer", "Send files by dragging to the edge", independent file transfer (8086) and "Sync clipboard while connected" (8088) are on too. 8085 follows stitch file drop and is on by default, and 8087 follows it. Because the open policy admits peers without authentication and hands them the session token, 8083 (port inspector, which can terminate processes) is reachable by that device too. With the default configuration, any device on the same LAN that can reach 8081/8084/8086/8085/8087 is therefore admitted: it can mirror the screen, inject keyboard/mouse input, browse/upload/download files and, during stitch, write files; 8088 answers only an authorized session's peer and does not widen admission on its own. **Neither video, clipboard text nor file content is encrypted**. On untrusted networks use "password only" or "manual approval" instead. The only exception is an unknown/corrupt `auth_mode` value, which still falls back to manual approval (fail closed).
 
 ## How It Works
 
@@ -130,7 +128,7 @@ Sender → Receiver   HsRequestV2 (48 bytes, 12 x uint32)
   width, height  capture size (downscaling happens inside the encoder)
   fps            target frame rate
   mode           0=mirror  1=extend
-  codec          0=raw 1=RLE 2=H.264 3=H.265 4=AV1
+  codec          0=raw 1=reserved 2=H.264 3=H.265 4=AV1
   codec_flags    bit0 = sender wants hardware encode
   bitrate_kbps   0 = quality (CRF) mode
   quality        0..51 (CRF-like; 0xFFFFFFFF = encoder-default sentinel, reserved/unused)
@@ -172,7 +170,7 @@ proof       = HMAC-SHA256(purpose_key, "Mivara/v1/auth-proof" ‖ purpose
                           ‖ nonce ‖ HsRequestV2 ‖ HsRequestExtV3)
 ```
 
-`purpose=1` for 8081, `2` for 8084 and `3` for 8086, so a recorded proof is not interchangeable between ports. `fold` is ASCII-only and locale-independent: `A`–`Z` become `a`–`z`, every other byte is unchanged, so passwords are case-insensitive. Record creation, the 8081 sender and the 8084 stitch controller must all fold before PBKDF2; the receiver only holds the record and never folds it. New passwords use 300,000 PBKDF2 iterations (existing records keep their count). The password itself never crosses the wire. `token` is a random 32-byte per-session token that 8082/8083 must re-check **before every request**. Manual approval is a receiver-side dialog (default deny, 30 s timeout, one prompt at a time; another device is answered "busy"). 8081 and 8084 share one active-session slot: while either has a session, the other answers "busy". Every policy still receives `HsAuthStart` (salt/iter are empty in any/manual mode); a missing or corrupt password record answers `status=10` and is never downgraded to open.
+`purpose=1` for 8081, `2` for 8084 and `3` for 8086, so a recorded proof is not interchangeable between ports. `fold` is ASCII-only and locale-independent: `A`–`Z` become `a`–`z`, every other byte is unchanged, so passwords are case-insensitive. Record creation, the 8081 sender and the 8084 stitch controller must all fold before PBKDF2; the receiver only holds the record and never folds it. New passwords use 300,000 PBKDF2 iterations (existing records keep their count). The password itself never crosses the wire. `token` is a random 32-byte per-session token that 8083 must re-check **before every request**. Manual approval is a receiver-side dialog (default deny, 30 s timeout, one prompt at a time; another device is answered "busy"). 8081 and 8084 share one active-session slot: while either has a session, the other answers "busy". Every policy still receives `HsAuthStart` (salt/iter are empty in any/manual mode); a missing or corrupt password record answers `status=10` and is never downgraded to open.
 
 > Purpose separation and the higher iteration count reduce cross-port replay and raw-record reuse, but they do **not** remove offline guessing or the credential-equivalence of a leaked `config.ini` — see [SECURITY.md](../../SECURITY.md).
 
@@ -244,18 +242,17 @@ Sender    →  capture (extend mode = virtual screen; mirror = primary screen)
           →  draw the mouse cursor into the frame (GetCursorInfo + DrawIconEx)
           →  encode per the negotiated codec:
                H.264/H.265/AV1  → FFmpeg encode (hardware-first, low-latency tuned) → send AU
-               RLE              → optionally compress via the compute offload service (8082)
                raw              → send RGB24 as-is
           →  send [uint32 frame length][frame data]
 
 Receiver  →  read frame header, read frame body
           →  coded → FFmpeg decode → YUV/NV12 texture render
-          →  RLE → decompress → RGB24 texture
+          →  raw → RGB24 texture
           →  aspect-fit the capture size into the window, centred with black bars (never stretched)
           →  SDL_UpdateTexture/YUVTexture → RenderCopy → RenderPresent
 ```
 
-On Windows the sender prefers **DXGI Desktop Duplication** (`src/capture/capture_dda.cpp`): it takes the composed frame from the compositor into a staging texture and composites the cursor itself, so a capture costs only ~2–6 ms and never waits a refresh interval; one GDI readback seeds the initial background at open so a static desktop is not left with only empty frames. GDI (`GetDC(NULL)` + `BitBlt`) is the automatic fallback and was measured at a fixed ~17–33 ms regardless of the requested area. A hardware encoder (NV12) takes the duplicated BGRA straight into swscale (`encodeBGRA`), skipping the per-frame BGR24 pack; a software encoder (YUV420P) and RAW/RLE keep the packed BGR24/RGB24 path, because swscale's BGRA→YUV420P kernel differs from BGR24 by up to 29 levels. When neither the captured desktop nor a cursor **inside the output** changed, nothing is encoded or sent — a control packet the receiver ignores keeps the session alive every 500 ms, and `ACCESS_LOST` (or a failed initial open) is retried with a 2 s → 60 s exponential backoff. The receiver keeps VSync enabled. When later stream bytes are already pending, a bounded catch-up skips stale texture uploads/presents to reach the newest image, but still decodes every coded AU in order and never drops reference frames. `MIVARA_CAPTURE=gdi` forces the GDI path for A/B tests.
+On Windows the sender prefers **DXGI Desktop Duplication** (`src/capture/capture_dda.cpp`): it takes the composed frame from the compositor into a staging texture and composites the cursor itself, so a capture costs only ~2–6 ms and never waits a refresh interval; one GDI readback seeds the initial background at open so a static desktop is not left with only empty frames. GDI (`GetDC(NULL)` + `BitBlt`) is the automatic fallback and was measured at a fixed ~17–33 ms regardless of the requested area. A hardware encoder (NV12) takes the duplicated BGRA straight into swscale (`encodeBGRA`), skipping the per-frame BGR24 pack; a software encoder (YUV420P) and RAW keep the packed BGR24/RGB24 path, because swscale's BGRA→YUV420P kernel differs from BGR24 by up to 29 levels. When neither the captured desktop nor a cursor **inside the output** changed, nothing is encoded or sent — a control packet the receiver ignores keeps the session alive every 500 ms, and `ACCESS_LOST` (or a failed initial open) is retried with a 2 s → 60 s exponential backoff. The receiver keeps VSync enabled. When later stream bytes are already pending, a bounded catch-up skips stale texture uploads/presents to reach the newest image, but still decodes every coded AU in order and never drops reference frames. `MIVARA_CAPTURE=gdi` forces the GDI path for A/B tests.
 
 Control packets: `0xFFFFFFFF` + `ctrl_type` + body. `CTRL_RESIZE` (extend-mode resolution change) and `CTRL_RECONFIG` (runtime parameter change) both carry a full `HsRequestV2`; the receiver re-inits its decoder and skips to the next keyframe.
 
@@ -263,10 +260,9 @@ Actual bandwidth use per codec is covered in [Performance](performance.md).
 
 ### 5 — Sidecar Services
 
-- **Compute offload (8082)**: PING / COMPRESS (RLE) / COLORCONV (BGR→RGB), executed on the receiver's CPU with real timing measurements (`clock_gettime` on Linux/macOS, `QueryPerformanceCounter` on Windows). If the service is unavailable, the sender silently falls back to local uncompressed frames.
 - **Port inspector (8083)**: LIST_TCP / LIST_UDP / LIST_ALL / GET_PORT / KILL_PORT. Port data is collected natively per platform: Linux reads `/proc/net/*` + inode→PID mapping; macOS shells out to `lsof`; Windows uses `GetExtendedTcpTable`/`GetExtendedUdpTable` + `CreateToolhelp32Snapshot`.
 
-> Security note: 8082 and 8083 require the 32-byte token of the current authorized 8081 session. It is presented on connect and **re-checked before every request** (including before 8083's port listing and kill). The gate is cleared when the session ends, so an already-open sidecar connection loses access on its next request and a new connection with the old token is refused. They are still **unencrypted**, so a device sniffing the link can still read query results or kill requests. Keep them LAN-only.
+> Security note: 8083 requires the 32-byte token of the current authorized 8081 session. It is presented on connect and **re-checked before every request** (including the port listing and kill). The gate is cleared when the session ends, so an already-open sidecar connection loses access on its next request and a new connection with the old token is refused. It is still **unencrypted**, so a device sniffing the link can still read query results or kill requests. Keep it LAN-only.
 
 ### 6 — Stitch Channel (software KVM, 8084)
 
@@ -351,7 +347,7 @@ Clipboard sync is a companion channel of an active sender session; it **creates 
 | Field | Values |
 |-------|--------|
 | `mode` | `0`=mirror　`1`=extend (stitch does not use this protocol; see the [8084 channel](#6--stitch-channel-software-kvm-8084)) |
-| `codec` | `0`=raw　`1`=RLE　`2`=H.264　`3`=H.265　`4`=AV1 |
+| `codec` | `0`=raw　`1`=reserved　`2`=H.264　`3`=H.265　`4`=AV1 |
 | `codec_flags` | `bit0` = sender wants hardware encode |
 | `status` | `0`=OK　`1`=version　`2`=codec　`3`=dims　`4`=decoder　`5`=legacy　`6`=busy　`7`=password/throttled　`8`=approval timeout　`9`=denied　`10`=auth record corrupt |
 | `bitrate_kbps` | `0` = quality (CRF) mode |
@@ -366,8 +362,7 @@ Field-level layout is in “[2 — Extend Handshake](#2--extend-handshake)” ab
 | **H.264** | Balanced quality/latency; hardware (NVENC/QSV/AMF/VAAPI) first, falls back to libx264 | ✅ |
 | **H.265** | Better quality per bitrate; hardware first, falls back to libx265 | |
 | **AV1** | Best compression; hardware first, falls back to SVT-AV1 | |
-| **Raw** | Lossless RGB24, highest bandwidth | |
-| **RLE** | Lossless compression (can offload to the receiver's CPU) | |
+| **Raw** | Lossless RGB24, highest bandwidth; CLI-only (`--codec raw`) for local diagnostics | |
 
 Low-latency tuning: no B-frames, `zerolatency`, GOP = 2×fps, immediate IDR after resize. Software encoders use slice threading (2–4 threads by CPU core count) so frame threading never adds a frame of delay. The receiver decodes with a multi-threaded software decoder by default (frame + slice threading: about one extra frame of latency, but a single thread cannot carry a 1440p live stream). On Windows, `MIVARA_DECODE=hw` enables D3D11VA hardware decoding (measured 11.7 ms/frame of readback at 1440p versus 5.3 ms for four-thread software, so it is not the default). 4:4:4 always stays on software. If a hardware decoder opens but emits no frame for eight consecutive AUs (some drivers fail silently), it is rebuilt in software and the stream resynchronises on the next keyframe instead of going black or dropping the session. For desktop text, enable 4:4:4 chroma in Settings (software encoders only).
 

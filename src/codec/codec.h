@@ -4,7 +4,7 @@
  * Linked into sender + receiver only (NOT app). All FFmpeg types are hidden
  * behind pimpl – this header only needs proto.h.
  *
- * Raw/RLE streams do NOT go through Encoder/Decoder (passthrough).
+ * Raw streams do NOT go through Encoder/Decoder (passthrough).
  */
 #ifndef MIVARA_CODEC_H
 #define MIVARA_CODEC_H

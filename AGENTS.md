@@ -27,7 +27,7 @@ Linux release packages are built by CI (`release-linux.yml`) from the pushed tag
 
 - Default release flags: `-O3 -march=native -flto` — host-specific, do not redistribute. **Release/installer builds must override OPT_FLAGS** with `-march=x86-64` (see above).
 - Binaries + runtime DLL closure output to `bin/`; objects go to `build/`.
-- `gpu_accelerate.c` is C (gcc); all other sources are C++17 (g++). Keep it valid C.
+- `src/update/tweetnacl.c` is the only C source (gcc); all other sources are C++17 (g++). The vendored C file must stay valid C and should not be edited.
 - Makefile header deps are listed manually (see `Header Change Tracking Maps` block). Adding a new `.h` without adding it there causes stale builds. `make check` keeps a second hand-written source list (the `check:` target) — add new or renamed sources there too, or it reports MISSING.
 - SDL flags are added only to the `app`/`receiver` objects and to `theme.o` (`OBJ_APP OBJ_RECEIVER OBJ_THEME` — theme.h pulls in `<SDL2/SDL.h>`, and theme.o is linked into `app` only). Never add them to `sender` — pkg-config sdl2 cflags contain `-Dmain=SDL_main`, which breaks sender's link since it has no SDL2main.
 - No CMake, no test suite, no lint/format/typecheck config. The only CI is `.github/workflows/release-installer.yml` (portable installer build); do not invent test commands.

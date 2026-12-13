@@ -598,7 +598,7 @@ enum BtnId {
     BTN_MANUAL_CONNECT = 600,
     BTN_MANUAL_BACK,
     /* settings */
-    BTN_SET_CODEC_BASE = 7000,          /* +0..4 */
+    BTN_SET_CODEC_BASE = 7000,          /* +0..3 */
     BTN_SET_HW = 7010,
     BTN_SET_QUALITY_HELP,               /* 画质与编码 card · ? help page */
     BTN_SET_QUALITY_DEC,
@@ -912,19 +912,19 @@ struct SetPwAsk {
     std::string a, err;
 };
 
-/* Startup result of the auxiliary receivers (8082 计算 / 8083 端口 / 8084 拼接).
- * The primary video listener (8081) is tracked by RecvState: only its failure
- * is 开启失败. A failed side service degrades the receive state instead. */
+/* Startup result of the auxiliary receivers (8083 端口 / 8084 拼接 / 8085 文件投放
+ * / 8086 文件传输 / 8088 剪切板). The primary video listener (8081) is tracked
+ * by RecvState: only its failure is 开启失败. A failed side service degrades
+ * the receive state instead. */
 struct RecvServiceState {
     int         state = -1;       /* -1 unknown · 0 ok · 1 fail · 2 na */
     int         port = 0;
     std::string err;              /* stable token (bind_failed, …) */
 };
 struct RecvServices {
-    RecvServiceState gpu, ports, kvm, drop, files, clip;
+    RecvServiceState ports, kvm, drop, files, clip;
     RecvServices()
     {
-        gpu.port = 8082;
         ports.port = 8083;
         kvm.port = 8084;
         drop.port = 8085;
@@ -2740,7 +2740,6 @@ static std::string codecDisplay(const std::string &impl)
     if (impl.find("h265") != std::string::npos ||
         impl.find("hevc") != std::string::npos) return "H.265";
     if (impl.find("av1") != std::string::npos) return "AV1";
-    if (impl.find("rle") != std::string::npos) return "RLE";
     if (impl.find("raw") != std::string::npos) return "原始";
     return impl;
 }
@@ -2987,14 +2986,13 @@ static std::string recvServiceErrorText(const std::string &err)
     return err;
 }
 
-/* "部分服务不可用：计算 8082（端口被占用…）、拼接 8084（…）"
+/* "部分服务不可用：端口 8083（端口被占用…）、拼接 8084（…）"
  * 8081 is the primary listener and is represented by RSV_FAILED, not here.
  * state=na (e.g. 拼接 on POSIX) is "not applicable", not a problem. */
 static std::string recvServicesIssue(const RecvServices &svc)
 {
     struct Item { const char *label; const RecvServiceState *st; };
-    const Item items[6] = {{"计算", &svc.gpu},
-                           {"端口", &svc.ports},
+    const Item items[5] = {{"端口", &svc.ports},
                            {"拼接", &svc.kvm},
                            {"文件投放", &svc.drop},
                            {"文件传输", &svc.files},
@@ -3139,8 +3137,7 @@ static void applyReceiverStat(const LiveStats &s)
         else return;
         std::lock_guard<std::mutex> lk(g_recv_mtx);
         RecvServiceState *dst = nullptr;
-        if (s.svc == "gpu")        dst = &g_recv_services.gpu;
-        else if (s.svc == "ports") dst = &g_recv_services.ports;
+        if (s.svc == "ports") dst = &g_recv_services.ports;
         else if (s.svc == "kvm")   dst = &g_recv_services.kvm;
         else if (s.svc == "drop")  dst = &g_recv_services.drop;
         else if (s.svc == "files") dst = &g_recv_services.files;
@@ -6709,9 +6706,9 @@ static void buildButtons()
                       kTab[i], BTN_SET_TAB_BASE + i, g_set_tab == i);
 
         if (g_set_tab == 1) {
-            const char *codecLabels[] = {"自动", "H.264", "H.265", "AV1", "RLE"};
-            const char *codecIds[]    = {"auto", "h264", "h265", "av1", "rle"};
-            for (int i = 0; i < 5; i++) {
+            const char *codecLabels[] = {"自动", "H.264", "H.265", "AV1"};
+            const char *codecIds[]    = {"auto", "h264", "h265", "av1"};
+            for (int i = 0; i < 4; i++) {
                 const int col = i % 3, row = i / 3;
                 addChoice(SET_LC_X + col * 101, SET_GRID_Y0 + row * 36, 93, 32,
                           codecLabels[i], BTN_SET_CODEC_BASE + i,
@@ -6845,11 +6842,11 @@ static std::string codecDetail(const std::string &impl)
         return (rp > lp + 1) ? impl.substr(lp + 1, rp - lp - 1)
                              : impl.substr(lp + 1);
     }
-    static const char *kNames[] = {"h264", "h265", "hevc", "av1", "raw", "rle"};
+    static const char *kNames[] = {"h264", "h265", "hevc", "av1", "raw"};
     for (const char *n : kNames) {
         const size_t len = std::strlen(n);
         if (impl.size() < len || impl.compare(0, len, n) != 0) continue;
-        /* Bare codec token — raw/rle arrive exactly like this, so there is no
+        /* Bare codec token — raw arrives exactly like this, so there is no
          * separator to strip and nothing left to say. */
         if (impl.size() == len) return "";
         if (impl[len] == ' ' || impl[len] == '_' || impl[len] == '-')
@@ -7846,7 +7843,6 @@ static void renderScreen(int mousex, int mousey)
                                   rv.state == RSV_STREAMING);
             const std::string svcLine =
                 std::string("视频 8081 ") + (videoUp ? "已就绪" : "未就绪") + " · " +
-                svcText("计算", rv.services.gpu) + " · " +
                 svcText("端口", rv.services.ports) + " · " +
                 svcText("拼接", rv.services.kvm) + " · " +
                 svcText("文件投放", rv.services.drop) + " · " +
@@ -8427,8 +8423,8 @@ static void onButton(int id, bool file_window = false)
         return;
     }
 
-    if (id >= BTN_SET_CODEC_BASE && id < BTN_SET_CODEC_BASE + 5) {
-        const char *ids[] = {"auto", "h264", "h265", "av1", "rle"};
+    if (id >= BTN_SET_CODEC_BASE && id < BTN_SET_CODEC_BASE + 4) {
+        const char *ids[] = {"auto", "h264", "h265", "av1"};
         g_cfg_edit.codec = ids[id - BTN_SET_CODEC_BASE];
         return;
     }

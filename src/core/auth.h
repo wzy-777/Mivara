@@ -150,8 +150,8 @@ void mivaraAuthProof(const uint8_t record[32], MivaraAuthPurpose purpose,
                      size_t bound_len, uint8_t out[32]);
 
 /* ── session token (receiver side) ─────────────────────────────────────────
- * An authorized 8081 session receives a random token; the 8082/8083 services
- * only serve connections that present it. `token` is always 32 bytes.
+ * An authorized 8081 session receives a random token; the 8083 service only
+ * serves connections that present it. `token` is always 32 bytes.
  * Setting the all-zero token clears the gate (no session -> no access). */
 
 void mivaraSessionTokenSet(const uint8_t token[32]);

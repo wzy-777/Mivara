@@ -24,7 +24,7 @@
  * anything else is a legacy peer and is rejected with a visible error.
  *   sender → receiver : HsRequestV2  (48 bytes)
  *   receiver → sender : HsResponseV2 (36 bytes, status = HsStatus)
- * Stream frames: u32 pkt_size + payload (RAW / RLE / one coded AU).
+ * Stream frames: u32 pkt_size + payload (RAW / one coded AU).
  * Control: u32 CTRL_MARKER + u32 CtrlType + body (CTRL_RESIZE = HsRequestV2).
  *
  * Cross-platform notes
@@ -47,13 +47,10 @@
 #include <algorithm>
 #include <ctime>
 #include <string>
-#include <fstream>
 #include <mutex>
 #include <condition_variable>
 #include <deque>
 #include <memory>
-#include <map>
-#include <sstream>
 
 #include <SDL2/SDL.h>
 #ifdef _WIN32
@@ -65,7 +62,6 @@
 #include "discover.h"
 #include "drop.h"
 #include "filexfer.h"
-#include "gpu_accelerate.h"
 #include "kvm.h"
 #include "ports.h"
 #include "proto.h"
@@ -107,13 +103,6 @@ typedef int plat_sock_t;
 #include <X11/extensions/Xrandr.h>
 #endif
 
-/* ── GPU Operation constants (must match gpu_accelerate.h) ──────────────── */
-#ifndef GPU_OP_COMPRESS
-#define GPU_OP_PING 0xFF
-#define GPU_OP_COMPRESS 0x01
-#define GPU_OP_COLORCONV 0x03
-#endif
-
 /* ── ANSI colours ───────────────────────────────────────────────────────── */
 #ifdef _WIN32
 #define COLOR_RESET ""
@@ -147,223 +136,12 @@ typedef int plat_sock_t;
 #define SSDP_ADDR "239.255.255.250"
 #define SSDP_PORT 1900
 #define MAX_FRAME_BYTES (7680u * 4320u * 3u)
-#define GPU_STATS_FILE "gpu_stats.json"
-#define GPU_STATS_INTERVAL 60 // Write stats every 60 seconds
 
 /* 1 MB receive window: enough for the bandwidth-delay product of a LAN or
  * Wi-Fi link, small enough that a decoding hiccup cannot hide seconds of
  * stale frames in the kernel. The sender paces frames; it does not need a
  * 4 MB pipe. */
 static const int SOCK_BUF = 1 * 1024 * 1024;
-
-/* ── GPU Statistics Structure ───────────────────────────────────────────── */
-struct GPUStats
-{
-    std::chrono::system_clock::time_point start_time;
-    std::chrono::system_clock::time_point last_stats_write;
-
-    // Operation counts
-    uint64_t total_operations = 0;
-    uint64_t compress_ops = 0;
-    uint64_t colorfix_ops = 0;
-    uint64_t ping_ops = 0;
-
-    // Data processed
-    uint64_t total_bytes_in = 0;
-    uint64_t total_bytes_out = 0;
-    uint64_t compressed_bytes_in = 0;
-    uint64_t compressed_bytes_out = 0;
-
-    // Performance metrics
-    double total_processing_ms = 0.0;
-    double avg_compression_ratio = 0.0;
-    uint64_t compression_samples = 0;
-
-    // Client tracking
-    uint64_t total_clients = 0;
-    uint64_t active_clients = 0;
-    uint64_t peak_clients = 0;
-
-    // Per-client tracking
-    std::map<std::string, uint64_t> client_connections;
-
-    // Snapshot of the counters covered by the last console line, so the
-    // periodic tick stays silent while the receiver is idle. Guarded by
-    // stats_mutex and only touched by printStats().
-    uint64_t reported_operations = 0;
-    uint64_t reported_total_clients = 0;
-    uint64_t reported_active_clients = 0;
-
-    // Mutex for thread safety
-    std::mutex stats_mutex;
-
-    GPUStats()
-    {
-        start_time = std::chrono::system_clock::now();
-        last_stats_write = start_time;
-    }
-
-    void recordOperation(uint8_t op, uint32_t bytes_in, uint32_t bytes_out, double ms)
-    {
-        std::lock_guard<std::mutex> lock(stats_mutex);
-
-        total_operations++;
-        total_bytes_in += bytes_in;
-        total_bytes_out += bytes_out;
-        total_processing_ms += ms;
-
-        switch (op)
-        {
-        case GPU_OP_COMPRESS:
-            compress_ops++;
-            compressed_bytes_in += bytes_in;
-            compressed_bytes_out += bytes_out;
-            compression_samples++;
-            // Update running average
-            {
-                double ratio = (double)bytes_out / (double)bytes_in;
-                avg_compression_ratio = avg_compression_ratio * (compression_samples - 1) / compression_samples +
-                                        ratio / compression_samples;
-            }
-            break;
-        case GPU_OP_COLORCONV:
-            colorfix_ops++;
-            break;
-        case GPU_OP_PING:
-            ping_ops++;
-            break;
-        }
-    }
-
-    void recordClient(const std::string &client_ip)
-    {
-        std::lock_guard<std::mutex> lock(stats_mutex);
-        active_clients++;
-        total_clients++;
-        if (active_clients > peak_clients)
-            peak_clients = active_clients;
-
-        auto it = client_connections.find(client_ip);
-        if (it != client_connections.end())
-        {
-            it->second++;
-        }
-        else
-        {
-            client_connections[client_ip] = 1;
-        }
-    }
-
-    void recordClientDisconnect()
-    {
-        std::lock_guard<std::mutex> lock(stats_mutex);
-        if (active_clients > 0)
-            active_clients--;
-    }
-
-    void writeStatsToFile()
-    {
-        std::lock_guard<std::mutex> lock(stats_mutex);
-
-        auto now = std::chrono::system_clock::now();
-        auto uptime = std::chrono::duration_cast<std::chrono::seconds>(now - start_time).count();
-
-        std::ofstream file(GPU_STATS_FILE);
-        if (!file.is_open())
-            return;
-
-        file << "{\n";
-        file << "  \"timestamp\": \"" << std::time(nullptr) << "\",\n";
-        file << "  \"uptime_seconds\": " << uptime << ",\n";
-        file << "  \"gpu_stats\": {\n";
-        file << "    \"operations\": {\n";
-        file << "      \"total\": " << total_operations << ",\n";
-        file << "      \"compress\": " << compress_ops << ",\n";
-        file << "      \"colorfix\": " << colorfix_ops << ",\n";
-        file << "      \"ping\": " << ping_ops << "\n";
-        file << "    },\n";
-        file << "    \"data_processed\": {\n";
-        file << "      \"bytes_in\": " << total_bytes_in << ",\n";
-        file << "      \"bytes_out\": " << total_bytes_out << ",\n";
-        file << "      \"bytes_in_mb\": " << std::fixed << std::setprecision(2)
-             << (total_bytes_in / (1024.0 * 1024.0)) << ",\n";
-        file << "      \"bytes_out_mb\": " << (total_bytes_out / (1024.0 * 1024.0)) << "\n";
-        file << "    },\n";
-        file << "    \"compression\": {\n";
-        file << "      \"bytes_in\": " << compressed_bytes_in << ",\n";
-        file << "      \"bytes_out\": " << compressed_bytes_out << ",\n";
-        file << "      \"avg_ratio\": " << std::fixed << std::setprecision(4) << avg_compression_ratio << ",\n";
-        file << "      \"saved_bytes\": " << (compressed_bytes_in - compressed_bytes_out) << ",\n";
-        file << "      \"saved_mb\": " << ((compressed_bytes_in - compressed_bytes_out) / (1024.0 * 1024.0)) << "\n";
-        file << "    },\n";
-        file << "    \"performance\": {\n";
-        file << "      \"total_ms\": " << total_processing_ms << ",\n";
-        file << "      \"avg_ms_per_op\": " << (total_operations > 0 ? total_processing_ms / total_operations : 0) << ",\n";
-        file << "      \"ops_per_second\": " << (uptime > 0 ? (double)total_operations / uptime : 0) << "\n";
-        file << "    },\n";
-        file << "    \"clients\": {\n";
-        file << "      \"active\": " << active_clients << ",\n";
-        file << "      \"peak\": " << peak_clients << ",\n";
-        file << "      \"total_unique\": " << client_connections.size() << ",\n";
-        file << "      \"connections_by_ip\": [\n";
-
-        bool first = true;
-        for (const auto &[ip, count] : client_connections)
-        {
-            if (!first)
-                file << ",\n";
-            file << "        { \"ip\": \"" << ip << "\", \"connections\": " << count << " }";
-            first = false;
-        }
-        file << "\n      ]\n";
-        file << "    }\n";
-        file << "  }\n";
-        file << "}\n";
-
-        file.close();
-        last_stats_write = now;
-    }
-
-    /* One-line console summary. The previous implementation drew a 28-line
-     * box every 30 s, idle or not; the receiver's stdout is mirrored into the
-     * GUI log window and app.log, so it drowned everything else. Now the
-     * periodic tick stays silent unless the counters actually changed, and
-     * the final summary is forced once at shutdown. */
-    void printStats(bool force = false)
-    {
-        std::lock_guard<std::mutex> lock(stats_mutex);
-
-        if (!force &&
-            total_operations == reported_operations &&
-            total_clients == reported_total_clients &&
-            active_clients == reported_active_clients)
-            return;
-        reported_operations = total_operations;
-        reported_total_clients = total_clients;
-        reported_active_clients = active_clients;
-
-        auto now = std::chrono::system_clock::now();
-        auto uptime = std::chrono::duration_cast<std::chrono::seconds>(now - start_time).count();
-
-        /* Build the line first: std::cout is written from several threads and
-         * a single insertion keeps another service's line from splitting it. */
-        std::ostringstream os;
-        os << COLOR_CYAN << "[GPU-SVC] ops=" << total_operations
-           << " in=" << std::fixed << std::setprecision(1)
-           << (total_bytes_in / (1024.0 * 1024.0)) << "MB"
-           << " out=" << (total_bytes_out / (1024.0 * 1024.0)) << "MB";
-        if (compress_ops)
-            os << " ratio=" << (avg_compression_ratio * 100.0) << "%"
-               << " saved=" << ((compressed_bytes_in - compressed_bytes_out) / (1024 * 1024)) << "MB";
-        if (total_operations)
-            os << " avg=" << std::setprecision(2)
-               << (total_processing_ms / total_operations) << "ms";
-        os << " clients=" << active_clients
-           << " peak=" << peak_clients
-           << " uptime=" << uptime << "s" << COLOR_RESET;
-        std::cout << os.str() << "\n";
-    }
-};
 
 /* ── Globals ─────────────────────────────────────────────────────────────── */
 static int SCREEN_WIDTH = 1920; /* sender's resolution     */
@@ -376,7 +154,6 @@ static int MY_DISPLAY_WIDTH = 1920;
 static int MY_DISPLAY_HEIGHT = 1080;
 
 static std::atomic<bool> g_running{true};
-static GPUStats g_gpu_stats;
 
 /* Display size cache readable from the handshake workers. SDL may only be
  * touched on the main thread, so queryMyDisplaySize() (main thread) updates
@@ -565,8 +342,8 @@ static int64_t steadyMs()
         .count();
 }
 
-/* Stop callback handed to the C sidecar services (8082 / 8083).  It reads
-   the one existing shutdown flag, so both services stay in sync with the
+/* Stop callback handed to the C sidecar services (8083 / 8085 / 8088).  It reads
+   the one existing shutdown flag, so these services stay in sync with the
    SDL loop, the console handler and the POSIX signal handler. */
 extern "C" int mivara_service_should_stop(void)
 {
@@ -742,7 +519,7 @@ static bool policyRefusesAll(const RxPolicy &p)
     return p.mode == MIVARA_AUTH_PASSWORD && !p.record_ok;
 }
 
-/* ── session token (shared with the 8082/8083 services) ────────────────────
+/* ── session token (shared with the 8083 service) ──────────────────────────
  * The grant path installs the token through mivaraSessionTokenInstall() before
  * it is disclosed, and clears it with mivaraSessionTokenClearIf() so an ending
  * session cannot wipe a newer one. Only the final shutdown clears blindly. */
@@ -1592,60 +1369,11 @@ static void ssdpAdvertisementThread()
 }
 
 /* ══════════════════════════════════════════════════════════════════════════
- * GPU SERVICE THREAD
- * ══════════════════════════════════════════════════════════════════════════ */
-static void gpuServiceThread()
-{
-    gpu_service_run(mivara_service_should_stop);
-}
-
-/* ══════════════════════════════════════════════════════════════════════════
  * PORT SERVICE THREAD
  * ══════════════════════════════════════════════════════════════════════════ */
 static void portServiceThread()
 {
     ports_service_run(mivara_service_should_stop);
-}
-
-/* ══════════════════════════════════════════════════════════════════════════
- * GPU STATS WRITER THREAD
- * ══════════════════════════════════════════════════════════════════════════ */
-static void gpuStatsWriterThread()
-{
-    auto last_print = std::chrono::steady_clock::now();
-
-    while (g_running)
-    {
-        /* Sleep in 1 s chunks so shutdown is not delayed by a full 10 s. */
-        for (int i = 0; i < 10 && g_running; ++i)
-            std::this_thread::sleep_for(std::chrono::seconds(1));
-        if (!g_running)
-            break;
-
-        auto now = std::chrono::steady_clock::now();
-        auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - last_print).count();
-
-        // Write JSON stats every GPU_STATS_INTERVAL seconds
-        auto stats_age = std::chrono::duration_cast<std::chrono::seconds>(
-                             std::chrono::system_clock::now() - g_gpu_stats.last_stats_write)
-                             .count();
-
-        if (stats_age >= GPU_STATS_INTERVAL)
-        {
-            g_gpu_stats.writeStatsToFile();
-        }
-
-        /* Check every 30 s; printStats() itself skips an unchanged tick. */
-        if (elapsed >= 30)
-        {
-            g_gpu_stats.printStats();
-            last_print = now;
-        }
-    }
-
-    // Final JSON write on exit; main() prints the closing summary after the
-    // other threads have joined, so it stays the last line in the log.
-    g_gpu_stats.writeStatsToFile();
 }
 
 /* ══════════════════════════════════════════════════════════════════════════
@@ -1941,7 +1669,7 @@ static bool handshakeOne(plat_sock_t client)
     const int w = (int)req.width, h = (int)req.height, fps = (int)req.fps;
     if (w <= 0 || w > 7680 || h <= 0 || h > 4320 || fps <= 0 || fps > 240)
         hs_status = HS_ERR_DIMS;
-    else if (req.codec > (uint32_t)CODEC_AV1)
+    else if (!codecSupported(req.codec))
         hs_status = HS_ERR_CODEC;
 
     CodecId sess_codec = CODEC_RAW;
@@ -1976,7 +1704,7 @@ static bool handshakeOne(plat_sock_t client)
     /* ── 8. Grant: install the token, then answer ──
      * The slot was claimed and promoted right after authorization (see 6b/7).
      * The token is installed BEFORE the first success byte is sent, so a
-     * sender that dials 8082/8083 immediately after copying it cannot race the
+     * sender that dials 8083 immediately after copying it cannot race the
      * gate (issue 9). Any failure rolls the token back; the lease guard
      * releases the cross-mode slot. */
     uint8_t token[HS_TOKEN_BYTES] = {};
@@ -2000,8 +1728,6 @@ static bool handshakeOne(plat_sock_t client)
         mivaraSecureZero(token, sizeof(token));
         return false;
     }
-
-    g_gpu_stats.recordClient(client_ip);
 
     {
         std::lock_guard<std::mutex> lk(g_stat_mtx);
@@ -2154,7 +1880,6 @@ static bool runSession(GrantedSession &sess)
     if (SDL_Init(SDL_INIT_VIDEO) < 0)
     {
         std::cerr << "SDL_Init: " << SDL_GetError() << "\n";
-        g_gpu_stats.recordClientDisconnect();
         return false;
     }
 
@@ -2208,7 +1933,6 @@ static bool runSession(GrantedSession &sess)
     {
         std::cerr << "Window: " << SDL_GetError() << "\n";
         SDL_Quit();
-        g_gpu_stats.recordClientDisconnect();
         return false;
     }
 
@@ -2220,7 +1944,6 @@ static bool runSession(GrantedSession &sess)
         std::cerr << "Renderer: " << SDL_GetError() << "\n";
         SDL_DestroyWindow(win);
         SDL_Quit();
-        g_gpu_stats.recordClientDisconnect();
         return false;
     }
 
@@ -2231,7 +1954,7 @@ static bool runSession(GrantedSession &sess)
      * ratio differs from this display gets black bars instead of being
      * stretched. */
 
-    /* Streaming texture. Raw/RLE = RGB24 at the sender's resolution.
+    /* Streaming texture. Raw = RGB24 at the sender's resolution.
      * Coded streams create whichever layout the decoder emits (I420/NV12/
      * RGB24) on the first frame, and again on resize. */
     SDL_Texture *tex = nullptr;
@@ -2259,7 +1982,6 @@ static bool runSession(GrantedSession &sess)
         SDL_DestroyRenderer(ren);
         SDL_DestroyWindow(win);
         SDL_Quit();
-        g_gpu_stats.recordClientDisconnect();
         return false;
     }
 
@@ -2536,8 +2258,8 @@ static bool runSession(GrantedSession &sess)
         }
         else
         {
-            /* Raw/RLE frames have no reference dependencies, so a stale frame
-             * can skip both decompression and display when a newer one is
+            /* Raw frames have no reference dependencies, so a stale frame
+             * can skip the texture upload/display when a newer one is
              * already waiting. Use the same bounded catch-up as coded streams. */
             if (display_skips < 4 && stream_input_pending(client))
             {
@@ -2546,48 +2268,11 @@ static bool runSession(GrantedSession &sess)
             }
             display_skips = 0;
 
-            /*
-             * RLE decompression – per the negotiated codec. A full-size
-             * payload is the raw fallback (GPU service unavailable).
-             * Decompress: stream of [run r g b] tuples.
-             */
-            const bool was_compressed = sess_codec == CODEC_RLE && frame_sz < full_frame;
-            if ((sess_codec == CODEC_RAW && frame_sz != full_frame) ||
-                (sess_codec == CODEC_RLE && frame_sz > full_frame))
+            if (frame_sz != full_frame)
             {
                 std::cerr << "Raw frame length does not match the negotiated dimensions\n";
                 emitRxStat("error", "msg=bad_raw_frame");
                 break;
-            }
-            if (was_compressed)
-            {
-                std::vector<uint8_t> decbuf;
-                decbuf.reserve(full_frame);
-                bool valid = frame_sz % 4 == 0;
-                size_t off = 0;
-                while (valid && off < frame.size())
-                {
-                    const uint8_t run = frame[off];
-                    if (run == 0 || decbuf.size() + (size_t)run * 3 > full_frame)
-                    {
-                        valid = false;
-                        break;
-                    }
-                    for (uint8_t j = 0; j < run; j++)
-                    {
-                        decbuf.push_back(frame[off + 1]);
-                        decbuf.push_back(frame[off + 2]);
-                        decbuf.push_back(frame[off + 3]);
-                    }
-                    off += 4;
-                }
-                if (!valid || decbuf.size() != full_frame)
-                {
-                    std::cerr << "Invalid or incomplete RLE frame\n";
-                    emitRxStat("error", "msg=bad_rle_frame");
-                    break;
-                }
-                frame = std::move(decbuf);
             }
 
             if (!ensureTex(SDL_PIXELFORMAT_RGB24, SCREEN_WIDTH, SCREEN_HEIGHT))
@@ -2683,14 +2368,13 @@ static bool runSession(GrantedSession &sess)
     SDL_DestroyWindow(win);
     SDL_Quit();
 
-    g_gpu_stats.recordClientDisconnect();
     return true;
 }
 
 /* ══════════════════════════════════════════════════════════════════════════
  * MAIN
  * ══════════════════════════════════════════════════════════════════════════ */
-/* Token gate for the sidecar services (8082/8083). They run in this process,
+/* Token gate for the 8083 sidecar service. It runs in this process,
  * so a plain C callback is enough — no extra networking or shared file. */
 extern "C" int rxTokenCheck(const uint8_t *token, uint32_t len)
 {
@@ -2784,10 +2468,11 @@ static void dispatcherLoop(plat_sock_t srv)
     }
 }
 
-/* ── sidecar service startup report (8082/8083/8084) ───────────────────────
- * Each service thread publishes its real listener state (ports.h /
- * gpu_accelerate.h / kvm.h). `state` 0 means it never finished starting while
- * we waited; report that as fail instead of pretending it is available. */
+/* ── sidecar service startup report (8083/8084/8085/8086/8088) ─────────────
+ * Each service thread publishes its real listener state (ports.h / kvm.h /
+ * drop.h / filexfer.h / clipboard.h). `state` 0 means it never finished
+ * starting while we waited; report that as fail instead of pretending it is
+ * available. */
 static const char *svcStateKey(int state)
 {
     if (state == 1) return "ok";
@@ -2872,13 +2557,11 @@ int main(int argc, char* argv[])
               << "  My display : " << MY_DISPLAY_WIDTH
               << "x" << MY_DISPLAY_HEIGHT << "\n"
               << "  Stream TCP : " << TCP_STREAM_PORT << "\n"
-              << "  Compute TCP: " << GPU_ACCEL_PORT << "\n"
               << "  Ports TCP  : " << PORTS_SERVICE_PORT << "\n"
               << "  Stitch TCP : " << KVM_PORT << "\n"
               << "  Files TCP  : " << FILEXFER_PORT << "\n"
               << "  Clip  TCP  : " << CLIPBOARD_PORT << "\n"
               << "  SSDP UDP   : " << SSDP_ADDR << ":" << SSDP_PORT << "\n"
-              << "  GPU Stats  : " << GPU_STATS_FILE << "\n"
               << "  Modes      : extend | mirror | stitch (TCP " << KVM_PORT << ")\n"
               << "========================================\n";
 
@@ -2907,14 +2590,11 @@ int main(int argc, char* argv[])
         return 1;
     }
 
-    /* 8082/8083 only serve a session that completed the 8081 handshake. */
-    gpu_service_set_token_check(rxTokenCheck);
+    /* 8083 only serves a session that completed the 8081 handshake. */
     ports_service_set_token_check(rxTokenCheck);
 
-    std::thread gpu_thread(gpuServiceThread);
     std::thread port_thread(portServiceThread);
     std::thread ssdp_thread(ssdpAdvertisementThread);
-    std::thread stats_thread(gpuStatsWriterThread);
     /* 拼接 (stitch) input channel. It is independent of the video listener:
      * the receiver can be idle (no window) and still hand control to a peer.
      * The thread polls g_running, so it joins on every shutdown path below. */
@@ -2938,9 +2618,7 @@ int main(int argc, char* argv[])
         g_running = false;
         g_sess_cv.notify_all();
         ssdp_thread.join();
-        gpu_thread.join();
         port_thread.join();
-        stats_thread.join();
         kvm_thread.join();
         drop_thread.join();
         ft_thread.join();
@@ -2968,9 +2646,7 @@ int main(int argc, char* argv[])
         g_running = false;
         g_sess_cv.notify_all();
         ssdp_thread.join();
-        gpu_thread.join();
         port_thread.join();
-        stats_thread.join();
         kvm_thread.join();
         drop_thread.join();
         ft_thread.join();
@@ -2978,12 +2654,11 @@ int main(int argc, char* argv[])
         cleanupSockets();
         return 1;
     }
-    /* Report the real 8082/8083/8084 listener state before ready: a missing
-     * sidecar must not be hidden behind a generic "waiting for connection"
-     * (issue 13). The threads were started above; give them a bounded time to
-     * settle instead of polling forever. */
+    /* Report the real 8083/8084/8085/8086/8088 listener state before ready: a
+     * missing sidecar must not be hidden behind a generic "waiting for
+     * connection" (issue 13). The threads were started above; give them a
+     * bounded time to settle instead of polling forever. */
     {
-        gpu_startup_status gpu_st = {};
         ports_startup_status ports_st = {};
         KvmStartupStatus kvm_st = {};
         DropStartupStatus drop_st = {};
@@ -2991,21 +2666,18 @@ int main(int argc, char* argv[])
         ClipStartupStatus clip_st = {};
         const int64_t svc_deadline = steadyMs() + 1500;
         for (;;) {
-            gpu_st = gpu_service_status();
             ports_st = ports_service_status();
             kvm_st = kvmServiceStatus();
             drop_st = dropServiceStatus();
             ft_st = ftServiceStatus();
             clip_st = clipServiceStatus();
-            const bool settled = gpu_st.state != 0 && ports_st.state != 0 &&
+            const bool settled = ports_st.state != 0 &&
                                  kvm_st.state != 0 && drop_st.state != 0 &&
                                  ft_st.state != 0 && clip_st.state != 0;
             if (settled || steadyMs() >= svc_deadline)
                 break;
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
-        emitServiceStatus("gpu", GPU_ACCEL_PORT, gpu_st.state,
-                          gpu_st.stage, gpu_st.error_code);
         emitServiceStatus("ports", PORTS_SERVICE_PORT, ports_st.state,
                           ports_st.stage, ports_st.error_code);
         emitServiceStatus("kvm", KVM_PORT, kvm_st.state,
@@ -3105,18 +2777,12 @@ int main(int argc, char* argv[])
     /* All handshake workers have joined, so no installation can race this. */
     clearSessionToken();
     ssdp_thread.join();
-    gpu_thread.join();
     port_thread.join();
-    stats_thread.join();
     kvm_thread.join();
     drop_thread.join();
     ft_thread.join();
     clip_thread.join();
     cleanupSockets();
-
-    // Final stats write + forced one-line summary
-    g_gpu_stats.writeStatsToFile();
-    g_gpu_stats.printStats(true);
 
     std::cout << "Receiver shut down\n";
     return 0;

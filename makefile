@@ -217,7 +217,6 @@ APP_BIN      := $(BINDIR)/app$(EXE)
 UPD_SIGN_BIN := $(BINDIR)/upd_sign$(EXE)
 
 OBJ_DISCOVER := $(BUILDDIR)/discover.o
-OBJ_GPU      := $(BUILDDIR)/gpu_accelerate.o
 OBJ_PORTS    := $(BUILDDIR)/ports.o
 OBJ_VDD      := $(BUILDDIR)/vdd.o
 OBJ_CODEC    := $(BUILDDIR)/codec.o
@@ -316,7 +315,6 @@ $(OBJ_TWEETNACL): CFLAGS += -Wno-sign-compare
 # Header Change Tracking Maps
 $(OBJ_DISCOVER): $(SRCDIR)/net/discover.h
 $(OBJ_PORTS): $(SRCDIR)/net/ports.h
-$(OBJ_GPU): $(SRCDIR)/net/gpu_accelerate.h
 $(OBJ_VDD): $(SRCDIR)/capture/vdd.h
 $(OBJ_CODEC): $(SRCDIR)/codec/codec.h $(SRCDIR)/core/proto.h
 $(OBJ_CONFIG): $(SRCDIR)/core/config.h
@@ -341,19 +339,19 @@ $(OBJ_STITCHCAP): $(SRCDIR)/transfer/drop.h
 $(OBJ_FILEXFER): $(SRCDIR)/transfer/filexfer.h $(SRCDIR)/core/auth.h $(SRCDIR)/core/proto.h
 $(OBJ_CLIPBOARD): $(SRCDIR)/transfer/clipboard.h $(SRCDIR)/core/auth.h
 $(OBJ_CAPTURE_DDA): $(SRCDIR)/capture/capture_dda.h
-$(OBJ_SENDER): $(SRCDIR)/net/discover.h $(SRCDIR)/net/gpu_accelerate.h $(SRCDIR)/kvm/kvm.h $(SRCDIR)/transfer/drop.h $(SRCDIR)/transfer/clipboard.h $(SRCDIR)/net/ports.h $(SRCDIR)/capture/vdd.h $(SRCDIR)/codec/codec.h $(SRCDIR)/core/proto.h $(SRCDIR)/core/auth.h $(SRCDIR)/version.h $(SRCDIR)/capture/capture_dda.h
-$(OBJ_RECEIVER): $(SRCDIR)/net/discover.h $(SRCDIR)/net/gpu_accelerate.h $(SRCDIR)/kvm/kvm.h $(SRCDIR)/transfer/drop.h $(SRCDIR)/transfer/filexfer.h $(SRCDIR)/transfer/clipboard.h $(SRCDIR)/net/ports.h $(SRCDIR)/codec/codec.h $(SRCDIR)/core/proto.h $(SRCDIR)/core/auth.h $(SRCDIR)/core/config.h $(SRCDIR)/version.h
+$(OBJ_SENDER): $(SRCDIR)/net/discover.h $(SRCDIR)/kvm/kvm.h $(SRCDIR)/transfer/drop.h $(SRCDIR)/transfer/clipboard.h $(SRCDIR)/net/ports.h $(SRCDIR)/capture/vdd.h $(SRCDIR)/codec/codec.h $(SRCDIR)/core/proto.h $(SRCDIR)/core/auth.h $(SRCDIR)/version.h $(SRCDIR)/capture/capture_dda.h
+$(OBJ_RECEIVER): $(SRCDIR)/net/discover.h $(SRCDIR)/kvm/kvm.h $(SRCDIR)/transfer/drop.h $(SRCDIR)/transfer/filexfer.h $(SRCDIR)/transfer/clipboard.h $(SRCDIR)/net/ports.h $(SRCDIR)/codec/codec.h $(SRCDIR)/core/proto.h $(SRCDIR)/core/auth.h $(SRCDIR)/core/config.h $(SRCDIR)/version.h
 $(OBJ_APP): $(SRCDIR)/net/discover.h $(SRCDIR)/capture/vdd.h $(SRCDIR)/kvm/kvm.h $(SRCDIR)/core/config.h $(SRCDIR)/core/history.h $(SRCDIR)/transfer/filexfer.h $(SRCDIR)/update/update.h $(SRCDIR)/version.h $(SRCDIR)/ui/theme.h $(SRCDIR)/core/auth.h $(SRCDIR)/ui/tray.h $(SRCDIR)/ui/logo_icon.h
 
 # ============================================================================
 # TARGET LINKING
 # ============================================================================
 
-$(SENDER_BIN): $(OBJ_SENDER) $(OBJ_DISCOVER) $(OBJ_GPU) $(OBJ_PORTS) $(OBJ_VDD) $(OBJ_CODEC) $(OBJ_KVM_CORE) $(OBJ_KVM) $(OBJ_KVM_CTL) $(OBJ_KVM_GHOST_VIS) $(OBJ_AUTH) $(OBJ_DROP) $(OBJ_DROPSHELL) $(OBJ_CLIPBOARD) $(OBJ_CAPTURE_DDA) $(RES_ADMIN) | $(BINDIR)
+$(SENDER_BIN): $(OBJ_SENDER) $(OBJ_DISCOVER) $(OBJ_PORTS) $(OBJ_VDD) $(OBJ_CODEC) $(OBJ_KVM_CORE) $(OBJ_KVM) $(OBJ_KVM_CTL) $(OBJ_KVM_GHOST_VIS) $(OBJ_AUTH) $(OBJ_DROP) $(OBJ_DROPSHELL) $(OBJ_CLIPBOARD) $(OBJ_CAPTURE_DDA) $(RES_ADMIN) | $(BINDIR)
 	$(CXX) $^ -o $@ $(SENDER_LIBS)
 	@echo "Built $(SENDER_BIN)"
 
-$(RECEIVER_BIN): $(OBJ_RECEIVER) $(OBJ_DISCOVER) $(OBJ_GPU) $(OBJ_PORTS) $(OBJ_CODEC) $(OBJ_KVM_CORE) $(OBJ_KVM_TARGET) $(OBJ_KVM) $(OBJ_KVM_GHOST_VIS) $(OBJ_AUTH) $(OBJ_DROP) $(OBJ_DROPSHELL) $(OBJ_FILEXFER) $(OBJ_CLIPBOARD) $(OBJ_CONFIG) | $(BINDIR)
+$(RECEIVER_BIN): $(OBJ_RECEIVER) $(OBJ_DISCOVER) $(OBJ_PORTS) $(OBJ_CODEC) $(OBJ_KVM_CORE) $(OBJ_KVM_TARGET) $(OBJ_KVM) $(OBJ_KVM_GHOST_VIS) $(OBJ_AUTH) $(OBJ_DROP) $(OBJ_DROPSHELL) $(OBJ_FILEXFER) $(OBJ_CLIPBOARD) $(OBJ_CONFIG) | $(BINDIR)
 	$(CXX) $^ -o $@ $(RECEIVER_LIBS)
 	@echo "Built $(RECEIVER_BIN)"
 
@@ -462,7 +460,7 @@ check:
 	@for f in app.cpp sender.cpp receiver.cpp \
                core/auth.cpp core/auth.h core/proto.h core/config.cpp core/config.h \
                core/history.cpp core/history.h \
-               net/discover.cpp net/discover.h net/gpu_accelerate.c net/gpu_accelerate.h \
+               net/discover.cpp net/discover.h \
                net/ports.cpp net/ports.h \
                capture/vdd.cpp capture/vdd.h capture/capture_dda.cpp capture/capture_dda.h \
                codec/codec.cpp codec/codec.h \

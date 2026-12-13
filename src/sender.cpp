@@ -18,7 +18,7 @@
  * Handshake: protocol v2, see proto.h.
  *   sender → receiver : HsRequestV2  (48 bytes, magic 'TVHS', version 2)
  *   receiver → sender : HsResponseV2 (36 bytes, status = HsStatus)
- * Stream frames: u32 pkt_size + payload (RAW / RLE / one coded AU).
+ * Stream frames: u32 pkt_size + payload (RAW / one coded AU).
  * Control: u32 CTRL_MARKER + u32 CtrlType + body (CTRL_RESIZE = HsRequestV2).
  *
  * In extend_right mode the sender also registers a virtual desktop offset
@@ -54,7 +54,6 @@
 #include "clipboard.h"
 #include "discover.h"
 #include "drop.h"
-#include "gpu_accelerate.h"
 #include "kvm.h"
 #include "ports.h"
 #include "vdd.h"
@@ -168,7 +167,6 @@ static bool       g_enc_hw      = false;
  * hidden spawn mode). Last-wins pending line, applied at the loop top. */
 static std::mutex        g_setp_mtx;
 static std::string       g_pending_setp;
-static std::string       g_recv_ip;    /* receiver address (RLE 8082 lifecycle) */
 
 static std::atomic<bool> g_running{true};
 /* 剪切板同步 switch. Seeded from --clipboard and updated live by a
@@ -187,9 +185,8 @@ static bool                    g_auth_password_ready = false;
 static bool                    g_auth_cancelled = false;
 static std::atomic<bool>       g_auth_awaiting{false};
 
-/* Session token issued by the receiver; 8082/8083 require it. */
+/* Session token issued by the receiver; 8083 requires it. */
 static uint8_t g_session_token[HS_TOKEN_BYTES] = {};
-static bool    g_session_token_valid = false;
 
 /* This machine's display name, sent in HsRequestExtV3. */
 static std::string g_device_name;
@@ -239,10 +236,6 @@ static bool takePassword(std::string &pw)
 static std::string g_cap_device;
 static POINT       g_cap_origin = {0, 0};   /* monitor origin in virtual desktop */
 #endif
-
-/* GPU offload */
-static gpu_sock_t g_gpu_sock   = GPU_INVALID_SOCK;
-static bool       g_gpu_active = false;
 
 /* Port inspection */
 static ports_sock_t g_ports_sock = PORTS_INVALID_SOCK;
@@ -546,7 +539,7 @@ public:
 
 /* ══════════════════════════════════════════════════════════════════════════
  * SCREEN CAPTURE  –  Windows exposes BGR24 so coded streams can let swscale
- * perform the only colour conversion. RAW/RLE use packed RGB24.
+ * perform the only colour conversion. RAW uses packed RGB24.
  * ══════════════════════════════════════════════════════════════════════════ */
 struct CapturedFrame {
     std::vector<uint8_t> rgb;       /* reused RGB storage / non-Windows pixels */
@@ -993,7 +986,6 @@ static void showStats(int frames, long elapsed, size_t bytes)
               << "  Src: "  << SCREEN_WIDTH  << "x" << SCREEN_HEIGHT
               << "  Dst: "  << RECV_WIDTH    << "x" << RECV_HEIGHT
               << "  Mode: " << modeStr
-              << (g_gpu_active ? "  GPU:remote" : "  GPU:local")
               << COL_RESET << "\n";
 }
 
@@ -1006,7 +998,6 @@ static void showStats(int frames, long elapsed, size_t bytes)
 static const char *statCodecName()
 {
     if (g_codec == CODEC_RAW) return "raw";
-    if (g_codec == CODEC_RLE) return "rle";
     return g_enc_impl.c_str();
 }
 
@@ -1106,7 +1097,7 @@ static bool parseSetpLine(const std::string &line, SetpPatch &p)
             CodecId c = codecFromString(v);
             /* "auto" maps to h264; reject anything unknown */
             if (v != "auto" && v != "h264" && v != "h265" && v != "av1" &&
-                v != "raw" && v != "rle") {
+                v != "raw") {
                 p.err = "bad_value_codec"; return false;
             }
             p.has_codec = true; p.codec = c;
@@ -1247,32 +1238,6 @@ static bool takePendingSetp(std::string &out)
     if (g_pending_setp.empty()) return false;
     out.swap(g_pending_setp);
     return true;
-}
-
-/* 8082 remote-RLE offload: connect only while the codec is RLE. */
-static void gpuOffloadConnect()
-{
-    if (GPU_SOCK_VALID(g_gpu_sock) || g_recv_ip.empty()) return;
-    if (!g_session_token_valid) return;   /* 8082 needs the session token */
-    std::cout << COL_MAGENTA << "GPU offload: " << g_recv_ip << ":"
-              << GPU_ACCEL_PORT << " ...\n" << COL_RESET;
-    g_gpu_sock = gpu_remote_connect(g_recv_ip.c_str(), g_session_token);
-    if (GPU_SOCK_VALID(g_gpu_sock)) {
-        g_gpu_active = true;
-        std::cout << COL_GREEN << "Remote compute (CPU offload) active\n" << COL_RESET;
-    } else {
-        std::cout << COL_YELLOW << "Compute service unavailable – local CPU only\n"
-                  << COL_RESET;
-    }
-}
-
-static void gpuOffloadDisconnect()
-{
-    if (GPU_SOCK_VALID(g_gpu_sock)) {
-        gpu_remote_disconnect(g_gpu_sock);
-        g_gpu_sock = GPU_INVALID_SOCK;
-    }
-    g_gpu_active = false;
 }
 
 /* ── protocol v2 helpers ─────────────────────────────────────────────────── */
@@ -1814,7 +1779,7 @@ int main(int argc, char* argv[])
 
     /* Discover receivers (or use direct IP from command line).
      * CLI: sender [ip] [port] [--mode mirror|extend|stitch]
-     *          [--codec auto|h264|h265|av1|raw|rle] [--hw 0|1]
+     *          [--codec auto|h264|h265|av1|raw] [--hw 0|1]
      *          [--bitrate <kbps>] [--quality <0-51>] [--fps <n>]
      *          [--scale <pct>] [--chroma 420|444]
      *          [--extend-res auto|WxH] [--vdd-add-modes 0|1]
@@ -1888,6 +1853,15 @@ int main(int argc, char* argv[])
             cli_port = std::atoi(argv[i]);
         }
     }
+    /* --codec is a closed set: an unknown or removed value (notably "rle")
+     * must not silently fall through to raw. */
+    if (cli_codec != "auto" && cli_codec != "h264" && cli_codec != "h265" &&
+        cli_codec != "hevc" && cli_codec != "av1" && cli_codec != "raw") {
+        std::cerr << COL_RED << "Unknown codec: " << cli_codec
+                  << "\n" << COL_RESET;
+        cleanupSockets();
+        return 1;
+    }
     g_codec = codecFromString(cli_codec);   /* "auto" → CODEC_H264 */
     g_clip_enabled.store(cli_clipboard, std::memory_order_relaxed);
 
@@ -1932,7 +1906,7 @@ int main(int argc, char* argv[])
     if (receivers.empty()) {
         std::cerr << COL_RED
                   << "No receivers found!\n"
-                     "  Check firewall: UDP 1900, TCP 8081, TCP 8082, TCP 8084\n"
+                     "  Check firewall: UDP 1900, TCP 8081, TCP 8084\n"
                   << COL_RESET;
         cleanupSockets(); return 1;
     }
@@ -1962,7 +1936,7 @@ int main(int argc, char* argv[])
 
     /* 拼接 (stitch / software KVM) is not a display mode: the peer keeps its
      * own desktop and only the keyboard/mouse travel. Run the input channel
-     * and leave before any capture, codec, VDD or 8081/8082/8083 traffic. */
+     * and leave before any capture, codec, VDD or 8081/8083 traffic. */
     if (cli_mode == "stitch") {
         std::cout << COL_GREEN
                   << "Mode: Stitch (KVM input only – no video stream)\n"
@@ -2072,8 +2046,6 @@ int main(int argc, char* argv[])
     }
 #endif
 
-    g_recv_ip = sel.ip_address;
-
     /* The authorization exchange may ask the GUI for a password over stdin,
      * so the reader has to be live before the handshake. Every interactive
      * prompt above is finished, so it cannot swallow their input. */
@@ -2176,18 +2148,14 @@ int main(int argc, char* argv[])
         cleanupSockets(); return 1;
     }
     std::memcpy(g_session_token, hs.token, sizeof(g_session_token));
-    g_session_token_valid = true;
     emitAuthStat("granted");
 
     RECV_WIDTH  = hs.recv_w;
     RECV_HEIGHT = hs.recv_h;
 
     /* Sidecar services belong to the session that was just authorized: dial
-     * them only now, and only with its token. Remote compute offload (8082)
-     * is used by the RLE path alone; 8083 backs the 'p' port inspector. */
-    if (g_codec == CODEC_RLE)
-        gpuOffloadConnect();
-
+     * them only now, and only with its token. 8083 backs the 'p' port
+     * inspector. */
     std::cout << COL_MAGENTA << "Port inspector: "
               << sel.ip_address << ":" << PORTS_SERVICE_PORT << " ...\n"
               << COL_RESET;
@@ -2212,7 +2180,7 @@ int main(int argc, char* argv[])
         std::cout << SCREEN_WIDTH << "x" << SCREEN_HEIGHT << " (mirror)\n";
     std::cout << COL_RESET;
 
-    /* ── Encoder for coded streams (raw/RLE pass through untouched) ── */
+    /* ── Encoder for coded streams (raw passes through untouched) ── */
     Encoder encoder;
     EncoderConfig enc_cfg;
     if (isCodedCodec()) {
@@ -2232,7 +2200,6 @@ int main(int argc, char* argv[])
             std::cerr << COL_RED << "Encoder open failed: " << enc_err
                       << "\n" << COL_RESET;
             emitStatError("encoder_open_failed");
-            if (g_gpu_active) gpu_remote_disconnect(g_gpu_sock);
             if (PORTS_SOCK_VALID(g_ports_sock)) ports_remote_disconnect(g_ports_sock);
 #ifdef _WIN32
             vddShutdown();
@@ -2247,7 +2214,7 @@ int main(int argc, char* argv[])
                   << " gop=" << encoder.gopFrames()
                   << COL_RESET << "\n" << std::flush;
     } else {
-        std::cout << COL_GREEN << "Using raw/RLE transport" << COL_RESET
+        std::cout << COL_GREEN << "Using raw transport" << COL_RESET
                   << "\n" << std::flush;
     }
 
@@ -2285,7 +2252,6 @@ int main(int argc, char* argv[])
     int        fbehind     = 0;
     int        capture_misses = 0;   /* consecutive empty captures */
     std::chrono::steady_clock::time_point capture_fail_since{};
-    std::vector<uint8_t> comp_buf;
     std::vector<uint8_t> au;
     CapturedFrame captured;
     unsigned long loop_ticks = 0;   /* geometry poll: every 32 iterations */
@@ -2369,12 +2335,6 @@ int main(int argc, char* argv[])
                         (p.has_scale && p.scale != g_scale_pct) ||
                         (p.has_chroma && p.chroma444 != g_chroma_444) ||
                         (isCodedCodec() && p.has_fps && p.fps != TARGET_FPS);
-
-                    /* 8082 offload follows the codec */
-                    if (codec_changed) {
-                        if (p.codec == CODEC_RLE) gpuOffloadConnect();
-                        else                      gpuOffloadDisconnect();
-                    }
 
                     if (p.has_codec)  g_codec = p.codec;
                     if (p.has_hw)     g_want_hw = p.hw;
@@ -2697,30 +2657,10 @@ int main(int argc, char* argv[])
                 sent_any = true;
             }
         } else {
-            /* RAW / RLE transport (unchanged). GPU offload: RLE compress on
-             * the receiver, only active when the negotiated codec is RLE. */
+            /* RAW transport: packed RGB24, one full frame per packet. */
             const uint8_t *send_ptr  = captureFrameRGB(captured);
             uint32_t       send_size = (uint32_t)SCREEN_WIDTH * SCREEN_HEIGHT *
                                        BYTES_PER_PIXEL;
-
-            if (g_gpu_active) {
-                uint8_t *out = nullptr;
-                int csz = gpu_remote_compress(g_gpu_sock, send_ptr,
-                                              (uint32_t)SCREEN_WIDTH,
-                                              (uint32_t)SCREEN_HEIGHT, &out);
-                if (csz > 0 && out) {
-                    comp_buf.assign(out, out + csz);
-                    free(out);
-                    send_ptr  = comp_buf.data();
-                    send_size = (uint32_t)csz;
-                } else {
-                    gpu_remote_disconnect(g_gpu_sock);
-                    g_gpu_sock   = GPU_INVALID_SOCK;
-                    g_gpu_active = false;
-                    std::cerr << COL_YELLOW
-                              << "GPU lost – CPU fallback\n" << COL_RESET;
-                }
-            }
 
             uint32_t net_sz = htonl(send_size);
             if (!conn.sendAll(&net_sz, 4) ||
@@ -2800,7 +2740,6 @@ int main(int argc, char* argv[])
     conn.close();
     clip.stop();                 /* before cleanupSockets() tears down Winsock */
 
-    if (g_gpu_active) gpu_remote_disconnect(g_gpu_sock);
     if (PORTS_SOCK_VALID(g_ports_sock)) ports_remote_disconnect(g_ports_sock);
 #ifdef _WIN32
     vddShutdown();   /* detach the virtual display if we attached it */

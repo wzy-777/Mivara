@@ -119,13 +119,13 @@ bool validExtendRes(const std::string &v)
 void applyKey(AppConfig &cfg, const std::string &key, const std::string &val)
 {
     if (key == "codec") {
-        /* "raw" was removed from the GUI; an old config.ini must still yield
-         * a highlighted choice, so fold it into the remaining lossless codec
-         * instead of rejecting the value and falling back to H.264. */
-        if (val == "raw")
-            cfg.codec = "rle";
+        /* "raw" and "rle" are no longer GUI choices. Old config.ini files
+         * must still yield a highlighted choice, so fold both into the
+         * default H.264 instead of rejecting them. */
+        if (val == "raw" || val == "rle")
+            cfg.codec = "h264";
         else if (val == "auto" || val == "h264" || val == "h265" ||
-                 val == "av1" || val == "rle")
+                 val == "av1")
             cfg.codec = val;
     } else if (key == "hw_accel") {
         cfg.hw_accel = (val == "1") ? 1 : 0;

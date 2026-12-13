@@ -58,7 +58,7 @@ enum AuthMode : uint32_t {
 #define HS_KDF_ITER_MIN 10000u
 #define HS_KDF_ITER_MAX 1000000u
 
-/* Session token width — the 8082/8083 sidecar services require it. */
+/* Session token width — the 8083 sidecar service requires it. */
 #define HS_TOKEN_BYTES 32
 
 /* Control stream marker: a DATA pkt_size of 0xFFFFFFFF means control. */
@@ -67,14 +67,23 @@ enum AuthMode : uint32_t {
 /* HsRequestV2.quality: "encoder default" (23 h264/h265, 35 av1). */
 #define HS_QUALITY_DEFAULT 0xFFFFFFFFu
 
-/* CodecId values – also used as HsRequestV2.codec / HsResponseV2.codec. */
+/* CodecId values – also used as HsRequestV2.codec / HsResponseV2.codec.
+ * Value 1 was RLE; keep it reserved on the wire so old peers are rejected
+ * with HS_ERR_CODEC instead of being decoded as a different codec. */
 enum CodecId : uint32_t {
     CODEC_RAW  = 0,
-    CODEC_RLE  = 1,
+    CODEC_RESERVED_RLE = 1,
     CODEC_H264 = 2,
     CODEC_H265 = 3,
     CODEC_AV1  = 4
 };
+
+/* True for codec values this build can actually stream. */
+inline bool codecSupported(uint32_t codec)
+{
+    return codec == (uint32_t)CODEC_RAW || codec == (uint32_t)CODEC_H264 ||
+           codec == (uint32_t)CODEC_H265 || codec == (uint32_t)CODEC_AV1;
+}
 
 /* HsResponseV2.status */
 enum HsStatus : uint32_t {
@@ -173,7 +182,7 @@ struct HsAuthProof {
 };
 
 /* receiver → sender, 44 bytes, status = HS_OK only. The token authorizes the
- * 8082/8083 sidecar services for exactly this session. */
+ * 8083 sidecar service for exactly this session. */
 struct HsResponseExtV3 {
     uint32_t magic;         /* TVHR_MAGIC                              */
     uint32_t version;       /* TVHA_VERSION                            */

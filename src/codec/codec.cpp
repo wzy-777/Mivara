@@ -47,7 +47,7 @@ const char *codecToString(CodecId c)
 {
     switch (c) {
     case CODEC_RAW:  return "raw";
-    case CODEC_RLE:  return "rle";
+    case CODEC_RESERVED_RLE: return "reserved";
     case CODEC_H264: return "h264";
     case CODEC_H265: return "h265";
     case CODEC_AV1:  return "av1";
@@ -60,7 +60,6 @@ CodecId codecFromString(const std::string &s)
     if (s == "h264" || s == "auto") return CODEC_H264;
     if (s == "h265" || s == "hevc") return CODEC_H265;
     if (s == "av1")  return CODEC_AV1;
-    if (s == "rle")  return CODEC_RLE;
     return CODEC_RAW;
 }
 
@@ -299,7 +298,7 @@ std::string Encoder::open(const EncoderConfig &cfg)
     std::vector<std::string> cands;
     encoderCandidates(cfg.codec, cfg.want_hw, cands);
     if (cands.empty())
-        return "encoder: codec not encodable (use raw/rle)";
+        return "encoder: codec not encodable (use raw)";
 
     std::string errs;
     for (const auto &cname : cands) {

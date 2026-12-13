@@ -56,7 +56,7 @@ Get-FileHash "$HOME\Downloads\Mivara-Setup.exe" -Algorithm SHA256
 ## 诊断命令
 
 ```bash
-netstat -tulpn | grep -E '8081|8082|8083|1900'   # 接收端四端口
+netstat -tulpn | grep -E '8081|8083|1900'        # 接收端核心端口
 nc -zv <接收端IP> 8081                            # TCP 可达性
 make check                                        # 环境自检
 ```

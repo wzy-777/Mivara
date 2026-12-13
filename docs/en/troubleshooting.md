@@ -56,7 +56,7 @@ If it matches, continue per the normal flow:
 ## Diagnostic Commands
 
 ```bash
-netstat -tulpn | grep -E '8081|8082|8083|1900'   # receiver's four ports
+netstat -tulpn | grep -E '8081|8083|1900'        # receiver's core ports
 nc -zv <receiver-IP> 8081                          # TCP reachability
 make check                                          # environment self-check
 ```
