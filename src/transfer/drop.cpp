@@ -22,6 +22,7 @@
 #include "drop.h"
 #include "auth.h"
 #include "dropshell.h"
+#include "statout.h"
 
 #include <algorithm>
 #include <chrono>
@@ -49,6 +50,7 @@
 #  include <netinet/in.h>
 #  include <netinet/tcp.h>
 #  include <poll.h>
+#  include <signal.h>
 #  include <sys/select.h>
 #  include <sys/socket.h>
 #  include <sys/statvfs.h>
@@ -69,6 +71,8 @@
 namespace {
 
 void (*g_stat_sink)(const char *) = nullptr;
+/* Independent of mivaraStatMutex: dropStat() calls the sink while holding it,
+ * and the sink itself serialises its line through mivaraStatWrite(). */
 std::mutex g_stat_mtx;
 
 void dropStat(const std::string &line)
@@ -562,12 +566,86 @@ void deleteTree(const std::wstring &dir)
     RemoveDirectoryW(dir.c_str());
 }
 
-/* No transfer can be active before the listener starts, so every subdirectory
- * of Drop\ is a crash/exit residue. Remove it once per receiver start. */
+/* Staging lives under Drop\<pid>\ (see dropshell.cpp), so a listener only
+ * removes its own leftovers and directories whose owner process is gone.
+ * Another live Mivara process (receiver on 8085 vs controller on 8087) keeps
+ * its transfer untouched. Pre-pid legacy directories
+ * (Drop\<transfer>-<tick>-<seq>) carry no owner, so only aged ones are swept. */
+bool stagingOwnerPid(const std::wstring &name, DWORD &pid)
+{
+    if (name.empty() || name.size() > 10) return false;
+    uint64_t v = 0;
+    for (wchar_t c : name) {
+        if (c < L'0' || c > L'9') return false;
+        v = v * 10 + (uint64_t)(c - L'0');
+        if (v > 0xFFFFFFFFull) return false;
+    }
+    pid = (DWORD)v;
+    return pid != 0;
+}
+
+/* Pre-pid layout (0.14.0 and earlier): <transfer>-<tick>-<seq> directly under
+ * Drop\. It has no pid to test liveness against, so match the exact shape and
+ * let cleanupStaging() remove only directories well past any live transfer. */
+bool legacyStagingName(const std::wstring &name)
+{
+    if (name.empty() || name.size() > 42) return false;
+    int groups = 0;
+    size_t i = 0;
+    while (i < name.size()) {
+        const size_t start = i;
+        while (i < name.size() && name[i] >= L'0' && name[i] <= L'9') i++;
+        if (i == start || ++groups > 3) return false;
+        if (i == name.size()) break;
+        if (name[i] != L'-') return false;
+        i++;
+        if (i == name.size()) return false;
+    }
+    return groups == 3;
+}
+
+bool fileTimeOlderThan(const FILETIME &ft, uint64_t age100ns)
+{
+    ULARGE_INTEGER then = {};
+    then.LowPart = ft.dwLowDateTime;
+    then.HighPart = ft.dwHighDateTime;
+    FILETIME nowFt = {};
+    GetSystemTimeAsFileTime(&nowFt);
+    ULARGE_INTEGER now = {};
+    now.LowPart = nowFt.dwLowDateTime;
+    now.HighPart = nowFt.dwHighDateTime;
+    return then.QuadPart != 0 && now.QuadPart > then.QuadPart &&
+           now.QuadPart - then.QuadPart > age100ns;
+}
+
+bool processAlive(DWORD pid)
+{
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return GetLastError() == ERROR_ACCESS_DENIED;
+    DWORD code = 0;
+    const bool alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+    CloseHandle(h);
+    return alive;
+}
+
+void removeStagingTree(const std::wstring &dir)
+{
+    const DWORD a = GetFileAttributesW(dir.c_str());
+    if (a == INVALID_FILE_ATTRIBUTES) return;
+    if ((a & FILE_ATTRIBUTE_DIRECTORY) && !(a & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        deleteTree(dir);
+    } else if (a & FILE_ATTRIBUTE_REPARSE_POINT) {
+        RemoveDirectoryW(dir.c_str());
+    }
+}
+
 void cleanupStaging()
 {
     const std::wstring base = dropStagingBase();
     if (base.empty()) return;
+    const DWORD self = GetCurrentProcessId();
+    const uint64_t legacy_age = 24ull * 60ull * 60ull * 10000000ull;
+    removeStagingTree(joinPath(base, std::to_wstring(self)));
     const std::wstring pattern = joinPath(base, L"*");
     WIN32_FIND_DATAW fd = {};
     HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
@@ -576,8 +654,18 @@ void cleanupStaging()
         if (wcscmp(fd.cFileName, L".") == 0 ||
             wcscmp(fd.cFileName, L"..") == 0)
             continue;
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
-            deleteTree(joinPath(base, fd.cFileName));
+        DWORD pid = 0;
+        if (stagingOwnerPid(fd.cFileName, pid)) {
+            if (pid == self || processAlive(pid)) continue;
+            removeStagingTree(joinPath(base, fd.cFileName));
+            continue;
+        }
+        /* Legacy layout: no owner pid, so only sweep directories far older
+         * than any plausible transfer. Unknown names are left untouched. */
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+            legacyStagingName(fd.cFileName) &&
+            fileTimeOlderThan(fd.ftLastWriteTime, legacy_age))
+            removeStagingTree(joinPath(base, fd.cFileName));
     } while (FindNextFileW(h, &fd));
     FindClose(h);
 }
@@ -1211,8 +1299,9 @@ void dropWorker(drop_sock_t s, const std::string &peer,
     deleteTree(staging);
     closesocket(s);
     CoUninitialize();
-    std::cout << "[drop] transfer from " << peer << " committed "
-              << committed << "/" << man.size() << "\n" << std::flush;
+    mivaraStatWrite("[drop] transfer from " + peer + " committed " +
+                    std::to_string(committed) + "/" +
+                    std::to_string(man.size()));
 }
 
 } /* namespace */
@@ -1285,8 +1374,7 @@ void dropServiceRun(std::atomic<bool> &running, uint16_t port)
     drop_sock_t srv = socket(AF_INET, SOCK_STREAM, 0);
     if (srv == DROP_INVALID) {
         reportStartup(-1, 1, WSAGetLastError());
-        std::cout << "[drop] socket init failed; file drop disabled\n"
-                  << std::flush;
+        mivaraStatWrite("[drop] socket init failed; file drop disabled");
         return;
     }
     BOOL exclusive = TRUE;
@@ -1298,8 +1386,9 @@ void dropServiceRun(std::atomic<bool> &running, uint16_t port)
     addr.sin_addr.s_addr = INADDR_ANY;
     if (bind(srv, (sockaddr *)&addr, sizeof(addr)) < 0) {
         reportStartup(-1, 3, WSAGetLastError());
-        std::cout << "[drop] bind failed on " << g_drop_start_port.load()
-                  << "; file drop disabled\n" << std::flush;
+        mivaraStatWrite("[drop] bind failed on " +
+                        std::to_string(g_drop_start_port.load()) +
+                        "; file drop disabled");
         closesocket(srv);
         return;
     }
@@ -1309,9 +1398,8 @@ void dropServiceRun(std::atomic<bool> &running, uint16_t port)
         return;
     }
     reportStartup(1, 4, 0);
-    std::cout << "[drop] file-drop listener on TCP "
-              << g_drop_start_port.load() << "\n"
-              << std::flush;
+    mivaraStatWrite("[drop] file-drop listener on TCP " +
+                    std::to_string(g_drop_start_port.load()));
 
     std::atomic<bool> active{false};
     std::thread worker;
@@ -1374,7 +1462,7 @@ void dropServiceRun(std::atomic<bool> &running, uint16_t port)
     }
     if (worker.joinable()) worker.join();
     closesocket(srv);
-    std::cout << "[drop] file-drop listener stopped\n" << std::flush;
+    mivaraStatWrite("[drop] file-drop listener stopped");
 }
 
 DropResult dropSendFiles(const DropOptions &opt,
@@ -2162,25 +2250,83 @@ std::string cacheRoot()
     return base;
 }
 
+/* Staging lives under drop\<pid>\ (same per-process layout as Windows), so a
+ * listener only removes its own leftovers and directories whose owner process
+ * is gone. Another live Mivara process (receiver on 8085 vs controller on
+ * 8087) keeps its transfer untouched. Legacy pre-pid entries
+ * (<8hex transfer>-<pid>) still expose their trailing pid for the same check. */
+bool stagingOwnerPid(const std::string &name, pid_t &pid)
+{
+    if (name.empty() || name.size() > 10) return false;
+    uint64_t v = 0;
+    for (char c : name) {
+        if (c < '0' || c > '9') return false;
+        v = v * 10 + (uint64_t)(c - '0');
+        if (v > 0x7fffffffull) return false;
+    }
+    pid = (pid_t)v;
+    return pid > 0;
+}
+
+/* Pre-pid layout (0.14.0 and earlier) directly under drop\: the transfer id
+ * as 8 lowercase hex digits, '-', and the decimal owner pid. */
+bool legacyStagingPid(const std::string &name, pid_t &pid)
+{
+    if (name.size() < 10 || name.size() > 19) return false;
+    for (size_t i = 0; i < 8; i++) {
+        const char c = name[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+            return false;
+    }
+    if (name[8] != '-' || name[9] < '1' || name[9] > '9') return false;
+    uint64_t v = 0;
+    for (size_t i = 9; i < name.size(); i++) {
+        const char c = name[i];
+        if (c < '0' || c > '9') return false;
+        v = v * 10 + (uint64_t)(c - '0');
+        if (v > 0x7fffffffull) return false;
+    }
+    pid = (pid_t)v;
+    return true;
+}
+
+bool processAlive(pid_t pid)
+{
+    if (pid <= 0) return false;
+    if (kill(pid, 0) == 0) return true;
+    return errno == EPERM;
+}
+
 void cleanupStaging()
 {
     const std::string root = cacheRoot();
     std::string why;
     if (!mkdirP(root, why)) return;
+    const pid_t self = getpid();
+    removeTree(root + "/" + std::to_string((long long)self));
     DIR *d = opendir(root.c_str());
     if (!d) return;
     while (dirent *e = readdir(d)) {
         if (std::strcmp(e->d_name, ".") == 0 ||
             std::strcmp(e->d_name, "..") == 0)
             continue;
-        removeTree(root + "/" + e->d_name);
+        pid_t pid = 0;
+        if (!stagingOwnerPid(e->d_name, pid) &&
+            !legacyStagingPid(e->d_name, pid))
+            continue;
+        if (pid == self || processAlive(pid)) continue;
+        const std::string path = root + "/" + e->d_name;
+        struct stat sb;
+        if (lstat(path.c_str(), &sb) != 0 || !S_ISDIR(sb.st_mode)) continue;
+        removeTree(path);
     }
     closedir(d);
 }
 
 std::string stagingRoot(uint32_t transfer_id)
 {
-    const std::string root = cacheRoot();
+    const std::string root = cacheRoot() + "/" +
+                             std::to_string((long long)getpid());
     std::string why;
     if (!mkdirP(root, why)) return std::string();
     char name[80];
@@ -2663,9 +2809,11 @@ uint64_t xdndNowMs()
         .count();
 }
 
-bool xdndNextEvent(Display *d, XEvent &ev, uint64_t deadline)
+bool xdndNextEvent(Display *d, XEvent &ev, uint64_t deadline,
+                   const std::atomic<bool> &running)
 {
     for (;;) {
+        if (!running.load()) return false;
         if (XPending(d) > 0) {
             XNextEvent(d, &ev);
             return true;
@@ -2872,7 +3020,8 @@ std::string xdndUriEscape(const std::string &path)
  * XdndFinished, i.e. it has finished copying the data. */
 bool xdndDropStaged(const std::string &staging,
                     const std::vector<std::string> &roots, int root_x,
-                    int root_y, std::string &why)
+                    int root_y, const std::atomic<bool> &running,
+                    std::string &why)
 {
     static std::once_flag once;
     std::call_once(once, [] { XInitThreads(); });
@@ -2931,9 +3080,13 @@ bool xdndDropStaged(const std::string &staging,
         XChangeProperty(d, owner, time_prop, XA_STRING, 8, PropModeAppend,
                         &dummy, 0);
         XEvent ev = {};
-        if (xdndNextEvent(d, ev, xdndNowMs() + 1000) &&
+        if (xdndNextEvent(d, ev, xdndNowMs() + 1000, running) &&
             ev.type == PropertyNotify && ev.xproperty.window == owner)
             stamp = ev.xproperty.time;
+        if (!running.load()) {
+            why = "cancelled";
+            break;
+        }
         XSetSelectionOwner(d, sel, owner, stamp);
         if (XGetSelectionOwner(d, sel) != owner) {
             why = "cannot own XdndSelection";
@@ -2950,9 +3103,11 @@ bool xdndDropStaged(const std::string &staging,
         bool sent_drop = false;
         const uint64_t deadline = xdndNowMs() + 120000;
         for (;;) {
-            if (!xdndNextEvent(d, ev, deadline)) {
-                why = sent_drop ? "target did not confirm the drop"
-                                : "target did not accept the drop";
+            if (!xdndNextEvent(d, ev, deadline, running)) {
+                why = !running.load()
+                          ? "cancelled"
+                          : (sent_drop ? "target did not confirm the drop"
+                                       : "target did not accept the drop");
                 break;
             }
             if (ev.type == SelectionRequest) {
@@ -3002,7 +3157,7 @@ bool xdndDropStaged(const std::string &staging,
 }
 #else
 bool xdndDropStaged(const std::string &, const std::vector<std::string> &,
-                    int, int, std::string &why)
+                    int, int, const std::atomic<bool> &, std::string &why)
 {
     why = "XDND is only available on Linux/X11";
     return false;
@@ -3037,6 +3192,9 @@ bool localPointerX11(int &, int &)
 }
 #endif
 
+bool gateReserve(uint64_t bytes);
+void gateRelease(const uint8_t token[DROP_TOKEN_BYTES], uint64_t bytes);
+
 void dropWorker(drop_sock_t s, const std::string &peer,
                 const std::atomic<bool> &running, const DropHello &pre)
 {
@@ -3064,6 +3222,21 @@ void dropWorker(drop_sock_t s, const std::string &peer,
         dropClose(s);
         return;
     }
+    if (!gateReserve(total_bytes)) {
+        sendStatus(s, DROP_ERR_LIMIT);
+        dropClose(s);
+        return;
+    }
+    struct GateRefund {
+        const uint8_t *token;
+        uint64_t reserved;
+        const uint64_t *got;
+        ~GateRefund()
+        {
+            const uint64_t used = (*got > reserved) ? reserved : *got;
+            gateRelease(token, reserved - used);
+        }
+    } refund{hello.token, total_bytes, &received};
 
     DropReply ok = {};
     ok.magic = htonl(DROP_MAGIC);
@@ -3154,7 +3327,7 @@ void dropWorker(drop_sock_t s, const std::string &peer,
         }
     }
     if (!roots.empty() && have_point &&
-        xdndDropStaged(staging, roots, point_x, point_y, why)) {
+        xdndDropStaged(staging, roots, point_x, point_y, running, why)) {
         committed = (uint32_t)roots.size();
         fallback = false;
         msg = "dropped on the target window";
@@ -3162,6 +3335,13 @@ void dropWorker(drop_sock_t s, const std::string &peer,
                  std::to_string(point_x) + "|y=" +
                  std::to_string(point_y));
     } else {
+        if (!running.load()) {
+            sendResult(s, DROP_ERR_CANCELLED, 0, 0, true, "cancelled");
+            dropStat("event=drop|state=error|msg=cancelled");
+            removeTree(staging);
+            dropClose(s);
+            return;
+        }
         if (have_point)
             dropStat("event=drop|state=xdnd|fallback=1|msg=" +
                      statSafe(why));
@@ -3190,9 +3370,9 @@ void dropWorker(drop_sock_t s, const std::string &peer,
              (msg.empty() ? "" : "|msg=" + statSafe(msg)));
     removeTree(staging);
     dropClose(s);
-    std::cout << "[drop] transfer from " << peer << " committed "
-              << committed << "/" << man.size() << "\n"
-              << std::flush;
+    mivaraStatWrite("[drop] transfer from " + peer + " committed " +
+                    std::to_string(committed) + "/" +
+                    std::to_string(man.size()));
 }
 
 /* ── gate / startup ──────────────────────────────────────────────────────── */
@@ -3201,6 +3381,28 @@ std::mutex g_gate_m;
 uint8_t g_gate_token[DROP_TOKEN_BYTES] = {};
 uint64_t g_gate_epoch = 0;
 bool g_gate_active = false;
+uint64_t g_gate_bytes = 0;   /* per-session budget, reset on install */
+
+bool gateReserve(uint64_t bytes)
+{
+    std::lock_guard<std::mutex> lk(g_gate_m);
+    if (!g_gate_active) return false;
+    const uint64_t cap = 4ull * 1024ull * 1024ull * 1024ull;
+    if (bytes > cap || g_gate_bytes + bytes > cap) return false;
+    g_gate_bytes += bytes;
+    return true;
+}
+
+/* Refund the unused part of a reservation. Token-checked so a worker from an
+ * old session cannot refund (or underflow) the new session's budget. */
+void gateRelease(const uint8_t token[DROP_TOKEN_BYTES], uint64_t bytes)
+{
+    std::lock_guard<std::mutex> lk(g_gate_m);
+    if (!g_gate_active ||
+        !mivaraConstEq(g_gate_token, token, DROP_TOKEN_BYTES))
+        return;
+    g_gate_bytes = (bytes >= g_gate_bytes) ? 0 : g_gate_bytes - bytes;
+}
 
 std::atomic<int> g_start_state{0};
 std::atomic<int> g_start_stage{0};
@@ -3238,6 +3440,7 @@ bool dropGateInstall(const uint8_t token[DROP_TOKEN_BYTES], uint64_t epoch)
     std::memcpy(g_gate_token, token, DROP_TOKEN_BYTES);
     g_gate_epoch = epoch;
     g_gate_active = true;
+    g_gate_bytes = 0;
     return true;
 }
 
@@ -3248,6 +3451,7 @@ void dropGateClear(uint64_t epoch)
         mivaraSecureZero(g_gate_token, sizeof(g_gate_token));
         g_gate_epoch = 0;
         g_gate_active = false;
+        g_gate_bytes = 0;
     }
 }
 
@@ -3277,8 +3481,7 @@ void dropServiceRun(std::atomic<bool> &running, uint16_t port)
     const int srv = socket(AF_INET, SOCK_STREAM, 0);
     if (srv < 0) {
         reportStartup(-1, 1, errno);
-        std::cout << "[drop] socket init failed; file drop disabled\n"
-                  << std::flush;
+        mivaraStatWrite("[drop] socket init failed; file drop disabled");
         return;
     }
     int reuse = 1;
@@ -3289,8 +3492,9 @@ void dropServiceRun(std::atomic<bool> &running, uint16_t port)
     addr.sin_addr.s_addr = INADDR_ANY;
     if (bind(srv, (sockaddr *)&addr, sizeof(addr)) < 0) {
         reportStartup(-1, 3, errno);
-        std::cout << "[drop] bind failed on " << g_start_port.load()
-                  << "; file drop disabled\n" << std::flush;
+        mivaraStatWrite("[drop] bind failed on " +
+                        std::to_string(g_start_port.load()) +
+                        "; file drop disabled");
         dropClose(srv);
         return;
     }
@@ -3300,8 +3504,8 @@ void dropServiceRun(std::atomic<bool> &running, uint16_t port)
         return;
     }
     reportStartup(1, 4, 0);
-    std::cout << "[drop] file-drop listener on TCP " << g_start_port.load()
-              << "\n" << std::flush;
+    mivaraStatWrite("[drop] file-drop listener on TCP " +
+                    std::to_string(g_start_port.load()));
 
     std::atomic<bool> active{false};
     std::thread worker;
@@ -3361,7 +3565,7 @@ void dropServiceRun(std::atomic<bool> &running, uint16_t port)
     }
     if (worker.joinable()) worker.join();
     dropClose(srv);
-    std::cout << "[drop] file-drop listener stopped\n" << std::flush;
+    mivaraStatWrite("[drop] file-drop listener stopped");
 }
 
 DropResult dropSendFiles(const DropOptions &opt,

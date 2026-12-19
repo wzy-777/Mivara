@@ -114,6 +114,10 @@
 #  define MIVARA_LINUX_UPDATER 1
 #endif
 
+#ifdef MIVARA_LINUX_UPDATER
+extern char **environ;   /* envp built before fork so the helper gets a fixed PATH */
+#endif
+
 namespace {
 
 /* ── fixed endpoints ─────────────────────────────────────────────────────── */
@@ -315,10 +319,30 @@ bool hostAllowed(const std::string &h) { return updateGithubHostAllowed(h); }
 bool siteHostAllowed(const std::string &h) { return updateSiteHostAllowed(h); }
 
 /* Split a validated https URL into host + request path (query kept, fragment
- * dropped). Used by the WinHTTP manifest-asset download. */
-bool splitHttpsUrl(const std::string &url, std::string &host, std::string &path)
+ * dropped) and the explicit port when one is present (updateUrlAllowed has
+ * already accepted ports 1..65535). Used by the WinHTTP manifest-asset
+ * download; WinHttpConnect must receive the same port libcurl would use. */
+bool splitHttpsUrl(const std::string &url, std::string &host, std::string &path,
+                   INTERNET_PORT &port)
 {
     if (!updateUrlAllowed(url, &host)) return false;
+    port = INTERNET_DEFAULT_HTTPS_PORT;
+    const size_t auth_start = 8;   /* after "https://" */
+    size_t auth_end = auth_start;
+    while (auth_end < url.size() && url[auth_end] != '/' &&
+           url[auth_end] != '?' && url[auth_end] != '#')
+        auth_end++;
+    const size_t colon =
+        auth_end > auth_start ? url.rfind(':', auth_end - 1) : std::string::npos;
+    if (colon != std::string::npos && colon >= auth_start) {
+        const std::string ps = url.substr(colon + 1, auth_end - colon - 1);
+        if (ps.empty() || ps.size() > 5 ||
+            ps.find_first_not_of("0123456789") != std::string::npos)
+            return false;
+        const long p = std::strtol(ps.c_str(), nullptr, 10);
+        if (p < 1 || p > 65535) return false;
+        port = (INTERNET_PORT)p;
+    }
     const size_t slash = url.find('/', 8);
     path = slash == std::string::npos ? std::string("/") : url.substr(slash);
     const size_t frag = path.find('#');
@@ -505,7 +529,8 @@ const char *abortOr(const char *e) { return s_abort ? "aborted" : e; }
  * 'recvMs' is per blocking receive: it must be generous for the multi-MB asset
  * (each 64 KiB chunk gets its own budget) and short for the tiny responses. */
 bool httpOpen(HttpChain &h, const std::wstring &host, const std::string &path,
-              bool follow, int recvMs, const char **err)
+              bool follow, int recvMs, const char **err,
+              INTERNET_PORT port = INTERNET_DEFAULT_HTTPS_PORT)
 {
     std::string ua = std::string("Mivara-UpdateCheck/") + MIVARA_VERSION;
     std::wstring wua = u82w(ua);
@@ -528,7 +553,7 @@ bool httpOpen(HttpChain &h, const std::wstring &host, const std::string &path,
      * (GitHub additionally requires TLS >= 1.2 server-side). Verification is
      * never disabled: no SECURITY_FLAG_IGNORE_*, no certificate callback. */
     WinHttpSetTimeouts(h.session, 2000, 2000, 2000, recvMs);
-    h.conn = WinHttpConnect(h.session, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
+    h.conn = WinHttpConnect(h.session, host.c_str(), port, 0);
     if (!h.conn) { *err = mapNetError(GetLastError()); return false; }
 
     std::wstring wpath = u82w(path);
@@ -588,12 +613,23 @@ bool httpFinalUrlOk(HttpChain &h, bool (*hostOk)(const std::string &),
      * emits, so anything containing '@' is rejected outright. */
     const char *auth = a.c_str() + 8;
     size_t al = 0;
-    while (auth[al] && auth[al] != '/' && al < 255) al++;
+    while (auth[al] && auth[al] != '/' && auth[al] != '?' &&
+           auth[al] != '#' && al < 255) al++;
     const std::string authority(auth, al);
     if (authority.find('@') != std::string::npos) { *err = "bad_response"; return false; }
     const size_t colon = authority.rfind(':');
-    const std::string host =
-        (colon == std::string::npos) ? authority : authority.substr(0, colon);
+    std::string host = authority;
+    if (colon != std::string::npos) {
+        host = authority.substr(0, colon);
+        const std::string ps = authority.substr(colon + 1);
+        if (ps.empty() || ps.size() > 5 ||
+            ps.find_first_not_of("0123456789") != std::string::npos) {
+            *err = "bad_response";
+            return false;
+        }
+        const long p = std::strtol(ps.c_str(), nullptr, 10);
+        if (p < 1 || p > 65535) { *err = "bad_response"; return false; }
+    }
     if (!hostOk(host)) { *err = "bad_response"; return false; }
     return true;
 }
@@ -731,7 +767,8 @@ bool fetchSmall(const std::string &path, std::string &body, const char **err)
  * same stall watchdog. */
 bool fetchAssetFrom(const std::wstring &host, bool (*hostOk)(const std::string &),
                     const std::string &path, HANDLE file, std::string &shaHex,
-                    long long &got, const char **err)
+                    long long &got, const char **err,
+                    INTERNET_PORT port = INTERNET_DEFAULT_HTTPS_PORT)
 {
     HttpChain h;
     /* 5 s per 64 KiB chunk: a stalled or slower-than-12 KiB/s link fails with a
@@ -739,7 +776,7 @@ bool fetchAssetFrom(const std::wstring &host, bool (*hostOk)(const std::string &
        still complete (the check's 2 s budget would abort them). The watchdog
        additionally aborts a transfer that has moved less than kSlowAssetMin
        after kSlowAssetMs, so the worker can switch sources. */
-    if (!httpOpen(h, host, path, true, 5000, err)) return false;
+    if (!httpOpen(h, host, path, true, 5000, err, port)) return false;
     if (!httpFinalUrlOk(h, hostOk, err)) return false;
     long long clen = -1;
     if (!httpStatusOk(h, clen, err)) return false;
@@ -898,7 +935,8 @@ bool checkLatest(std::string &tag_out, const char **err)
 
 bool fetchAssetToFileFrom(const std::wstring &host, bool (*hostOk)(const std::string &),
                           const std::string &assetPath, const std::wstring &fileW,
-                          std::string &shaHex, long long &got, const char **err)
+                          std::string &shaHex, long long &got, const char **err,
+                          INTERNET_PORT port = INTERNET_DEFAULT_HTTPS_PORT)
 {
     const DWORD attr = GetFileAttributesW(fileW.c_str());
     if (attr != INVALID_FILE_ATTRIBUTES) {
@@ -918,7 +956,7 @@ bool fetchAssetToFileFrom(const std::wstring &host, bool (*hostOk)(const std::st
         *err = "file_io";
         return false;
     }
-    const bool ok = fetchAssetFrom(host, hostOk, assetPath, f, shaHex, got, err);
+    const bool ok = fetchAssetFrom(host, hostOk, assetPath, f, shaHex, got, err, port);
     CloseHandle(f);
     return ok;
 }
@@ -1107,6 +1145,7 @@ std::string proxySetting()
  * the diagnostic; the value itself is never logged). Empty proxy = direct. */
 bool resolveProxy(std::string &proxy, std::string &source)
 {
+    proxy.clear();
     const std::string cfg = proxySetting();
     if (!cfg.empty()) {
         source = "config";
@@ -1126,7 +1165,9 @@ bool resolveProxy(std::string &proxy, std::string &source)
         if (!v || !*v) continue;
         source = name;
         if (!proxyValueValid(v)) return false;
-        proxy = v;
+        /* Match the config branch: "direct" means no proxy, not a host named
+         * "direct" (libcurl would otherwise try to resolve and connect to it). */
+        if (std::strcmp(v, "direct") != 0) proxy = v;
         return true;
     }
     source = "none";
@@ -1430,25 +1471,90 @@ bool checkLatest(std::string &tag_out, const char **err)
 #ifdef MIVARA_LINUX_UPDATER
 /* ── Linux in-app updater helpers ───────────────────────────────────────── */
 
-/* Absolute path of an executable on PATH (empty when missing). */
-std::string findTool(const char *name)
+/* Fixed system directories only: never resolve privileged or verification
+ * tools from the user's PATH (~/.local/bin, ~/bin, or an empty/relative entry
+ * would let a same-UID process plant a fake pkexec/sha256sum/apt-get/tar).
+ * Every component of the resolved directory must be root-owned and closed to
+ * group/other writers; a root-owned symlink such as /bin -> /usr/bin is
+ * accepted only after its target passes the same check. */
+bool trustedDirPath(const std::string &dir)
 {
-    if (!name || !*name) return std::string();
-    if (name[0] == '/') return access(name, X_OK) == 0 ? std::string(name) : std::string();
-    const char *path = getenv("PATH");
-    if (!path || !*path) path = "/usr/local/bin:/usr/bin:/bin";
-    const std::string p(path);
-    size_t pos = 0;
-    while (pos <= p.size()) {
-        size_t e = p.find(':', pos);
-        if (e == std::string::npos) e = p.size();
-        std::string dir = p.substr(pos, e - pos);
-        if (dir.empty()) dir = ".";
-        const std::string cand = dir + "/" + name;
-        if (access(cand.c_str(), X_OK) == 0) return cand;
-        pos = e + 1;
+    struct stat lst;
+    if (lstat(dir.c_str(), &lst) != 0 || lst.st_uid != 0) return false;
+    if (!S_ISDIR(lst.st_mode) && !S_ISLNK(lst.st_mode)) return false;
+    char resolved[PATH_MAX];
+    if (!::realpath(dir.c_str(), resolved)) return false;
+    const std::string r(resolved);
+    if (r.empty() || r[0] != '/') return false;
+    std::string prefix;
+    size_t pos = 1;
+    for (;;) {
+        const size_t slash = r.find('/', pos);
+        const std::string part = r.substr(
+            pos, slash == std::string::npos ? std::string::npos : slash - pos);
+        if (!part.empty()) {
+            prefix += "/" + part;
+            struct stat st;
+            if (stat(prefix.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) ||
+                st.st_uid != 0 || (st.st_mode & 022) != 0)
+                return false;
+        }
+        if (slash == std::string::npos) break;
+        pos = slash + 1;
+    }
+    return true;
+}
+
+/* Root-owned regular executable, not writable by group/other. Tool candidates
+ * reject symlinks outright; the fixed /bin/sh allow-list tolerates the normal
+ * sh -> dash link only because the link itself and its resolved target live in
+ * validated root-owned directories. */
+bool trustedExecutable(const std::string &path, bool allowFinalLink)
+{
+    struct stat lst;
+    if (lstat(path.c_str(), &lst) != 0 || lst.st_uid != 0) return false;
+    struct stat st;
+    if (S_ISLNK(lst.st_mode)) {
+        if (!allowFinalLink) return false;
+        if (stat(path.c_str(), &st) != 0) return false;
+        char resolved[PATH_MAX];
+        if (!::realpath(path.c_str(), resolved)) return false;
+        const std::string r(resolved);
+        const size_t slash = r.find_last_of('/');
+        if (slash == std::string::npos ||
+            !trustedDirPath(slash == 0 ? std::string("/") : r.substr(0, slash)))
+            return false;
+    } else {
+        st = lst;
+    }
+    return S_ISREG(st.st_mode) && st.st_uid == 0 && (st.st_mode & 022) == 0 &&
+           access(path.c_str(), X_OK) == 0;
+}
+
+std::string trustedToolPath(const char *name)
+{
+    if (!name || !*name || std::strchr(name, '/')) return std::string();
+    static const char *const kDirs[] = { "/usr/bin", "/bin" };
+    for (const char *d : kDirs) {
+        if (!trustedDirPath(d)) continue;
+        const std::string p = std::string(d) + "/" + name;
+        if (trustedExecutable(p, false)) return p;
     }
     return std::string();
+}
+
+/* PATH value handed to the helper/root scripts: only validated system
+ * directories, so no tool they run can be resolved from a user-writable dir. */
+std::string trustedPathValue()
+{
+    static const char *const kDirs[] = { "/usr/bin", "/bin" };
+    std::string path;
+    for (const char *d : kDirs) {
+        if (!trustedDirPath(d)) continue;
+        if (!path.empty()) path += ':';
+        path += d;
+    }
+    return path;
 }
 
 /* In-process SHA-256 (auth.cpp); no sha256sum/PATH dependency. */
@@ -1680,6 +1786,85 @@ std::string shellQuote(const std::string &s)
     return out;
 }
 
+/* The privileged half of a Linux install. It is passed to `pkexec
+ * /bin/sh -c` inline (never read from a user-writable file), runs with a
+ * fixed root-only PATH, copies the package into a fresh root-owned 0700
+ * directory, re-hashes that exact root-owned copy and only then installs or
+ * extracts it. A same-UID process may still race the user-owned source path,
+ * but it cannot alter the immutable copy the root side hashes and uses. */
+std::string buildRootHelperScript(bool deb, const std::string &safePath)
+{
+    std::string s;
+    s.reserve(2048);
+    s += "set -eu\n";
+    s += "PATH=" + shellQuote(safePath) + "\n";
+    s += "export PATH\n";
+    s += "pkg=$1\n";
+    s += "expect=$2\n";
+    s += "sumtool=$3\n";
+    if (deb) {
+        s += "aptget=$4\n";
+    } else {
+        s += "tar=$4\n";
+        s += "prefix=$5\n";
+    }
+    s += "case \"$expect\" in\n";
+    s += "  ''|*[!0-9a-f]*) echo 'invalid expected checksum' >&2; exit 70 ;;\n";
+    s += "esac\n";
+    s += "if [ \"${#expect}\" -ne 64 ]; then\n";
+    s += "  echo 'invalid expected checksum' >&2\n";
+    s += "  exit 70\n";
+    s += "fi\n";
+    s += "if [ -L \"$pkg\" ] || [ ! -f \"$pkg\" ]; then\n";
+    s += "  echo 'package is not a regular file' >&2\n";
+    s += "  exit 70\n";
+    s += "fi\n";
+    /* Strict permissions only for the private temp copy; restore a normal
+     * umask before apt-get/tar/install.sh create installed system files. */
+    s += "umask 077\n";
+    s += "tmp=$(mktemp -d /tmp/mivara-update.XXXXXX 2>/dev/null || mktemp -d /run/mivara-update.XXXXXX 2>/dev/null || true)\n";
+    s += "case \"$tmp\" in\n";
+    s += "  /tmp/mivara-update.??????|/run/mivara-update.??????" ") ;;\n";
+    s += "  *) echo 'cannot create a private temporary directory' >&2; exit 70 ;;\n";
+    s += "esac\n";
+    s += "cleanup() { rm -rf \"$tmp\"; }\n";
+    s += "trap cleanup 0\n";
+    s += "trap 'exit 129' HUP\n";
+    s += "trap 'exit 130' INT\n";
+    s += "trap 'exit 143' TERM\n";
+    s += (deb ? "copy=\"$tmp/pkg.deb\"\n" : "copy=\"$tmp/pkg.tar.gz\"\n");
+    s += "cp \"$pkg\" \"$copy\" || { echo 'package copy failed' >&2; exit 70; }\n";
+    s += "chmod 600 \"$copy\" || { echo 'package chmod failed' >&2; exit 70; }\n";
+    s += "sumline=$(\"$sumtool\" \"$copy\" 2>/dev/null) || sumline=\"\"\n";
+    s += "got=\"${sumline%% *}\"\n";
+    s += "if [ \"$got\" != \"$expect\" ]; then\n";
+    s += "  echo 'checksum mismatch; refusing to install' >&2\n";
+    s += "  exit 71\n";
+    s += "fi\n";
+    s += "umask 022\n";
+    if (deb) {
+        s += "DEBIAN_FRONTEND=noninteractive \"$aptget\" install -y \"$copy\"\n";
+    } else {
+        s += "mkdir \"$tmp/x\" || exit 70\n";
+        s += "\"$tar\" -xzf \"$copy\" -C \"$tmp/x\" || { echo 'extract failed' >&2; exit 72; }\n";
+        s += "inst=\"\"\n";
+        s += "if [ -f \"$tmp/x/install.sh\" ] && [ ! -L \"$tmp/x/install.sh\" ]; then\n";
+        s += "  inst=\"$tmp/x/install.sh\"\n";
+        s += "else\n";
+        s += "  for f in \"$tmp/x\"/*/install.sh; do\n";
+        s += "    if [ -f \"$f\" ] && [ ! -L \"$f\" ]; then inst=\"$f\"; break; fi\n";
+        s += "  done\n";
+        s += "fi\n";
+        s += "if [ -z \"$inst\" ]; then\n";
+        s += "  echo 'install.sh not found in archive' >&2\n";
+        s += "  exit 73\n";
+        s += "fi\n";
+        s += "/bin/sh \"$inst\" --prefix \"$prefix\"\n";
+    }
+    s += "exit 0\n";
+    return s;
+}
+
 /* Generates the detached installer. Kept as a pure string builder so the
  * diagnostic CLI can print it and `sh -n` it without installing anything. */
 std::string buildLinuxHelperScript(const std::string &pkg, bool deb,
@@ -1690,13 +1875,17 @@ std::string buildLinuxHelperScript(const std::string &pkg, bool deb,
                                    const std::string &sumtool,
                                    const std::string &pkexec,
                                    const std::string &aptget,
-                                   const std::string &tar)
+                                   const std::string &tar,
+                                   const std::string &safePath = "/usr/bin:/bin")
 {
+    const std::string rootscript = buildRootHelperScript(deb, safePath);
     std::string script;
-    script.reserve(4096);
+    script.reserve(8192);
     script += "#!/bin/sh\n";
     script += "# Mivara update helper (generated; safe to delete).\n";
     script += "set -u\n";
+    script += "PATH=" + shellQuote(safePath) + "\n";
+    script += "export PATH\n";
     script += "status=1\n";
     script += "pid=\"$1\"\n";
     script += "i=0\n";
@@ -1707,54 +1896,76 @@ std::string buildLinuxHelperScript(const std::string &pkg, bool deb,
     script += "pkg=" + shellQuote(pkg) + "\n";
     script += "log=" + shellQuote(log) + "\n";
     script += "relaunch=" + shellQuote(relaunch) + "\n";
-    script += ": >\"$log\" 2>/dev/null || true\n";
-    /* Re-verify right before the privileged step: the app already checked the
-     * package, but the helper starts after it exits, so a last check narrows
-     * the window in which the file could be swapped. */
     script += "expect=" + shellQuote(sha) + "\n";
-    script += "sumline=\"$(" + shellQuote(sumtool) + " \"$pkg\" 2>/dev/null)\"\n";
-    script += "got=\"${sumline%% *}\"\n";
-    script += "if [ \"$got\" != \"$expect\" ]; then\n";
-    script += "  echo 'checksum mismatch; refusing to install' >>\"$log\"\n";
-    script += "  exit 1\n";
-    script += "fi\n";
+    script += "sumtool=" + shellQuote(sumtool) + "\n";
+    script += "pkexec=" + shellQuote(pkexec) + "\n";
+    script += "rootscript=" + shellQuote(rootscript) + "\n";
+    script += ": >\"$log\" 2>/dev/null || true\n";
     if (deb) {
         script += "aptget=" + shellQuote(aptget) + "\n";
-        script += "pkexec=" + shellQuote(pkexec) + "\n";
         script += "if [ \"$(id -u)\" -eq 0 ]; then\n";
-        script += "  DEBIAN_FRONTEND=noninteractive \"$aptget\" install -y \"$pkg\" >>\"$log\" 2>&1\n";
+        script += "  /bin/sh -c \"$rootscript\" mivara-update \"$pkg\" \"$expect\" \"$sumtool\" \"$aptget\" >>\"$log\" 2>&1\n";
+        script += "  status=$?\n";
+        script += "elif [ -n \"$pkexec\" ]; then\n";
+        script += "  \"$pkexec\" /bin/sh -c \"$rootscript\" mivara-update \"$pkg\" \"$expect\" \"$sumtool\" \"$aptget\" >>\"$log\" 2>&1\n";
         script += "  status=$?\n";
         script += "else\n";
-        script += "  \"$pkexec\" /usr/bin/env DEBIAN_FRONTEND=noninteractive \"$aptget\" install -y \"$pkg\" >>\"$log\" 2>&1\n";
-        script += "  status=$?\n";
+        script += "  echo 'pkexec not found' >>\"$log\"\n";
         script += "fi\n";
     } else {
         script += "tar=" + shellQuote(tar) + "\n";
         script += "prefix=" + shellQuote(prefix) + "\n";
-        script += "pkexec=" + shellQuote(pkexec) + "\n";
-        script += "tmp=\"$(mktemp -d 2>/dev/null)\" || tmp=\"\"\n";
-        script += "if [ -n \"$tmp\" ]; then\n";
-        script += "  if \"$tar\" -xzf \"$pkg\" -C \"$tmp\" >>\"$log\" 2>&1; then\n";
-        script += "    set -- \"$tmp\"/*/install.sh\n";
-        script += "    if [ -f \"$1\" ]; then\n";
-        script += "      dir=\"${1%/install.sh}\"\n";
-        script += "      if [ \"$(id -u)\" -eq 0 ]; then\n";
-        script += "        /bin/sh \"$dir/install.sh\" --prefix \"$prefix\" >>\"$log\" 2>&1\n";
-        script += "        status=$?\n";
-        script += "      elif [ -w \"$prefix\" ] || [ -w \"$(dirname \"$prefix\")\" ]; then\n";
-        script += "        /bin/sh \"$dir/install.sh\" --prefix \"$prefix\" >>\"$log\" 2>&1\n";
-        script += "        status=$?\n";
-        script += "      elif [ -n \"$pkexec\" ]; then\n";
-        script += "        \"$pkexec\" /bin/sh \"$dir/install.sh\" --prefix \"$prefix\" >>\"$log\" 2>&1\n";
+        script += "need_root=0\n";
+        script += "if [ \"$(id -u)\" -eq 0 ]; then need_root=1\n";
+        script += "elif [ ! -w \"$prefix\" ] && [ ! -w \"$(dirname \"$prefix\")\" ]; then need_root=1\n";
+        script += "fi\n";
+        script += "if [ \"$need_root\" -eq 1 ]; then\n";
+        script += "  if [ \"$(id -u)\" -eq 0 ]; then\n";
+        script += "    /bin/sh -c \"$rootscript\" mivara-update \"$pkg\" \"$expect\" \"$sumtool\" \"$tar\" \"$prefix\" >>\"$log\" 2>&1\n";
+        script += "    status=$?\n";
+        script += "  elif [ -n \"$pkexec\" ]; then\n";
+        script += "    \"$pkexec\" /bin/sh -c \"$rootscript\" mivara-update \"$pkg\" \"$expect\" \"$sumtool\" \"$tar\" \"$prefix\" >>\"$log\" 2>&1\n";
+        script += "    status=$?\n";
+        script += "  else\n";
+        script += "    echo 'pkexec not found' >>\"$log\"\n";
+        script += "  fi\n";
+        script += "else\n";
+        script += "  tmp=$(mktemp -d /tmp/mivara-update.XXXXXX 2>/dev/null || true)\n";
+        script += "  case \"$tmp\" in /tmp/mivara-update.??????" ") ;; *) tmp=\"\" ;; esac\n";
+        script += "  if [ -z \"$tmp\" ]; then\n";
+        script += "    echo 'cannot create a private temporary directory' >>\"$log\"\n";
+        script += "  else\n";
+        script += "    copy=\"$tmp/pkg.tar.gz\"\n";
+        script += "    sumline=\"\"\n";
+        script += "    copy_ok=0\n";
+        script += "    if cp \"$pkg\" \"$copy\" 2>>\"$log\"; then copy_ok=1; fi\n";
+        script += "    if [ \"$copy_ok\" -eq 1 ]; then\n";
+        script += "      chmod 600 \"$copy\" 2>/dev/null || true\n";
+        script += "      sumline=$(\"$sumtool\" \"$copy\" 2>/dev/null) || sumline=\"\"\n";
+        script += "    fi\n";
+        script += "    got=\"${sumline%% *}\"\n";
+        script += "    if [ \"$copy_ok\" -ne 1 ]; then\n";
+        script += "      echo 'package copy failed' >>\"$log\"\n";
+        script += "    elif [ \"$got\" != \"$expect\" ]; then\n";
+        script += "      echo 'checksum mismatch; refusing to install' >>\"$log\"\n";
+        script += "    elif mkdir \"$tmp/x\" 2>/dev/null && \"$tar\" -xzf \"$copy\" -C \"$tmp/x\" >>\"$log\" 2>&1; then\n";
+        script += "      inst=\"\"\n";
+        script += "      if [ -f \"$tmp/x/install.sh\" ] && [ ! -L \"$tmp/x/install.sh\" ]; then\n";
+        script += "        inst=\"$tmp/x/install.sh\"\n";
+        script += "      else\n";
+        script += "        for f in \"$tmp/x\"/*/install.sh; do\n";
+        script += "          if [ -f \"$f\" ] && [ ! -L \"$f\" ]; then inst=\"$f\"; break; fi\n";
+        script += "        done\n";
+        script += "      fi\n";
+        script += "      if [ -n \"$inst\" ]; then\n";
+        script += "        /bin/sh \"$inst\" --prefix \"$prefix\" >>\"$log\" 2>&1\n";
         script += "        status=$?\n";
         script += "      else\n";
-        script += "        echo 'pkexec not found' >>\"$log\"\n";
+        script += "        echo 'install.sh not found in archive' >>\"$log\"\n";
         script += "      fi\n";
-        script += "    else\n";
-        script += "      echo 'install.sh not found in archive' >>\"$log\"\n";
         script += "    fi\n";
+        script += "    rm -rf \"$tmp\"\n";
         script += "  fi\n";
-        script += "  rm -rf \"$tmp\"\n";
         script += "fi\n";
     }
     script += "if [ \"$status\" -eq 0 ] && [ -x \"$relaunch\" ]; then\n";
@@ -1774,82 +1985,104 @@ bool launchLinuxInstaller()
         ui.sha256.empty())
         return false;
 
+    /* A hand-over failure must publish a Failed/download result: the UI then
+     * offers 重试 (re-download) instead of keeping an install button that may
+     * point at a deleted package or a permanently missing pkexec/apt-get/tar. */
+    auto fail = [&](const char *reason) {
+        finishState(UpdateState::Failed, reason, true, ui.remote_tag);
+        return false;
+    };
+
     std::string dir;
     const char *err = nullptr;
-    if (!ensureLinuxUpdatesDir(dir, &err)) { setDetail("file_io"); return false; }
+    if (!ensureLinuxUpdatesDir(dir, &err)) return fail("file_io");
 
     /* The path must be a direct child of our private directory. */
     const std::string base = dir + "/";
     if (ui.install_path.compare(0, base.size(), base) != 0 ||
         ui.install_path.find('/', base.size()) != std::string::npos) {
-        setDetail("file_io");
-        return false;
+        return fail("file_io");
     }
     struct stat st;
     if (lstat(ui.install_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
         S_ISLNK(st.st_mode) || st.st_uid != geteuid()) {
-        setDetail("file_io");
-        return false;
+        return fail("file_io");
     }
     std::string hex;
     if (!sha256FilePosix(ui.install_path, hex) || lower(hex) != lower(ui.sha256)) {
         unlink(ui.install_path.c_str());
-        setDetail("hash_mismatch");
-        return false;
+        return fail("hash_mismatch");
     }
-    const std::string sumtool = findTool("sha256sum");
-    if (sumtool.empty()) { setDetail("file_io"); return false; }
+
+    /* Resolve every privileged or verification tool only from fixed,
+     * root-owned system directories (never from the user's PATH): a planted
+     * pkexec/sha256sum/apt-get/tar in ~/.local/bin or the current directory
+     * must never run after a normal-looking polkit prompt. */
+    const std::string sumtool = trustedToolPath("sha256sum");
+    const std::string safePath = trustedPathValue();
+    if (sumtool.empty() || safePath.empty() || !trustedDirPath("/bin") ||
+        !trustedExecutable("/bin/sh", true))
+        return fail("file_io");
 
     LinuxInstallTarget t;
-    if (!linuxInstallTargetFor(t)) { setDetail("file_io"); return false; }
+    if (!linuxInstallTargetFor(t)) return fail("file_io");
 
     const bool asRoot = (geteuid() == 0);
-    const std::string pkexec = findTool("pkexec");
-    const std::string aptget = t.deb ? findTool("apt-get") : std::string();
-    const std::string tar = t.deb ? std::string() : findTool("tar");
-    if (t.deb && aptget.empty()) { setDetail("no_apt"); return false; }
-    if (!t.deb && tar.empty()) { setDetail("no_tar"); return false; }
+    const std::string pkexec = trustedToolPath("pkexec");
+    const std::string aptget = t.deb ? trustedToolPath("apt-get") : std::string();
+    const std::string tar = t.deb ? std::string() : trustedToolPath("tar");
+    if (t.deb && aptget.empty()) return fail("no_apt");
+    if (!t.deb && tar.empty()) return fail("no_tar");
     const bool needRoot = t.deb || !prefixWritable(t.prefix);
-    if (!asRoot && needRoot && pkexec.empty()) { setDetail("no_pkexec"); return false; }
+    if (!asRoot && needRoot && pkexec.empty()) return fail("no_pkexec");
 
-    const std::string helper = dir + "/install-update.sh";
     const std::string log = dir + "/install.log";
-    unlink(helper.c_str());
-    const int fd = open(helper.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0700);
-    if (fd < 0) { setDetail("file_io"); return false; }
-
     const std::string script = buildLinuxHelperScript(
         ui.install_path, t.deb, t.prefix, t.relaunch, log, lower(ui.sha256),
-        sumtool, pkexec, aptget, tar);
+        sumtool, pkexec, aptget, tar, safePath);
 
-    const ssize_t wn = write(fd, script.data(), script.size());
-    const int closed = close(fd);
-    if (wn != (ssize_t)script.size() || closed != 0) {
-        unlink(helper.c_str());
-        setDetail("file_io");
-        return false;
+    /* Pass the helper inline through `sh -c` instead of staging an
+     * install-update.sh in the user-writable cache directory: a same-UID
+     * process could replace that file before the child reopened it, and the
+     * script contains the expected hash and the root helper. The script is
+     * ~10 KiB, far below Linux's 128 KiB per-argument MAX_ARG_STRLEN. */
+
+    /* Prepare the helper's environment (fixed PATH) before fork() so the
+     * child only has to execve(); never mutate the environment in a
+     * multi-threaded child between fork and exec. */
+    std::vector<std::string> envStore;
+    for (char **e = environ; e && *e; ++e) {
+        if (std::strncmp(*e, "PATH=", 5) == 0) continue;
+        envStore.emplace_back(*e);
     }
+    envStore.emplace_back("PATH=" + safePath);
+    std::vector<char *> envp;
+    envp.reserve(envStore.size() + 1);
+    for (std::string &e : envStore) envp.push_back(&e[0]);
+    envp.push_back(nullptr);
 
     /* A CLOEXEC pipe reports EOF once exec succeeds and a byte when it does
      * not, so a missing /bin/sh is reported instead of silently ignored. */
     int fds[2];
-    if (pipe(fds) != 0) { unlink(helper.c_str()); setDetail("launch_failed"); return false; }
+    if (pipe(fds) != 0) return fail("launch_failed");
     (void)fcntl(fds[1], F_SETFD, FD_CLOEXEC);
     char pidbuf[32];
     std::snprintf(pidbuf, sizeof(pidbuf), "%ld", (long)getpid());
+    /* sh -c takes $0 then $1: the helper's pid="$1" sees pidbuf. Built before
+     * fork so the child performs only async-signal-safe calls. */
+    const char *argv[] = { "/bin/sh", "-c", script.c_str(), "mivara-helper",
+                           pidbuf, nullptr };
     const pid_t pid = fork();
     if (pid < 0) {
         close(fds[0]);
         close(fds[1]);
-        unlink(helper.c_str());
-        setDetail("launch_failed");
-        return false;
+        return fail("launch_failed");
     }
     if (pid == 0) {
         close(fds[0]);
         (void)setsid();
-        const char *argv[] = { "/bin/sh", helper.c_str(), pidbuf, nullptr };
-        execv("/bin/sh", const_cast<char *const *>(argv));
+        execve("/bin/sh", const_cast<char *const *>(argv),
+               const_cast<char *const *>(envp.data()));
         const char c = 1;
         const ssize_t ignored = write(fds[1], &c, 1);
         (void)ignored;
@@ -1860,11 +2093,7 @@ bool launchLinuxInstaller()
     ssize_t rn = 0;
     do { rn = read(fds[0], &c, 1); } while (rn < 0 && errno == EINTR);
     close(fds[0]);
-    if (rn == 1) {
-        unlink(helper.c_str());
-        setDetail("launch_failed");
-        return false;
-    }
+    if (rn == 1) return fail("launch_failed");
     setDetail("");
     return true;
 }
@@ -2062,15 +2291,18 @@ bool checkManifestSources(ManifestCheck &best, std::string &err)
     if (n > 0) {
         const std::string hit_logs =
             hits[0].log + (n == 2 ? hits[1].log : std::string());
-        best = std::move(hits[0]);
+        /* Compare before moving: moving hits[0] first empties its manifest, so
+         * every later version comparison sees an unparseable version and the
+         * conflict check reads an empty map. Pick an index, then move once. */
+        int pick = 0;
         if (n == 2) {
             const UpdateManifest &a = hits[0].manifest;
             const UpdateManifest &b = hits[1].manifest;
-            if (updateVersionGreater(b.version, a.version))
-                best = std::move(hits[1]);
-            else if (updateVersionGreater(a.version, b.version))
-                best = std::move(hits[0]);
-            else {
+            if (updateVersionGreater(b.version, a.version)) {
+                pick = 1;
+            } else if (updateVersionGreater(a.version, b.version)) {
+                pick = 0;
+            } else {
                 const std::string pk = manifestPlatformKey();
                 UpdateManifestAsset aa, bb;
                 const bool ha = !pk.empty() && updateManifestAsset(a, pk, aa);
@@ -2081,9 +2313,10 @@ bool checkManifestSources(ManifestCheck &best, std::string &err)
                     return false;
                 }
                 /* Same version: prefer the copy that names this platform. */
-                best = (!ha && hb) ? std::move(hits[1]) : std::move(hits[0]);
+                pick = (!ha && hb) ? 1 : 0;
             }
         }
+        best = std::move(hits[pick]);
         /* Collect both source logs for diagnostics. */
         best.log = log + hit_logs;
         err.clear();
@@ -2147,15 +2380,56 @@ void finishManifestUpToDate(const ManifestCheck &r)
 bool writeCacheFileW(const std::wstring &path, const std::string &data)
 {
     const std::wstring tmp = path + L".tmp";
-    HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    /* Refuse a pre-planted reparse point/directory at the temp path; only a
+     * leftover regular temp file from a crashed write may be removed. */
+    const DWORD existing = GetFileAttributesW(tmp.c_str());
+    if (existing != INVALID_FILE_ATTRIBUTES) {
+        if ((existing & (FILE_ATTRIBUTE_REPARSE_POINT |
+                         FILE_ATTRIBUTE_DIRECTORY)) != 0 ||
+            !DeleteFileW(tmp.c_str()))
+            return false;
+    }
+    /* CREATE_NEW + OPEN_REPARSE_POINT: the write cannot follow a symlink that
+     * appears after the attribute check. Read/write sharing admits
+     * lockDownPath's security-descriptor open on the same file. */
+    HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                           nullptr);
     if (f == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION info = {};
+    if (!GetFileInformationByHandle(f, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT |
+                                  FILE_ATTRIBUTE_DIRECTORY)) != 0 ||
+        !lockDownPath(tmp)) {
+        CloseHandle(f);
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
     DWORD wrote = 0;
     const bool ok = WriteFile(f, data.data(), (DWORD)data.size(), &wrote,
                               nullptr) && wrote == (DWORD)data.size();
     FlushFileBuffers(f);
     CloseHandle(f);
-    if (!ok) { DeleteFileW(tmp.c_str()); return false; }
+    if (!ok || !lockDownPath(tmp)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    /* Replace the final name only with a regular file; a pre-planted link is
+     * unlinked as a link (DeleteFileW never follows it) before the rename. */
+    const DWORD cur = GetFileAttributesW(path.c_str());
+    if (cur != INVALID_FILE_ATTRIBUTES) {
+        if ((cur & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            DeleteFileW(tmp.c_str());
+            return false;
+        }
+        if ((cur & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
+            !DeleteFileW(path.c_str())) {
+            DeleteFileW(tmp.c_str());
+            return false;
+        }
+    }
     if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         DeleteFileW(tmp.c_str());
         return false;
@@ -2450,11 +2724,14 @@ void workerDownload(std::string tag)
         std::string dl_log;
         for (const std::string &url : ui.asset_urls) {
             if (s_abort) {
-                finishState(UpdateState::Failed, "aborted", true, tag);
+                DeleteFileW(fileW.c_str());
+                t_httpLog = dl_log;
+                finishState(UpdateState::Available, "cancelled", true, tag);
                 return;
             }
             std::string host, path;
-            if (!splitHttpsUrl(url, host, path)) {
+            INTERNET_PORT port = INTERNET_DEFAULT_HTTPS_PORT;
+            if (!splitHttpsUrl(url, host, path, port)) {
                 lastErr = "bad_response";
                 dl_log += "url=" + logUrl(url) + " err=bad_url; ";
                 continue;
@@ -2463,7 +2740,7 @@ void workerDownload(std::string tag)
             long long got = 0;
             const char *e = nullptr;
             const bool dl = fetchAssetToFileFrom(u82w(host), updateHostAllowed,
-                                                 path, fileW, sha, got, &e);
+                                                 path, fileW, sha, got, &e, port);
             dl_log += "url=" + logUrl(url) + " err=" +
                       (dl ? "ok" : (e ? e : "?")) + "; ";
             if (dl && got == ui.asset_size &&
@@ -2485,8 +2762,11 @@ void workerDownload(std::string tag)
         }
         DeleteFileW(fileW.c_str());
         t_httpLog = dl_log;
-        finishState(UpdateState::Failed,
-                    !mismatchErr.empty() ? mismatchErr : lastErr, true, tag);
+        if (s_abort || lastErr == "aborted")
+            finishState(UpdateState::Available, "cancelled", true, tag);
+        else
+            finishState(UpdateState::Failed,
+                        !mismatchErr.empty() ? mismatchErr : lastErr, true, tag);
         return;
     }
 

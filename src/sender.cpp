@@ -44,12 +44,14 @@
 #include <mutex>
 #include <condition_variable>
 #include <thread>
+#include <deque>
 #include <vector>
 #include <atomic>
 #include <iomanip>
 #include <fstream>
 #include <cstdint>
 #include <algorithm>
+#include <sstream>
 #include "auth.h"
 #include "clipboard.h"
 #include "discover.h"
@@ -58,6 +60,7 @@
 #include "ports.h"
 #include "vdd.h"
 #include "proto.h"
+#include "statout.h"
 #include "codec.h"
 #include "version.h"
 #ifdef _WIN32
@@ -85,6 +88,7 @@
 #  include <unistd.h>
 #  include <fcntl.h>
 #  include <errno.h>
+#  include <poll.h>
 #  include <CoreGraphics/CoreGraphics.h>
 #else  /* Linux */
 #  include <sys/socket.h>
@@ -94,6 +98,7 @@
 #  include <unistd.h>
 #  include <fcntl.h>
 #  include <errno.h>
+#  include <poll.h>
 #  include <X11/Xlib.h>
 #  include <X11/Xutil.h>
 #endif
@@ -114,6 +119,12 @@
  * roam / channel scan / congestion burst; a real disconnect still surfaces
  * via a hard socket error (or the receiver closing). */
 #define SEND_STALL_LIMIT_MS 12000
+/* Socket waits (connect select / recv slices / stdin reader) poll in short
+ * slices so STOP and SIGINT are noticed promptly on every platform. */
+#define SOCKET_POLL_SLICE_MS 200
+/* The stdin reader only sleeps; a shorter slice keeps interactive input and
+ * shutdown joins responsive without busy-waiting. */
+#define STDIN_POLL_SLICE_MS   50
 #define STATS_INTERVAL_SEC    5
 #define MAX_FRAME_SKIP        3
 #define MAX_FRAME_BYTES       (7680u * 4320u * 3u)
@@ -164,9 +175,11 @@ static std::string g_enc_impl   = "none"; /* Encoder::implName() once open */
 static bool       g_enc_hw      = false;
 
 /* Runtime reconfigure: GUI writes SETP|k=v|… lines to our stdin (default
- * hidden spawn mode). Last-wins pending line, applied at the loop top. */
-static std::mutex        g_setp_mtx;
-static std::string       g_pending_setp;
+ * hidden spawn mode). Pending lines are queued and applied in order at the
+ * loop top, so back-to-back incremental patches sent while the session is
+ * busy cannot overwrite one another. */
+static std::mutex              g_setp_mtx;
+static std::deque<std::string> g_pending_setp;
 
 static std::atomic<bool> g_running{true};
 /* 剪切板同步 switch. Seeded from --clipboard and updated live by a
@@ -187,6 +200,11 @@ static std::atomic<bool>       g_auth_awaiting{false};
 
 /* Session token issued by the receiver; 8083 requires it. */
 static uint8_t g_session_token[HS_TOKEN_BYTES] = {};
+
+/* Hex of the receiver's persistent random device id (empty when it sent none
+ * or an older peer without one). The GUI puts it in its STAT|event=start line
+ * so connection history groups the same receiver across IP changes. */
+static std::string g_peer_dev_id;
 
 /* This machine's display name, sent in HsRequestExtV3. */
 static std::string g_device_name;
@@ -297,6 +315,36 @@ class NetworkSocket
 #endif
     bool _quiet = false;    /* one-shot probes: no error chatter */
     bool _nonblock = false; /* streaming: exact send counts, safe to retry */
+    /* Overall receive timeout (ms); <= 0 means wait indefinitely. The socket
+     * itself uses short SO_RCVTIMEO slices so a stop request is noticed. */
+    int _recv_timeout_ms = 5000;
+
+    void applyRecvTimeout() {
+        if (!valid()) return;
+        int slice = (_recv_timeout_ms > 0 && _recv_timeout_ms < SOCKET_POLL_SLICE_MS)
+                        ? _recv_timeout_ms
+                        : SOCKET_POLL_SLICE_MS;
+        if (slice < 1) slice = 1;
+#ifdef _WIN32
+        DWORD t = (DWORD)slice;
+        setsockopt(_s, SOL_SOCKET, SO_RCVTIMEO, (char *)&t, sizeof(t));
+#else
+        struct timeval tv = { slice / 1000, (slice % 1000) * 1000 };
+        setsockopt(_s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
+    }
+
+    std::chrono::steady_clock::time_point recvDeadline() const {
+        return _recv_timeout_ms > 0
+                   ? std::chrono::steady_clock::now() +
+                         std::chrono::milliseconds(_recv_timeout_ms)
+                   : std::chrono::steady_clock::time_point::max();
+    }
+
+    static bool recvExpired(std::chrono::steady_clock::time_point deadline) {
+        return deadline != std::chrono::steady_clock::time_point::max() &&
+               std::chrono::steady_clock::now() >= deadline;
+    }
 
 public:
     ~NetworkSocket() { close(); }
@@ -346,7 +394,8 @@ public:
         addr.sin_port = htons((uint16_t)port);
         if (inet_pton(AF_INET, ip.c_str(), &addr.sin_addr) != 1) {
             if (!quiet)
-                std::cerr << COL_RED << "Invalid IP: " << ip << COL_RESET << "\n";
+                mivaraStatErrWrite(std::string(COL_RED) + "Invalid IP: " + ip +
+                                   COL_RESET);
             close();
             return false;
         }
@@ -372,18 +421,47 @@ public:
 #endif
         }
         if (pending) {
-            fd_set wr, ex;
-            FD_ZERO(&wr);
-            FD_ZERO(&ex);
-            FD_SET(_s, &wr);
-            FD_SET(_s, &ex);
-            timeval tv = {timeout_ms / 1000, (timeout_ms % 1000) * 1000};
-            if (select((int)_s + 1, nullptr, &wr, &ex, &tv) > 0 &&
-                FD_ISSET(_s, &wr)) {
-                int err = 0;
-                socklen_t len = sizeof(err);
-                ok = getsockopt(_s, SOL_SOCKET, SO_ERROR, (char *)&err, &len) == 0 &&
-                     err == 0;
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(timeout_ms);
+            bool resolved = false;
+            while (!resolved) {
+                if (!g_running) break;
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) break;
+                const long long left_ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        deadline - now).count();
+                if (left_ms <= 0) break;
+                const int slice_ms = left_ms > SOCKET_POLL_SLICE_MS
+                                         ? SOCKET_POLL_SLICE_MS
+                                         : (int)left_ms;
+                fd_set wr, ex;
+                FD_ZERO(&wr);
+                FD_ZERO(&ex);
+                FD_SET(_s, &wr);
+                FD_SET(_s, &ex);
+                timeval tv = {slice_ms / 1000, (slice_ms % 1000) * 1000};
+                const int sel = select((int)_s + 1, nullptr, &wr, &ex, &tv);
+                if (sel < 0) {
+#ifdef _WIN32
+                    const int e = WSAGetLastError();
+                    if (e == WSAEINTR) continue;
+#else
+                    if (errno == EINTR) continue;
+#endif
+                    break;
+                }
+                if (sel == 0) continue;   /* short slice: re-check g_running */
+                if (FD_ISSET(_s, &wr)) {
+                    int err = 0;
+                    socklen_t len = sizeof(err);
+                    ok = getsockopt(_s, SOL_SOCKET, SO_ERROR,
+                                    (char *)&err, &len) == 0 && err == 0;
+                    resolved = true;
+                } else if (FD_ISSET(_s, &ex)) {
+                    ok = false;
+                    resolved = true;
+                }
             }
         }
 #ifdef _WIN32
@@ -393,8 +471,9 @@ public:
 #endif
         if (!ok) {
             if (!quiet)
-                std::cerr << COL_RED << "Timeout or connection error: " << ip << ":"
-                          << port << COL_RESET << "\n";
+                mivaraStatErrWrite(std::string(COL_RED) +
+                                   "Timeout or connection error: " + ip + ":" +
+                                   std::to_string(port) + COL_RESET);
             close();
             return false;
         }
@@ -404,37 +483,31 @@ public:
         setsockopt(_s, SOL_SOCKET,  SO_SNDBUF,   (char *)&sb, sizeof(sb));
 
         /* Handshake I/O timeouts: a half-dead peer must not block send/recv
-         * forever. The streaming path switches to non-blocking after the
-         * handshake and enforces its own no-progress budget (sendAll), so
-         * these values only bound the pre-stream exchange. Windows takes
-         * DWORD milliseconds. */
+         * forever. Sends use a 2 s socket timeout; receives are polled in
+         * short slices by recvAll/recvAllEx (5 s handshake default) so a stop
+         * request wakes them promptly. The streaming path switches to
+         * non-blocking after the handshake and enforces its own no-progress
+         * budget (sendAll), so these only bound the pre-stream exchange. */
 #ifdef _WIN32
         DWORD tmo = 2000;
         setsockopt(_s, SOL_SOCKET, SO_SNDTIMEO, (char *)&tmo, sizeof(tmo));
-        tmo = 5000;
-        setsockopt(_s, SOL_SOCKET, SO_RCVTIMEO, (char *)&tmo, sizeof(tmo));
 #else
         struct timeval tmo = { 2, 0 };
         setsockopt(_s, SOL_SOCKET, SO_SNDTIMEO, (char *)&tmo, sizeof(tmo));
-        tmo.tv_sec = 5;
-        setsockopt(_s, SOL_SOCKET, SO_RCVTIMEO, (char *)&tmo, sizeof(tmo));
 #endif
+        _recv_timeout_ms = 5000;
+        applyRecvTimeout();
         if (!quiet)
-            std::cout << COL_GREEN << "Connected to "
-                      << ip << ":" << port << COL_RESET << "\n";
+            mivaraStatWrite(std::string(COL_GREEN) + "Connected to " + ip +
+                            ":" + std::to_string(port) + COL_RESET);
         return true;
     }
 
-    /* Shorten the recv timeout for one-shot requests (display probe). */
+    /* Change the overall recv timeout for requests/handshakes (milliseconds).
+     * The socket option stays at short slices; recvAll/recvAllEx enforce ms. */
     void setRecvTimeout(int ms) {
-        if (!valid()) return;
-#ifdef _WIN32
-        DWORD t = (DWORD)ms;
-        setsockopt(_s, SOL_SOCKET, SO_RCVTIMEO, (char *)&t, sizeof(t));
-#else
-        struct timeval tv = { ms / 1000, (ms % 1000) * 1000 };
-        setsockopt(_s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-#endif
+        _recv_timeout_ms = ms < 0 ? 0 : ms;
+        applyRecvTimeout();
     }
 
     bool sendAll(const void *data, size_t size) {
@@ -462,20 +535,21 @@ public:
             if (!_nonblock || !blocked) {
                 if (!_quiet)
 #ifdef _WIN32
-                    std::cerr << COL_RED << "Send error: " << err
-                              << COL_RESET << "\n";
+                    mivaraStatErrWrite(std::string(COL_RED) + "Send error: " +
+                                       std::to_string(err) + COL_RESET);
 #else
-                    std::cerr << COL_RED << "Send error: " << strerror(err)
-                              << COL_RESET << "\n";
+                    mivaraStatErrWrite(std::string(COL_RED) + "Send error: " +
+                                       strerror(err) + COL_RESET);
 #endif
                 return false;
             }
             if (std::chrono::steady_clock::now() - last_progress >=
                 std::chrono::milliseconds(SEND_STALL_LIMIT_MS)) {
                 if (!_quiet)
-                    std::cerr << COL_RED << "Send stalled for "
-                              << SEND_STALL_LIMIT_MS / 1000 << " s"
-                              << COL_RESET << "\n";
+                    mivaraStatErrWrite(
+                        std::string(COL_RED) + "Send stalled for " +
+                        std::to_string(SEND_STALL_LIMIT_MS / 1000) + " s" +
+                        COL_RESET);
                 return false;
             }
             /* Wait for writability in short slices, so a stop request is
@@ -491,8 +565,8 @@ public:
 #endif
             if (sel < 0) {
                 if (!_quiet)
-                    std::cerr << COL_RED << "Send wait failed" << COL_RESET
-                              << "\n";
+                    mivaraStatErrWrite(std::string(COL_RED) +
+                                       "Send wait failed" + COL_RESET);
                 return false;
             }
         }
@@ -503,9 +577,27 @@ public:
         char *p = (char *)data;
         size_t got = 0;
         while (got < size) {
-            int n = (int)recv(_s, p + got, (int)(size - got), 0);
-            if (n <= 0) return false;
-            got += (size_t)n;
+            if (!g_running) return false;
+            const auto deadline = recvDeadline();
+            for (;;) {
+                int n = (int)recv(_s, p + got, (int)(size - got), 0);
+                if (n > 0) { got += (size_t)n; break; }
+                if (n == 0) return false;
+#ifdef _WIN32
+                const int err = WSAGetLastError();
+                if (err == WSAETIMEDOUT || err == WSAEWOULDBLOCK) {
+                    if (recvExpired(deadline) || !g_running) return false;
+                    continue;
+                }
+#else
+                const int err = errno;
+                if (err == EINTR || err == EAGAIN || err == EWOULDBLOCK) {
+                    if (!g_running || recvExpired(deadline)) return false;
+                    continue;
+                }
+#endif
+                return false;
+            }
         }
         return true;
     }
@@ -514,24 +606,41 @@ public:
      * Returns 1 on a full read, 0 when the peer sent nothing before the
      * timeout expired, -1 when the connection closed or failed (including a
      * timeout in the middle of the chunk). Used for the first handshake frame
-     * so "no response" and "connection dropped" stay distinguishable. */
+     * so "no response" and "connection dropped" stay distinguishable.
+     * Timeouts are enforced over short recv slices so a stop request aborts
+     * the wait immediately. */
     int recvAllEx(void *data, size_t size) {
         char *p = (char *)data;
         size_t got = 0;
         while (got < size) {
-            int n = (int)recv(_s, p + got, (int)(size - got), 0);
-            if (n > 0) { got += (size_t)n; continue; }
-            if (n == 0) return -1;
+            if (!g_running) return -1;
+            const auto deadline = recvDeadline();
+            for (;;) {
+                int n = (int)recv(_s, p + got, (int)(size - got), 0);
+                if (n > 0) { got += (size_t)n; break; }
+                if (n == 0) return -1;
 #ifdef _WIN32
-            const int err = WSAGetLastError();
-            if (err == WSAETIMEDOUT || err == WSAEWOULDBLOCK)
-                return got == 0 ? 0 : -1;
+                const int err = WSAGetLastError();
+                if (err == WSAETIMEDOUT || err == WSAEWOULDBLOCK) {
+                    if (recvExpired(deadline)) return got == 0 ? 0 : -1;
+                    if (!g_running) return -1;
+                    continue;
+                }
 #else
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK)
-                return got == 0 ? 0 : -1;
+                const int err = errno;
+                if (err == EINTR) {
+                    if (!g_running) return -1;
+                    if (recvExpired(deadline)) return got == 0 ? 0 : -1;
+                    continue;
+                }
+                if (err == EAGAIN || err == EWOULDBLOCK) {
+                    if (recvExpired(deadline)) return got == 0 ? 0 : -1;
+                    if (!g_running) return -1;
+                    continue;
+                }
 #endif
-            return -1;
+                return -1;
+            }
         }
         return 1;
     }
@@ -772,18 +881,13 @@ static bool captureScreen(CapturedFrame &f)
     f.stride = 0;
     f.bgr24 = false;
     f.bgra  = false;
-    f.rgb.assign((size_t)SCREEN_WIDTH * SCREEN_HEIGHT * BYTES_PER_PIXEL, 0);
-    const auto done = [&] {
-        f.pixels = f.rgb.data();
-        f.stride = SCREEN_WIDTH * BYTES_PER_PIXEL;
-        return true;
-    };
     Display *dpy = XOpenDisplay(nullptr);
-    if (!dpy) return done();
+    if (!dpy) return false;
     Window root = RootWindow(dpy, DefaultScreen(dpy));
     XImage *xi  = XGetImage(dpy, root, 0, 0,
                              SCREEN_WIDTH, SCREEN_HEIGHT, AllPlanes, ZPixmap);
-    if (!xi) { XCloseDisplay(dpy); return done(); }
+    if (!xi) { XCloseDisplay(dpy); return false; }
+    f.rgb.resize((size_t)SCREEN_WIDTH * SCREEN_HEIGHT * BYTES_PER_PIXEL);
     for (int y = 0; y < SCREEN_HEIGHT; y++) {
         for (int x = 0; x < SCREEN_WIDTH; x++) {
             unsigned long p = XGetPixel(xi, x, y);
@@ -795,7 +899,9 @@ static bool captureScreen(CapturedFrame &f)
     }
     XDestroyImage(xi);
     XCloseDisplay(dpy);
-    return done();
+    f.pixels = f.rgb.data();
+    f.stride = SCREEN_WIDTH * BYTES_PER_PIXEL;
+    return true;
 }
 #endif
 
@@ -970,23 +1076,25 @@ static uint32_t selectDisplayMode()
 /* ══════════════════════════════════════════════════════════════════════════
  * STATS
  * ══════════════════════════════════════════════════════════════════════════ */
-static void showStats(int frames, long elapsed, size_t bytes)
+static void showStats(int frames, double elapsed, size_t bytes)
 {
-    if (elapsed < 1) elapsed = 1;
-    float fps  = (float)frames / (float)elapsed;
-    float mbps = (float)(bytes / (1024.0 * 1024.0)) / (float)elapsed;
+    if (elapsed < 1.0) elapsed = 1.0;
+    float fps  = (float)(frames / elapsed);
+    float mbps = (float)(bytes / (1024.0 * 1024.0) / elapsed);
     const char *modeStr =
         DISPLAY_MODE == MODE_TRUE_EXTEND ? "extend" : "mirror";
 
-    std::cout << COL_CYAN
-              << "Frames: " << frames
-              << "  FPS: "  << std::fixed << std::setprecision(1) << fps
-                            << "/" << TARGET_FPS
-              << "  BW: "   << std::setprecision(2) << mbps << " MB/s"
-              << "  Src: "  << SCREEN_WIDTH  << "x" << SCREEN_HEIGHT
-              << "  Dst: "  << RECV_WIDTH    << "x" << RECV_HEIGHT
-              << "  Mode: " << modeStr
-              << COL_RESET << "\n";
+    std::ostringstream os;
+    os << COL_CYAN
+       << "Frames: " << frames
+       << "  FPS: "  << std::fixed << std::setprecision(1) << fps
+                     << "/" << TARGET_FPS
+       << "  BW: "   << std::setprecision(2) << mbps << " MB/s"
+       << "  Src: "  << SCREEN_WIDTH  << "x" << SCREEN_HEIGHT
+       << "  Dst: "  << RECV_WIDTH    << "x" << RECV_HEIGHT
+       << "  Mode: " << modeStr
+       << COL_RESET;
+    mivaraStatWrite(os.str());
 }
 
 /* ══════════════════════════════════════════════════════════════════════════
@@ -1009,46 +1117,47 @@ static const char *statModeName()
 static void emitStatLine(long tsec, long frames, double fps, long kbps,
                          const char *event = nullptr)
 {
-    std::cout << "STAT|";
-    if (event) std::cout << "event=" << event << "|";
-    std::cout << "t=" << tsec
-              << "|frames=" << frames
-              << "|fps=" << std::fixed << std::setprecision(1) << fps
-              << std::defaultfloat
-              << "|kbps=" << kbps
-              << "|codec=" << statCodecName()
-              << "|hw=" << (g_enc_hw ? 1 : 0)
-              << "|mode=" << statModeName()
-              << "|src=" << SCREEN_WIDTH << "x" << SCREEN_HEIGHT
-              << "|dst=" << RECV_WIDTH << "x" << RECV_HEIGHT
-              << "|quality=" << g_quality
-              << "\n" << std::flush;
+    std::ostringstream os;
+    os << "STAT|";
+    if (event) os << "event=" << event << "|";
+    os << "t=" << tsec
+       << "|frames=" << frames
+       << "|fps=" << std::fixed << std::setprecision(1) << fps
+       << std::defaultfloat
+       << "|kbps=" << kbps
+       << "|codec=" << statCodecName()
+       << "|hw=" << (g_enc_hw ? 1 : 0)
+       << "|mode=" << statModeName()
+       << "|src=" << SCREEN_WIDTH << "x" << SCREEN_HEIGHT
+       << "|dst=" << RECV_WIDTH << "x" << RECV_HEIGHT
+       << "|quality=" << g_quality;
+    mivaraStatWrite(os.str());
 }
 
 static void emitStatStart()
 {
-    std::cout << "STAT|event=start"
-              << "|codec=" << statCodecName()
-              << "|hw=" << (g_enc_hw ? 1 : 0)
-              << "|mode=" << statModeName()
-              << "|src=" << SCREEN_WIDTH << "x" << SCREEN_HEIGHT
-              << "|dst=" << RECV_WIDTH << "x" << RECV_HEIGHT
-              << "|quality=" << g_quality
-              << "\n" << std::flush;
+    std::ostringstream os;
+    os << "STAT|event=start"
+       << "|codec=" << statCodecName()
+       << "|hw=" << (g_enc_hw ? 1 : 0)
+       << "|mode=" << statModeName()
+       << "|src=" << SCREEN_WIDTH << "x" << SCREEN_HEIGHT
+       << "|dst=" << RECV_WIDTH << "x" << RECV_HEIGHT
+       << "|quality=" << g_quality;
+    if (!g_peer_dev_id.empty()) os << "|dev_id=" << g_peer_dev_id;
+    mivaraStatWrite(os.str());
 }
 
 static void emitStatStop(long tsec, long frames)
 {
-    std::cout << "STAT|event=stop"
-              << "|t=" << tsec
-              << "|frames=" << frames
-              << "|codec=" << statCodecName()
-              << "\n" << std::flush;
+    mivaraStatWrite("STAT|event=stop|t=" + std::to_string(tsec) +
+                    "|frames=" + std::to_string(frames) +
+                    "|codec=" + statCodecName());
 }
 
 static void emitStatError(const char *token)
 {
-    std::cout << "STAT|event=error|msg=" << token << "\n" << std::flush;
+    mivaraStatWrite(std::string("STAT|event=error|msg=") + token);
 }
 
 /* ── runtime reconfigure via stdin (SETP|k=v|… line protocol) ────────────── */
@@ -1137,106 +1246,333 @@ static bool parseSetpLine(const std::string &line, SetpPatch &p)
     return true;
 }
 
-/* Dedicated thread: stdin is a pipe when spawned by the GUI (SETP lines) and
- * the console when run by hand (lines typed during the stream). Detached —
- * it blocks on getline until process exit. */
-static void stdinReaderLoop()
+/* State shared by the stdin reader thread and its lifecycle helpers. The
+ * thread object is heap-allocated so an abnormal exit() that skips the guard
+ * cannot run ~thread() on a still-joinable thread (which would terminate). */
+static std::atomic<bool> g_stdin_stop{false};
+static std::thread      *g_stdin_thread = nullptr;
+#ifdef _WIN32
+/* Set only while the reader is inside a synchronous ReadFile. If the reader
+ * is parked on a character device / slow redirected file instead of polling,
+ * stopStdinReader() cancels that call through CancelSynchronousIo().
+ * The thread id is captured by the reader itself because under MinGW's posix
+ * thread model std::thread::native_handle() is a pthread_t, not a HANDLE. */
+static std::atomic<bool>  g_stdin_blocking_read{false};
+static std::atomic<DWORD> g_stdin_reader_tid{0};
+#endif
+
+/* Handle one stdin line. Returns false when the line requests a stop
+ * (STOP|mivara), so the reader can exit promptly. */
+static bool handleStdinLine(std::string &line)
 {
-    std::string line;
-    while (std::getline(std::cin, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.rfind("AUTH|", 0) == 0) {
-            /* AUTH|password=… from the GUI. The value is taken verbatim (it
-             * may contain '=' or spaces); the app validates the rule. */
-            std::string body = line.substr(5);
-            if (body.rfind("password=", 0) == 0) {
-                {
-                    std::lock_guard<std::mutex> lk(g_auth_mtx);
-                    std::string next = body.substr(9);
-                    g_auth_password.swap(next);   /* retired value stays in next */
-                    mivaraSecureZero(&next[0], next.size());
-                    g_auth_password_ready = true;
-                    g_auth_cancelled = false;
-                    g_auth_cv.notify_all();
-                }
-                /* Only the hand-off buffer keeps the secret now. */
-                mivaraSecureZero(&body[0], body.size());
-                mivaraSecureZero(&line[0], line.size());
-            } else if (body == "cancel") {
-                std::lock_guard<std::mutex> lk(g_auth_mtx);
-                g_auth_cancelled = true;
-                g_auth_cv.notify_all();
-            }
-            continue;
-        }
-        if (line.rfind("SETP|", 0) == 0) {
-            std::lock_guard<std::mutex> lk(g_setp_mtx);
-            g_pending_setp = line;              /* last-wins */
-        } else if (line.rfind("STITCH|", 0) == 0) {
-            /* STITCH|side=left — live direction switch while a 拼接 session
-             * runs. kvmSetControllerSide() is thread-safe and a no-op when no
-             * controller is active, so no mutex is needed here. */
-            if (line.compare(7, 5, "side=") == 0) {
-                const int side = kvmSideFromKey(line.c_str() + 12);
-                if (side >= 0) kvmSetControllerSide(side);
-            }
-        } else if (line.rfind("CLIP|", 0) == 0) {
-            /* Live 剪切板同步 switch: CLIP|enabled=0|1. */
-            if (line.compare(5, 8, "enabled=") == 0) {
-                const char v = line.size() > 13 ? line[13] : '\0';
-                if (v == '0' || v == '1')
-                    g_clip_enabled.store(v == '1' ? 1 : 0,
-                                         std::memory_order_relaxed);
-            }
-        } else if (line == "PING") {
-            std::cout << "STAT|event=pong\n" << std::flush;
-        } else if (line == "STOP|mivara") {
-            /* GUI 停止 / 退出. Console control events are not delivered to a
-             * child console on current Windows (the app's report), so the
-             * owner asks over this pipe instead: leave the loop and let the
-             * normal cleanup (stats flush, VDD teardown) run. The token is
-             * longer than the 8-character password rule, so it can never be
-             * mistaken for a password typed at the interactive prompt.
-             *
-             * RETURN instead of looping back into getline: the app keeps this
-             * pipe open until it has reaped us (stopReader runs after its
-             * wait), so a detached thread still blocked in std::getline holds
-             * the C++ stream lock through process exit — the CRT then cannot
-             * finish exiting until the app closes the pipe, and the app sits
-             * out its full 8 s stop deadline before a hard kill. Leaving the
-             * thread function releases that lock and the process exits at
-             * once. */
-            std::cout << "Stop requested by GUI\n" << std::flush;
-            g_running = false;
-            return;
-        } else if (g_auth_awaiting.load() && !line.empty()) {
-            /* Interactive (no GUI): the line typed at the prompt is the
-             * password. */
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.rfind("AUTH|", 0) == 0) {
+        /* AUTH|password=… from the GUI. The value is taken verbatim (it
+         * may contain '=' or spaces); the app validates the rule. */
+        std::string body = line.substr(5);
+        if (body.rfind("password=", 0) == 0) {
             {
                 std::lock_guard<std::mutex> lk(g_auth_mtx);
-                std::string next = line;
-                g_auth_password.swap(next);
+                std::string next = body.substr(9);
+                g_auth_password.swap(next);   /* retired value stays in next */
                 mivaraSecureZero(&next[0], next.size());
                 g_auth_password_ready = true;
                 g_auth_cancelled = false;
                 g_auth_cv.notify_all();
             }
+            /* Only the hand-off buffer keeps the secret now. */
+            mivaraSecureZero(&body[0], body.size());
             mivaraSecureZero(&line[0], line.size());
+        } else if (body == "cancel") {
+            std::lock_guard<std::mutex> lk(g_auth_mtx);
+            g_auth_cancelled = true;
+            g_auth_cv.notify_all();
+        }
+        return true;
+    }
+    if (line.rfind("SETP|", 0) == 0) {
+        std::lock_guard<std::mutex> lk(g_setp_mtx);
+        g_pending_setp.push_back(line);         /* queued, applied in order */
+    } else if (line.rfind("STITCH|", 0) == 0) {
+        /* STITCH|side=left — live direction switch while a 拼接 session
+         * runs. kvmSetControllerSide() is thread-safe and a no-op when no
+         * controller is active, so no mutex is needed here. */
+        if (line.compare(7, 5, "side=") == 0) {
+            const int side = kvmSideFromKey(line.c_str() + 12);
+            if (side >= 0) kvmSetControllerSide(side);
+        }
+    } else if (line.rfind("CLIP|", 0) == 0) {
+        /* Live 剪切板同步 switch: CLIP|enabled=0|1. */
+        if (line.compare(5, 8, "enabled=") == 0) {
+            const char v = line.size() > 13 ? line[13] : '\0';
+            if (v == '0' || v == '1')
+                g_clip_enabled.store(v == '1' ? 1 : 0,
+                                     std::memory_order_relaxed);
+        }
+    } else if (line == "PING") {
+        mivaraStatWrite("STAT|event=pong");
+    } else if (line == "STOP|mivara") {
+        /* GUI 停止 / 退出. Console control events are not delivered to a
+         * child console on current Windows (the app's report), so the owner
+         * asks over this pipe instead: stop the loop and let the normal
+         * cleanup (stats flush, VDD teardown) run. The token is longer than
+         * the 8-character password rule, so it can never be mistaken for a
+         * password typed at the interactive prompt. */
+        mivaraStatWrite("Stop requested by GUI");
+        g_running = false;
+        return false;
+    } else if (g_auth_awaiting.load() && !line.empty()) {
+        /* Interactive (no GUI): the line typed at the prompt is the
+         * password. */
+        {
+            std::lock_guard<std::mutex> lk(g_auth_mtx);
+            std::string next = line;
+            g_auth_password.swap(next);
+            mivaraSecureZero(&next[0], next.size());
+            g_auth_password_ready = true;
+            g_auth_cancelled = false;
+            g_auth_cv.notify_all();
+        }
+        mivaraSecureZero(&line[0], line.size());
+    }
+    return true;
+}
+
+#ifdef _WIN32
+/* True when a console ReadFile would return immediately: with
+ * ENABLE_LINE_INPUT a ReadFile waits for Enter unless a CR/LF record is
+ * already queued; in raw mode key-up / arrow records alone can also leave it
+ * waiting, so require a key-down carrying a character. */
+static bool consoleReadReady(HANDLE hIn, bool lineInput)
+{
+    DWORD count = 0;
+    if (!GetNumberOfConsoleInputEvents(hIn, &count) || count == 0)
+        return false;
+    std::vector<INPUT_RECORD> records((size_t)count);
+    DWORD got = 0;
+    if (!PeekConsoleInputW(hIn, records.data(), count, &got))
+        return true;                    /* let ReadFile report the error */
+    for (DWORD i = 0; i < got; ++i) {
+        if (records[i].EventType != KEY_EVENT) continue;
+        const KEY_EVENT_RECORD &k = records[i].Event.KeyEvent;
+        if (!k.bKeyDown) continue;
+        const wchar_t ch = k.uChar.UnicodeChar;
+        if (lineInput) {
+            if (ch == L'\r' || ch == L'\n') return true;
+        } else if (ch != 0) {
+            return true;
         }
     }
+    return false;
+}
+#endif
+
+/* Dedicated stdin reader. Spawned by the GUI, stdin is a pipe carrying SETP /
+ * AUTH / STITCH / CLIP / PING / STOP lines; run by hand it is the console.
+ * Reads go through short, interruptible waits instead of a blocking
+ * std::getline so stopStdinReader() can wake the thread on every exit path: a
+ * detached thread stuck in getline holds the C++ stream lock and prevents the
+ * Windows CRT from finishing process exit while the pipe is still open. */
+static void stdinReaderLoop()
+{
+#ifdef _WIN32
+    g_stdin_reader_tid.store(GetCurrentThreadId(), std::memory_order_release);
+#endif
+    const size_t kMaxLine = 64 * 1024;
+    std::string pending;
+    bool saw_cr = false;
+    auto feed = [&](const char *data, size_t n) -> bool {
+        for (size_t i = 0; i < n; ++i) {
+            const char c = data[i];
+            /* Accept LF, CRLF and a bare CR (raw-mode console Enter). */
+            if (c == '\r' || c == '\n') {
+                if (c == '\n' && saw_cr) {
+                    saw_cr = false;
+                    continue;               /* second half of CRLF */
+                }
+                saw_cr = (c == '\r');
+                const bool keepGoing = handleStdinLine(pending);
+                pending.clear();
+                if (!keepGoing) return false;
+            } else {
+                saw_cr = false;
+                if (pending.size() < kMaxLine) pending.push_back(c);
+            }
+        }
+        return true;
+    };
+    auto flushPending = [&]() {
+        if (!g_stdin_stop.load() && !pending.empty())
+            handleStdinLine(pending);
+    };
+
+    /* Interactive prompts before this thread started may have left bytes in
+     * std::cin's buffer. Drain only what is already buffered (never block). */
+    while (!g_stdin_stop.load() && std::cin.rdbuf()->in_avail() > 0) {
+        const int c = std::cin.get();
+        if (c == EOF) break;
+        const char ch = (char)c;
+        if (!feed(&ch, 1)) return;
+    }
+
+#ifdef _WIN32
+    HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+    if (hIn == nullptr || hIn == INVALID_HANDLE_VALUE) {
+        flushPending();
+        return;
+    }
+    const DWORD ftype = GetFileType(hIn);
+    char buf[4096];
+    /* Potentially blocking synchronous ReadFile paths go through this
+     * wrapper: the flag lets stopStdinReader() cancel a read that is parked
+     * (character device / stalled redirect) without touching other thread
+     * activity. The pipe branch reads only peeked bytes and stays direct. */
+    auto readBlocking = [&](DWORD want, DWORD &got) -> BOOL {
+        g_stdin_blocking_read.store(true, std::memory_order_release);
+        const BOOL ok = ReadFile(hIn, buf, want, &got, nullptr);
+        g_stdin_blocking_read.store(false, std::memory_order_release);
+        return ok;
+    };
+    if (ftype == FILE_TYPE_DISK) {
+        /* Redirected regular file: reads return promptly (EOF at end). */
+        DWORD n = 0;
+        while (!g_stdin_stop.load() &&
+               readBlocking((DWORD)sizeof(buf), n) && n > 0) {
+            if (!feed(buf, (size_t)n)) return;
+        }
+    } else if (ftype == FILE_TYPE_CHAR) {
+        DWORD cmode = 0;
+        const bool isConsole = GetConsoleMode(hIn, &cmode) != 0;
+        const bool lineInput = isConsole && (cmode & ENABLE_LINE_INPUT);
+        while (!g_stdin_stop.load()) {
+            if (isConsole && !consoleReadReady(hIn, lineInput)) {
+                /* Poll in slices rather than blocking ReadFile: with
+                 * ENABLE_LINE_INPUT a read waits for Enter and could not be
+                 * interrupted by a stop request. A non-console character
+                 * device (a CONIN$ whose mode could not be queried, serial
+                 * port, …) skips the poll; stopStdinReader() cancels its
+                 * ReadFile through CancelSynchronousIo(). */
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(STDIN_POLL_SLICE_MS));
+                continue;
+            }
+            DWORD n = 0;
+            if (!readBlocking((DWORD)sizeof(buf), n) || n == 0)
+                break;
+            if (!feed(buf, (size_t)n)) return;
+        }
+    } else if (ftype == FILE_TYPE_PIPE) {
+        /* Anonymous pipe (GUI stdin). WaitForSingleObject is useless here:
+         * on a pipe read handle it signals even when no bytes are available,
+         * and a synchronous ReadFile on the empty pipe ignores g_stdin_stop
+         * and hangs the join on every non-STOP exit. PeekNamedPipe reports
+         * only bytes already buffered, so read exactly those; on an empty
+         * pipe sleep one short slice and re-check the stop flag. */
+        while (!g_stdin_stop.load()) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(hIn, nullptr, 0, nullptr, &avail, nullptr)) {
+                /* ERROR_BROKEN_PIPE: the write end closed with no bytes
+                 * left. Any other failure also leaves nothing safe to read. */
+                break;
+            }
+            if (avail == 0) {
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(STDIN_POLL_SLICE_MS));
+                continue;
+            }
+            DWORD want = (DWORD)sizeof(buf);
+            if (avail < want) want = avail;
+            DWORD n = 0;
+            if (!ReadFile(hIn, buf, want, &n, nullptr) || n == 0) break;
+            if (!feed(buf, (size_t)n)) return;
+        }
+    } else {
+        /* Unknown device/handle: best-effort read, cancellable on stop. */
+        DWORD n = 0;
+        while (!g_stdin_stop.load() &&
+               readBlocking((DWORD)sizeof(buf), n) && n > 0) {
+            if (!feed(buf, (size_t)n)) return;
+        }
+    }
+#else
+    char buf[4096];
+    while (!g_stdin_stop.load()) {
+        struct pollfd pfd;
+        pfd.fd = STDIN_FILENO;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        const int pr = poll(&pfd, 1, SOCKET_POLL_SLICE_MS);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) continue;
+        if (pfd.revents & (POLLERR | POLLNVAL)) break;
+        if (!(pfd.revents & (POLLIN | POLLHUP))) continue;
+        const ssize_t n = ::read(STDIN_FILENO, buf, sizeof(buf));
+        if (n > 0) {
+            if (!feed(buf, (size_t)n)) return;
+        } else if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            break;
+        } else {
+            break;                                  /* EOF */
+        }
+    }
+#endif
+    flushPending();
 }
 
 static void startStdinReader()
 {
-    std::thread(stdinReaderLoop).detach();
+    if (g_stdin_thread) return;
+    g_stdin_stop.store(false);
+#ifdef _WIN32
+    g_stdin_reader_tid.store(0, std::memory_order_relaxed);
+#endif
+    g_stdin_thread = new std::thread(stdinReaderLoop);
 }
 
-/* Take the pending SETP line, if any. */
+/* Wake and reap the stdin thread. Safe to call when it never started or has
+ * already exited; called from main's RAII guard on every return path. */
+static void stopStdinReader()
+{
+    g_stdin_stop.store(true);
+    if (g_stdin_thread) {
+#ifdef _WIN32
+        /* Polling readers leave within one short slice. If the reader is
+         * parked in a synchronous ReadFile (non-console character device or
+         * a slow redirected file), cancel that call; retry while the thread
+         * is alive so a cancel racing with ReadFile entry cannot leave it
+         * blocked and hang the join. A zero tid means the reader has not
+         * started yet and will observe g_stdin_stop before any read. */
+        const DWORD tid = g_stdin_reader_tid.load(std::memory_order_acquire);
+        HANDLE th = tid ? OpenThread(SYNCHRONIZE | THREAD_TERMINATE, FALSE, tid)
+                        : nullptr;
+        if (th) {
+            for (;;) {
+                const DWORD w = WaitForSingleObject(th, STDIN_POLL_SLICE_MS);
+                if (w != WAIT_TIMEOUT) break;
+                if (g_stdin_blocking_read.load(std::memory_order_acquire))
+                    (void)CancelSynchronousIo(th);
+            }
+            CloseHandle(th);
+        }
+#endif
+        if (g_stdin_thread->joinable()) g_stdin_thread->join();
+        delete g_stdin_thread;
+        g_stdin_thread = nullptr;
+    }
+}
+
+/* Take the next pending SETP line, if any. */
 static bool takePendingSetp(std::string &out)
 {
     std::lock_guard<std::mutex> lk(g_setp_mtx);
     if (g_pending_setp.empty()) return false;
-    out.swap(g_pending_setp);
+    out.swap(g_pending_setp.front());
+    g_pending_setp.pop_front();
     return true;
 }
 
@@ -1367,18 +1703,16 @@ static std::string localDeviceName()
 
 static void emitAuthStat(const char *state, const std::string &extra = std::string())
 {
-    std::cout << "STAT|event=auth|state=" << state;
-    if (!extra.empty()) std::cout << "|" << extra;
-    std::cout << "\n" << std::flush;
+    std::string line = std::string("STAT|event=auth|state=") + state;
+    if (!extra.empty()) line += "|" + extra;
+    mivaraStatWrite(line);
 }
 
-/* File-drop worker threads emit STAT lines; serialise them so the GUI's
- * line parser never sees two records spliced together. */
+/* File-drop worker threads emit STAT lines; they share the process-wide
+ * stdout lock so no STAT record is ever spliced with another writer's. */
 static void dropStatSink(const char *line)
 {
-    static std::mutex m;
-    std::lock_guard<std::mutex> lk(m);
-    std::cout << "STAT|" << line << "\n" << std::flush;
+    mivaraStatWrite(std::string("STAT|") + line);
 }
 
 /* 拼接 (8084) authorization hooks: the same password prompt and progress
@@ -1408,6 +1742,7 @@ struct HsOutcome {
     int      recv_w = 0, recv_h = 0;
     bool     have_token = false;
     uint8_t  token[HS_TOKEN_BYTES] = {};
+    uint8_t  device_id[16] = {};    /* receiver's persistent id; 0 = none */
 };
 
 /* v3 handshake: request → challenge → identity (+ proof) → response → token.
@@ -1565,6 +1900,7 @@ static HsOutcome handshakeV3(NetworkSocket &conn, const HsRequestV2 &hs_out)
         return out;
     }
     std::memcpy(out.token, grant.token, sizeof(out.token));
+    std::memcpy(out.device_id, grant.device_id, sizeof(out.device_id));
     out.have_token = true;
     return out;
 }
@@ -1728,8 +2064,48 @@ static void consoleCtrlHandler(int)
 }
 #endif
 
+/* Value-taking CLI options (see the parser in main). The early --mode prescan
+ * uses this to skip option values so a literal "--mode" or "stitch" used as
+ * another option's value is not mistaken for a mode selection. */
+static bool optionTakesValue(const char *arg)
+{
+    static const char *const kValueOptions[] = {
+        "--mode", "--stitch-side", "--file-drop", "--accept-files",
+        "--clipboard", "--extend-res", "--vdd-add-modes", "--peer-dev-id",
+        "--codec", "--hw", "--bitrate", "--quality", "--fps", "--scale",
+        "--chroma",
+    };
+    for (const char *opt : kValueOptions)
+        if (std::strcmp(arg, opt) == 0) return true;
+    return false;
+}
+
 int main(int argc, char* argv[])
 {
+    /* Interactive prompts on non-console stdin (pipes/files) must not read
+     * ahead: the stdin reader below switches to raw reads and has to see every
+     * unread byte. Consoles are line-oriented already, so leave their stdio
+     * buffering alone. */
+#ifdef _WIN32
+    {
+        HANDLE hInProbe = GetStdHandle(STD_INPUT_HANDLE);
+        DWORD inMode = 0;
+        if (hInProbe == nullptr || hInProbe == INVALID_HANDLE_VALUE ||
+            !GetConsoleMode(hInProbe, &inMode))
+            (void)setvbuf(stdin, nullptr, _IONBF, 0);
+    }
+#else
+    if (!isatty(STDIN_FILENO))
+        (void)setvbuf(stdin, nullptr, _IONBF, 0);
+    /* A peer reset during probing/handshake must not kill us via SIGPIPE. */
+    signal(SIGPIPE, SIG_IGN);
+#endif
+    /* Reap the stdin reader on every return path, including failed connects
+     * and rejected handshakes. */
+    struct StdinReaderGuard {
+        ~StdinReaderGuard() { stopStdinReader(); }
+    } stdin_guard;
+    (void)stdin_guard;
 #ifdef _WIN32
     /* Enable ANSI colours + UTF-8 output on legacy conhost consoles */
     HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -1740,12 +2116,15 @@ int main(int argc, char* argv[])
 #endif
     /* Pre-scan --mode before touching capture state: stitch never encodes a
      * frame, so the Source WxH banner (and GetSystemMetrics) is meaningless
-     * there. The full argv parse below still owns every value. */
+     * there. Mirror the parser's last-wins rule and skip option values. */
     bool arg_stitch = false;
-    for (int i = 1; i + 1 < argc; ++i) {
-        if (std::strcmp(argv[i], "--mode") == 0 &&
-            std::strcmp(argv[i + 1], "stitch") == 0)
-            arg_stitch = true;
+    for (int i = 1; i < argc; ++i) {
+        if (!optionTakesValue(argv[i])) continue;
+        if (i + 1 < argc) {
+            if (std::strcmp(argv[i], "--mode") == 0)
+                arg_stitch = (std::strcmp(argv[i + 1], "stitch") == 0);
+            ++i;                        /* consume its value */
+        }
     }
     if (!arg_stitch)
         getScreenDimensions(SCREEN_WIDTH, SCREEN_HEIGHT);
@@ -1783,10 +2162,14 @@ int main(int argc, char* argv[])
      *          [--bitrate <kbps>] [--quality <0-51>] [--fps <n>]
      *          [--scale <pct>] [--chroma 420|444]
      *          [--extend-res auto|WxH] [--vdd-add-modes 0|1]
+     *          [--peer-dev-id <32hex>]
      *          [--stitch-side left|right|top|bottom]
      *   --mode is non-interactive (GUI/automation): skips the prompts.
      *   --stitch-side names the edge the peer sits on (default right); the
      *   GUI asks the user and can switch it mid-session over stdin.
+     *   --peer-dev-id is the receiver's persistent device id when already
+     *   known (history/tray/retry), used to pick its remembered extend
+     *   placement before the handshake; empty falls back to ip:port.
      *   Extend auto-probes the receiver and matches its display size; when
      *   that size is missing from the driver's settings file, --vdd-add-modes 1
      *   appends it (the GUI always sets it unless config.ini has
@@ -1794,63 +2177,131 @@ int main(int argc, char* argv[])
      *   stitch is a software-KVM channel (kvm.h): it never captures or
      *   encodes anything and exits before the display-mode/VDD code below. */
     std::string cli_mode;                       /* empty = ask interactively */
+    bool cli_mode_seen = false;                 /* --mode was given (may be "") */
     std::string cli_ip;
     std::string cli_codec = "h264";
     std::string cli_extend_res = "auto";
+    std::string cli_peer_dev_id;                /* receiver id when known */
     int cli_add_modes = -1;                     /* -1 = not specified */
     int cli_stitch_side = KVM_SIDE_RIGHT;       /* where the peer sits */
     int cli_file_drop = 0;                      /* 1 = edge drag sends files */
     int cli_accept_files = 0;                   /* 1 = accept reverse drops */
     int cli_clipboard = 0;                      /* 1 = sync the text clipboard */
     int cli_port = 8081;
+    bool cli_port_seen = false;
+    auto argFail = [&](const std::string &msg) -> int {
+        std::cerr << COL_RED << msg << "\n" << COL_RESET;
+        cleanupSockets();
+        return 1;
+    };
     for (int i = 1; i < argc; i++) {
-        if (std::strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
-            cli_mode = argv[++i];
-        } else if (std::strcmp(argv[i], "--stitch-side") == 0 && i + 1 < argc) {
-            const char *v = argv[++i];
-            cli_stitch_side = kvmSideFromKey(v);
-            if (cli_stitch_side < 0) {
-                std::cerr << COL_RED << "Unknown --stitch-side: " << v
-                          << "  (expected left | right | top | bottom)\n"
-                          << COL_RESET;
+        const char *arg = argv[i];
+        const char *val = nullptr;
+        auto takeValue = [&]() -> bool {
+            if (i + 1 >= argc) {
+                std::cerr << COL_RED << "Missing value for " << arg
+                          << "\n" << COL_RESET;
                 cleanupSockets();
-                return 1;
+                return false;
             }
-        } else if (std::strcmp(argv[i], "--file-drop") == 0 && i + 1 < argc) {
-            cli_file_drop = (std::atoi(argv[++i]) != 0) ? 1 : 0;
-        } else if (std::strcmp(argv[i], "--accept-files") == 0 && i + 1 < argc) {
-            cli_accept_files = (std::atoi(argv[++i]) != 0) ? 1 : 0;
-        } else if (std::strcmp(argv[i], "--clipboard") == 0 && i + 1 < argc) {
-            cli_clipboard = (std::atoi(argv[++i]) != 0) ? 1 : 0;
-        } else if (std::strcmp(argv[i], "--extend-res") == 0 && i + 1 < argc) {
-            cli_extend_res = argv[++i];
-        } else if (std::strcmp(argv[i], "--vdd-add-modes") == 0 && i + 1 < argc) {
-            cli_add_modes = (std::atoi(argv[++i]) != 0) ? 1 : 0;
-        } else if (std::strcmp(argv[i], "--codec") == 0 && i + 1 < argc) {
-            cli_codec = argv[++i];
-        } else if (std::strcmp(argv[i], "--hw") == 0 && i + 1 < argc) {
-            g_want_hw = (std::atoi(argv[++i]) != 0);
-        } else if (std::strcmp(argv[i], "--bitrate") == 0 && i + 1 < argc) {
-            g_bitrate_kbps = std::atoi(argv[++i]);
-            if (g_bitrate_kbps < 0) g_bitrate_kbps = 0;
-        } else if (std::strcmp(argv[i], "--quality") == 0 && i + 1 < argc) {
-            g_quality = std::atoi(argv[++i]);
+            val = argv[++i];
+            return true;
+        };
+        auto takeInt = [&](int &out) -> bool {
+            if (!takeValue()) return false;
+            if (!parseIntStrict(val, out)) {
+                std::cerr << COL_RED << "Invalid value for " << arg << ": "
+                          << val << "\n" << COL_RESET;
+                cleanupSockets();
+                return false;
+            }
+            return true;
+        };
+        if (std::strcmp(arg, "--mode") == 0) {
+            if (!takeValue()) return 1;
+            cli_mode = val;
+            cli_mode_seen = true;
+        } else if (std::strcmp(arg, "--stitch-side") == 0) {
+            if (!takeValue()) return 1;
+            cli_stitch_side = kvmSideFromKey(val);
+            if (cli_stitch_side < 0) {
+                return argFail(std::string("Unknown --stitch-side: ") + val +
+                               "  (expected left | right | top | bottom)");
+            }
+        } else if (std::strcmp(arg, "--file-drop") == 0) {
+            int n = 0;
+            if (!takeInt(n)) return 1;
+            cli_file_drop = (n != 0) ? 1 : 0;
+        } else if (std::strcmp(arg, "--accept-files") == 0) {
+            int n = 0;
+            if (!takeInt(n)) return 1;
+            cli_accept_files = (n != 0) ? 1 : 0;
+        } else if (std::strcmp(arg, "--clipboard") == 0) {
+            int n = 0;
+            if (!takeInt(n)) return 1;
+            cli_clipboard = (n != 0) ? 1 : 0;
+        } else if (std::strcmp(arg, "--extend-res") == 0) {
+            if (!takeValue()) return 1;
+            cli_extend_res = val;
+        } else if (std::strcmp(arg, "--vdd-add-modes") == 0) {
+            int n = 0;
+            if (!takeInt(n)) return 1;
+            cli_add_modes = (n != 0) ? 1 : 0;
+        } else if (std::strcmp(arg, "--peer-dev-id") == 0) {
+            if (!takeValue()) return 1;
+            cli_peer_dev_id = val;
+        } else if (std::strcmp(arg, "--codec") == 0) {
+            if (!takeValue()) return 1;
+            cli_codec = val;
+        } else if (std::strcmp(arg, "--hw") == 0) {
+            int n = 0;
+            if (!takeInt(n)) return 1;
+            g_want_hw = (n != 0);
+        } else if (std::strcmp(arg, "--bitrate") == 0) {
+            int n = 0;
+            if (!takeInt(n)) return 1;
+            if (n < 0 || n > 100000) {
+                return argFail(std::string("Invalid --bitrate: ") + val +
+                               "  (expected 0..100000 kbps)");
+            }
+            g_bitrate_kbps = n;
+        } else if (std::strcmp(arg, "--quality") == 0) {
+            int n = 0;
+            if (!takeInt(n)) return 1;
+            g_quality = n;
             if (g_quality < 0)  g_quality = 0;
             if (g_quality > 51) g_quality = 51;
-        } else if (std::strcmp(argv[i], "--fps") == 0 && i + 1 < argc) {
-            TARGET_FPS = std::atoi(argv[++i]);
+        } else if (std::strcmp(arg, "--fps") == 0) {
+            int n = 0;
+            if (!takeInt(n)) return 1;
+            TARGET_FPS = n;
             if (TARGET_FPS < 1)   TARGET_FPS = 1;
             if (TARGET_FPS > 240) TARGET_FPS = 240;
-        } else if (std::strcmp(argv[i], "--scale") == 0 && i + 1 < argc) {
-            g_scale_pct = std::atoi(argv[++i]);
+        } else if (std::strcmp(arg, "--scale") == 0) {
+            int n = 0;
+            if (!takeInt(n)) return 1;
+            g_scale_pct = n;
             if (g_scale_pct < 25)   g_scale_pct = 25;
             if (g_scale_pct > 100)  g_scale_pct = 100;
-        } else if (std::strcmp(argv[i], "--chroma") == 0 && i + 1 < argc) {
-            g_chroma_444 = (std::atoi(argv[++i]) == 444) ? 1 : 0;
+        } else if (std::strcmp(arg, "--chroma") == 0) {
+            int n = 0;
+            if (!takeInt(n)) return 1;
+            g_chroma_444 = (n == 444) ? 1 : 0;
+        } else if (arg[0] == '-' && arg[1] != '\0') {
+            return argFail(std::string("Unknown option: ") + arg);
         } else if (cli_ip.empty()) {
-            cli_ip = argv[i];
+            cli_ip = arg;
+        } else if (!cli_port_seen) {
+            int n = 0;
+            if (!parseIntStrict(arg, n)) {
+                return argFail(std::string("Invalid port: ") + arg);
+            }
+            if (n < 1 || n > 65535)
+                return argFail(std::string("Port out of range: ") + arg);
+            cli_port = n;
+            cli_port_seen = true;
         } else {
-            cli_port = std::atoi(argv[i]);
+            return argFail(std::string("Unexpected argument: ") + arg);
         }
     }
     /* --codec is a closed set: an unknown or removed value (notably "rle")
@@ -1867,10 +2318,9 @@ int main(int argc, char* argv[])
 
     /* Resolve the mode before probing: stitch dials the KVM port (8084),
      * mirror/extend dial the video port (8081). --mode skips the prompt.
-     * Remember whether the choice came from the prompt: cli_mode is never
-     * empty after this block, so the extend path must not use that as the
-     * "interactive" test. */
-    const bool mode_interactive = cli_mode.empty();
+     * Track whether --mode was supplied explicitly rather than testing for an
+     * empty string: `--mode ""` must fail validation, not prompt. */
+    const bool mode_interactive = !cli_mode_seen;
     if (mode_interactive) {
         const uint32_t picked = selectDisplayMode();
         cli_mode = (picked == MODE_TRUE_EXTEND) ? "extend"
@@ -1878,10 +2328,8 @@ int main(int argc, char* argv[])
                                                 : "mirror";
     } else if (cli_mode != "mirror" && cli_mode != "extend" &&
                cli_mode != "stitch") {
-        std::cerr << COL_RED << "Unknown --mode: " << cli_mode
-                  << "  (expected mirror | extend | stitch)\n" << COL_RESET;
-        cleanupSockets();
-        return 1;
+        return argFail("Unknown --mode: " + cli_mode +
+                       "  (expected mirror | extend | stitch)");
     }
 
     std::vector<DiscoveredDevice> receivers;
@@ -1957,7 +2405,8 @@ int main(int argc, char* argv[])
         clip.start(sel.ip_address, (uint16_t)CLIPBOARD_PORT, g_running,
                    g_clip_enabled);
         if (g_clip_enabled.load())
-            std::cout << "Clipboard sync: TCP " << CLIPBOARD_PORT << "\n";
+            mivaraStatWrite("Clipboard sync: TCP " +
+                            std::to_string(CLIPBOARD_PORT));
         /* Lost sessions reconnect automatically (1..30 s backoff); the stdin
          * reader above keeps STOP|mivara and STITCH|side= live throughout. */
         const int rc = kvmRunControllerResilient(sel.ip_address.c_str(),
@@ -2028,6 +2477,9 @@ int main(int argc, char* argv[])
             std::cout << COL_YELLOW << "VDD: " << mode_err << "\n"
                       << COL_RESET;
 
+        /* Per-receiver placement: resolve with the known device id (if the
+         * GUI got one from history/tray/retry) or the target address. */
+        vddSetPeer(cli_peer_dev_id, sel.ip_address, sel.tcp_port);
         VddInfo vdd;
         if (!vddStartup(vdd_w, vdd_h, vdd, reload)) {
             emitStatError("vdd_startup_failed");
@@ -2068,7 +2520,8 @@ int main(int argc, char* argv[])
     const HsOutcome hs = handshakeV3(conn, hs_out);
     if (hs.cancelled) {
         /* The user dismissed the password prompt: not an error worth a popup. */
-        std::cout << COL_YELLOW << "Authorization cancelled\n" << COL_RESET;
+        mivaraStatWrite(std::string(COL_YELLOW) + "Authorization cancelled" +
+                        COL_RESET);
         emitAuthStat("cancelled");
 #ifdef _WIN32
         vddShutdown();
@@ -2079,9 +2532,9 @@ int main(int argc, char* argv[])
         /* Nothing came back before the timeout, or the first bytes were not a
          * Mivara handshake at all. Distinct from "old version" and "peer
          * dropped the connection". */
-        std::cerr << COL_RED
-                  << "接收端无响应（接收服务未启动、被防火墙拦截或网络不可达）\n"
-                  << COL_RESET;
+        mivaraStatErrWrite(std::string(COL_RED) +
+                           "接收端无响应（接收服务未启动、被防火墙拦截或网络不可达）" +
+                           COL_RESET);
         emitStatError("no_response");
 #ifdef _WIN32
         vddShutdown();
@@ -2089,8 +2542,8 @@ int main(int argc, char* argv[])
         cleanupSockets(); return 1;
     }
     if (hs.protocol_error) {
-        std::cerr << COL_RED << "接收端握手应答异常（协议不兼容）\n"
-                  << COL_RESET;
+        mivaraStatErrWrite(std::string(COL_RED) +
+                           "接收端握手应答异常（协议不兼容）" + COL_RESET);
         emitStatError("protocol_error");
 #ifdef _WIN32
         vddShutdown();
@@ -2098,8 +2551,8 @@ int main(int argc, char* argv[])
         cleanupSockets(); return 1;
     }
     if (hs.transport) {
-        std::cerr << COL_RED << "Connection lost during authorization\n"
-                  << COL_RESET;
+        mivaraStatErrWrite(std::string(COL_RED) +
+                           "Connection lost during authorization" + COL_RESET);
         emitStatError("auth_failed");
 #ifdef _WIN32
         vddShutdown();
@@ -2110,19 +2563,22 @@ int main(int argc, char* argv[])
         /* Only a genuinely different protocol version lands here; a
          * same-version refusal keeps its own status and is handled below. */
         if (hs.peer_version > TVHS_VERSION) {
-            std::cerr << COL_RED
-                      << "Handshake refused – the receiver speaks a newer "
-                         "protocol (v" << hs.peer_version
-                      << "); please update this sender\n"
-                      << COL_RESET;
+            mivaraStatErrWrite(
+                std::string(COL_RED) +
+                "Handshake refused – the receiver speaks a newer protocol (v" +
+                std::to_string(hs.peer_version) +
+                "); please update this sender" + COL_RESET);
             emitStatError("version_mismatch");
         } else {
-            std::cerr << COL_RED
-                      << "Handshake refused – the peer is a legacy Mivara build "
-                         "without connection authorization; please update both "
-                         "Mivara ends\n"
-                      << COL_RESET;
-            emitStatError("legacy_peer");
+            std::string msg =
+                std::string(COL_RED) +
+                "Handshake refused – the peer speaks an older protocol";
+            if (hs.peer_version > 0)
+                msg += " (v" + std::to_string(hs.peer_version) + ")";
+            msg += "; please update both Mivara ends";
+            msg += COL_RESET;
+            mivaraStatErrWrite(msg);
+            emitStatError("version_mismatch");
         }
 #ifdef _WIN32
         vddShutdown();
@@ -2130,8 +2586,8 @@ int main(int argc, char* argv[])
         cleanupSockets(); return 1;
     }
     if (hs.status != HS_OK) {
-        std::cerr << COL_RED << "Handshake rejected: "
-                  << hsStatusMsg(hs.status) << "\n" << COL_RESET;
+        mivaraStatErrWrite(std::string(COL_RED) + "Handshake rejected: " +
+                           hsStatusMsg(hs.status) + COL_RESET);
         emitStatError(hsStatusToken(hs.status));
 #ifdef _WIN32
         vddShutdown();
@@ -2148,6 +2604,18 @@ int main(int argc, char* argv[])
         cleanupSockets(); return 1;
     }
     std::memcpy(g_session_token, hs.token, sizeof(g_session_token));
+    {
+        static const uint8_t zero[16] = {};
+        g_peer_dev_id = (std::memcmp(hs.device_id, zero, sizeof(zero)) != 0)
+                            ? mivaraHexEncode(hs.device_id, 16)
+                            : std::string();
+    }
+#ifdef _WIN32
+    /* The VDD was placed before the handshake; attach the id learned here so
+     * teardown saves under it (and keeps a record first matched by address). */
+    if (DISPLAY_MODE == MODE_TRUE_EXTEND)
+        vddPeerResolved(g_peer_dev_id);
+#endif
     emitAuthStat("granted");
 
     RECV_WIDTH  = hs.recv_w;
@@ -2156,29 +2624,33 @@ int main(int argc, char* argv[])
     /* Sidecar services belong to the session that was just authorized: dial
      * them only now, and only with its token. 8083 backs the 'p' port
      * inspector. */
-    std::cout << COL_MAGENTA << "Port inspector: "
-              << sel.ip_address << ":" << PORTS_SERVICE_PORT << " ...\n"
-              << COL_RESET;
+    mivaraStatWrite(std::string(COL_MAGENTA) + "Port inspector: " +
+                    sel.ip_address + ":" + std::to_string(PORTS_SERVICE_PORT) +
+                    " ..." + COL_RESET);
     g_ports_sock = ports_remote_connect(sel.ip_address.c_str(), g_session_token);
     if (PORTS_SOCK_VALID(g_ports_sock)) {
-        std::cout << COL_GREEN << "Port inspector active  (press 'p' during stream)\n"
-                  << COL_RESET;
+        mivaraStatWrite(std::string(COL_GREEN) +
+                        "Port inspector active  (press 'p' during stream)" +
+                        COL_RESET);
     } else {
-        std::cout << COL_YELLOW << "Port inspector unavailable\n" << COL_RESET;
+        mivaraStatWrite(std::string(COL_YELLOW) +
+                        "Port inspector unavailable" + COL_RESET);
     }
 
-    std::cout << COL_GREEN
-              << "Extended desktop active:\n"
-              << "  Sender:   " << SCREEN_WIDTH  << "x" << SCREEN_HEIGHT << "\n"
-              << "  Receiver: " << RECV_WIDTH    << "x" << RECV_HEIGHT   << "\n"
-              << "  Layout:   " << modeLabel << "\n"
-              << "  Total:    ";
-    if (DISPLAY_MODE == MODE_TRUE_EXTEND)
-        std::cout << SCREEN_WIDTH << "x" << SCREEN_HEIGHT
-                  << " (real desktop space – move windows & mouse across)\n";
-    else
-        std::cout << SCREEN_WIDTH << "x" << SCREEN_HEIGHT << " (mirror)\n";
-    std::cout << COL_RESET;
+    mivaraStatWrite(
+        std::string(COL_GREEN) +
+        "Extended desktop active:\n"
+        "  Sender:   " + std::to_string(SCREEN_WIDTH) + "x" +
+        std::to_string(SCREEN_HEIGHT) + "\n"
+        "  Receiver: " + std::to_string(RECV_WIDTH) + "x" +
+        std::to_string(RECV_HEIGHT) + "\n"
+        "  Layout:   " + modeLabel + "\n"
+        "  Total:    " + std::to_string(SCREEN_WIDTH) + "x" +
+        std::to_string(SCREEN_HEIGHT) +
+        (DISPLAY_MODE == MODE_TRUE_EXTEND
+             ? " (real desktop space – move windows & mouse across)"
+             : " (mirror)") +
+        COL_RESET);
 
     /* ── Encoder for coded streams (raw passes through untouched) ── */
     Encoder encoder;
@@ -2197,8 +2669,8 @@ int main(int argc, char* argv[])
 
         std::string enc_err = encoder.open(enc_cfg);
         if (!enc_err.empty()) {
-            std::cerr << COL_RED << "Encoder open failed: " << enc_err
-                      << "\n" << COL_RESET;
+            mivaraStatErrWrite(std::string(COL_RED) +
+                               "Encoder open failed: " + enc_err + COL_RESET);
             emitStatError("encoder_open_failed");
             if (PORTS_SOCK_VALID(g_ports_sock)) ports_remote_disconnect(g_ports_sock);
 #ifdef _WIN32
@@ -2208,28 +2680,29 @@ int main(int argc, char* argv[])
         }
         g_enc_impl = encoder.implName();
         g_enc_hw   = encoder.isHw();
-        std::cout << COL_GREEN << "Using encoder: " << g_enc_impl
-                  << (g_enc_hw ? " (hw)" : " (sw)")
-                  << " quality=" << g_quality
-                  << " gop=" << encoder.gopFrames()
-                  << COL_RESET << "\n" << std::flush;
+        mivaraStatWrite(std::string(COL_GREEN) + "Using encoder: " +
+                        g_enc_impl + (g_enc_hw ? " (hw)" : " (sw)") +
+                        " quality=" + std::to_string(g_quality) +
+                        " gop=" + std::to_string(encoder.gopFrames()) +
+                        COL_RESET);
     } else {
-        std::cout << COL_GREEN << "Using raw transport" << COL_RESET
-                  << "\n" << std::flush;
+        mivaraStatWrite(std::string(COL_GREEN) + "Using raw transport" +
+                        COL_RESET);
     }
 
     /* From here on the socket is non-blocking: the streaming loop only sends,
      * and exact byte counts are what make a stalled-link retry safe. */
     if (!conn.setNonBlocking()) {
-        std::cerr << COL_RED
-                  << "Cannot switch the stream socket to non-blocking\n"
-                  << COL_RESET;
+        mivaraStatErrWrite(std::string(COL_RED) +
+                           "Cannot switch the stream socket to non-blocking" +
+                           COL_RESET);
         emitStatError("socket_nonblocking_failed");
         cleanupSockets();
         return 1;
     }
 
-    std::cout << COL_GREEN << "Streaming – Ctrl+C to stop\n" << COL_RESET;
+    mivaraStatWrite(std::string(COL_GREEN) +
+                    "Streaming – Ctrl+C to stop" + COL_RESET);
     emitStatStart();
     /* The stdin reader already runs (started before the handshake). */
     /* Clipboard sync is admitted by the receiver only from this session's
@@ -2238,8 +2711,8 @@ int main(int argc, char* argv[])
     clip.start(sel.ip_address, (uint16_t)CLIPBOARD_PORT, g_running,
                g_clip_enabled);
     if (g_clip_enabled.load())
-        std::cout << "Clipboard sync: TCP " << CLIPBOARD_PORT << "\n"
-                  << COL_RESET;
+        mivaraStatWrite("Clipboard sync: TCP " +
+                        std::to_string(CLIPBOARD_PORT) + COL_RESET);
 
     /* ── Streaming loop ── */
     auto       frame_dur   = std::chrono::microseconds(1000000 / TARGET_FPS);
@@ -2261,13 +2734,16 @@ int main(int argc, char* argv[])
      * frozen from the moment the desktop went quiet. */
     auto emitPeriodicStats = [&]() {
         auto now  = std::chrono::steady_clock::now();
-        auto secs = std::chrono::duration_cast<std::chrono::seconds>(
-                        now - last_stats).count();
-        if (secs < STATS_INTERVAL_SEC) return;
-        showStats(frames_sent, secs, total_bytes);
-        double ifps = secs > 0 ? (double)stat_frames / (double)secs : 0.0;
-        long ikbps = (long)((double)stat_bytes / 1024.0 /
-                            (double)(secs > 0 ? secs : 1));
+        const double interval_s =
+            std::chrono::duration<double>(now - last_stats).count();
+        if (interval_s < STATS_INTERVAL_SEC) return;
+        const double secs = interval_s > 0 ? interval_s : 1.0;
+        /* Console summary uses the interval counters, not session totals. */
+        showStats(stat_frames, secs, stat_bytes);
+        const double ifps = (double)stat_frames / secs;
+        /* kbps is kbit/s, matching the SETP applied line and the GUI. */
+        const long ikbps =
+            (long)((double)stat_bytes * 8.0 / secs / 1000.0 + 0.5);
         long tsec = (long)std::chrono::duration_cast<std::chrono::seconds>(
                         now - sess_start).count();
         emitStatLine(tsec, frames_sent, ifps, ikbps);
@@ -2288,15 +2764,17 @@ int main(int argc, char* argv[])
         std::string why;
         if (startDdaCapture(why)) {
             use_dda = true;
-            std::cout << COL_GREEN << "[capture] DXGI Desktop Duplication "
-                      << ddaWidth() << "x" << ddaHeight() << " active\n"
-                      << COL_RESET;
+            mivaraStatWrite(std::string(COL_GREEN) +
+                            "[capture] DXGI Desktop Duplication " +
+                            std::to_string(ddaWidth()) + "x" +
+                            std::to_string(ddaHeight()) + " active" +
+                            COL_RESET);
         } else {
             /* MIVARA_CAPTURE=gdi must not be retried; a real failure is. */
             dda_ever = captureDdaAllowed();
-            std::cout << COL_YELLOW << "[capture] Desktop Duplication "
-                      << "unavailable (" << why << ") – GDI capture\n"
-                      << COL_RESET;
+            mivaraStatWrite(std::string(COL_YELLOW) +
+                            "[capture] Desktop Duplication unavailable (" + why +
+                            ") – GDI capture" + COL_RESET);
         }
     }
     /* Frame pacing: a frame may be sent once per frame_dur. The ddaWait()
@@ -2363,9 +2841,9 @@ int main(int argc, char* argv[])
                         enc_cfg.chroma_444  = g_chroma_444;
                         std::string enc_err = encoder.open(enc_cfg);
                         if (!enc_err.empty()) {
-                            std::cerr << COL_RED
-                                      << "Encoder rebuild failed: " << enc_err
-                                      << "\n" << COL_RESET;
+                            mivaraStatErrWrite(std::string(COL_RED) +
+                                               "Encoder rebuild failed: " +
+                                               enc_err + COL_RESET);
                             emitStatError("encoder_rebuild_failed");
                             break;
                         }
@@ -2385,20 +2863,23 @@ int main(int argc, char* argv[])
                         if (!conn.sendAll(&marker, 4) ||
                             !conn.sendAll(&ctype, 4) ||
                             !conn.sendAll(&rs, sizeof(rs))) {
-                            std::cerr << COL_RED << "Reconfig notify failed\n"
-                                      << COL_RESET;
+                            mivaraStatErrWrite(std::string(COL_RED) +
+                                               "Reconfig notify failed" +
+                                               COL_RESET);
                             emitStatError("reconfig_notify_failed");
                             break;
                         }
                     }
-                    std::cout << COL_GREEN << "Reconfigured: codec="
-                              << codecToString(g_codec)
-                              << " quality=" << g_quality
-                              << " bitrate=" << g_bitrate_kbps
-                              << " fps=" << TARGET_FPS
-                              << " scale=" << g_scale_pct
-                              << " chroma=" << (g_chroma_444 ? "444" : "420")
-                              << "\n" << COL_RESET;
+                    std::string msg =
+                        std::string(COL_GREEN) + "Reconfigured: codec=" +
+                        codecToString(g_codec) +
+                        " quality=" + std::to_string(g_quality) +
+                        " bitrate=" + std::to_string(g_bitrate_kbps) +
+                        " fps=" + std::to_string(TARGET_FPS) +
+                        " scale=" + std::to_string(g_scale_pct) +
+                        " chroma=" + (g_chroma_444 ? "444" : "420") +
+                        COL_RESET;
+                    mivaraStatWrite(msg);
                     double elapsed = std::chrono::duration<double>(
                         std::chrono::steady_clock::now() - sess_start).count();
                     long kbps_now = elapsed > 0
@@ -2425,9 +2906,9 @@ int main(int argc, char* argv[])
         if (DISPLAY_MODE == MODE_TRUE_EXTEND && (loop_ticks & 31) == 0) {
             int nx = 0, ny = 0, nw = 0, nh = 0;
             if (!vddFindMonitorRect(g_cap_device, nx, ny, nw, nh)) {
-                std::cerr << COL_RED
-                          << "\nVirtual display is gone – ending session\n"
-                          << COL_RESET;
+                mivaraStatErrWrite(std::string(COL_RED) +
+                                   "Virtual display is gone – ending session" +
+                                   COL_RESET);
                 emitStatError("vdd_lost");
                 break;
             }
@@ -2448,9 +2929,9 @@ int main(int argc, char* argv[])
                     enc_cfg.src_height = SCREEN_HEIGHT;
                     std::string enc_err = encoder.open(enc_cfg);
                     if (!enc_err.empty()) {
-                        std::cerr << COL_RED
-                                  << "Encoder rebuild failed: " << enc_err
-                                  << "\n" << COL_RESET;
+                        mivaraStatErrWrite(std::string(COL_RED) +
+                                           "Encoder rebuild failed: " +
+                                           enc_err + COL_RESET);
                         emitStatError("encoder_rebuild_failed");
                         break;
                     }
@@ -2465,14 +2946,15 @@ int main(int argc, char* argv[])
                 if (!conn.sendAll(&marker, 4) ||
                     !conn.sendAll(&ctype, 4) ||
                     !conn.sendAll(&rs, sizeof(rs))) {
-                    std::cerr << COL_RED << "Resize notify failed\n"
-                              << COL_RESET;
+                    mivaraStatErrWrite(std::string(COL_RED) +
+                                       "Resize notify failed" + COL_RESET);
                     emitStatError("resize_notify_failed");
                     break;
                 }
-                std::cout << COL_GREEN << "Resolution changed → "
-                          << SCREEN_WIDTH << "x" << SCREEN_HEIGHT << "\n"
-                          << COL_RESET;
+                mivaraStatWrite(std::string(COL_GREEN) +
+                                "Resolution changed → " +
+                                std::to_string(SCREEN_WIDTH) + "x" +
+                                std::to_string(SCREEN_HEIGHT) + COL_RESET);
                 if (dda_ever) {
                     /* The duplicated output changed mode; re-open it for the
                      * new size instead of dropping to GDI for the session.
@@ -2487,10 +2969,10 @@ int main(int argc, char* argv[])
                         use_dda = false;
                         next_dda_retry = std::chrono::steady_clock::now() +
                                          std::chrono::seconds(5);
-                        std::cout << COL_YELLOW
-                                  << "[capture] Desktop Duplication reopen "
-                                  << "failed (" << why << ") – GDI capture\n"
-                                  << COL_RESET;
+                        mivaraStatWrite(std::string(COL_YELLOW) +
+                                        "[capture] Desktop Duplication reopen "
+                                        "failed (" + why + ") – GDI capture" +
+                                        COL_RESET);
                     }
                 }
                 continue;   /* skip this partial frame */
@@ -2510,9 +2992,10 @@ int main(int argc, char* argv[])
                 next_tick = std::chrono::steady_clock::now();
                 next_dda_retry = std::chrono::steady_clock::time_point{};
                 dda_retry_delay = std::chrono::seconds(2);
-                std::cout << COL_GREEN << "[capture] Desktop Duplication "
-                          << "reopened " << ddaWidth() << "x" << ddaHeight()
-                          << "\n" << COL_RESET;
+                mivaraStatWrite(std::string(COL_GREEN) +
+                                "[capture] Desktop Duplication reopened " +
+                                std::to_string(ddaWidth()) + "x" +
+                                std::to_string(ddaHeight()) + COL_RESET);
             } else {
                 next_dda_retry = std::chrono::steady_clock::now() +
                                  dda_retry_delay;
@@ -2549,9 +3032,9 @@ int main(int argc, char* argv[])
                     use_dda = false;
                     next_dda_retry = now + std::chrono::seconds(2);
                     dda_retry_delay = std::chrono::seconds(2);
-                    std::cout << COL_YELLOW << "[capture] Desktop Duplication "
-                              << "lost – GDI capture\n" << COL_RESET
-                              << std::flush;
+                    mivaraStatWrite(std::string(COL_YELLOW) +
+                                    "[capture] Desktop Duplication lost – "
+                                    "GDI capture" + COL_RESET);
                     break;
                 }
                 if (r == 0) break;      /* timeout: nothing changed */
@@ -2578,9 +3061,9 @@ int main(int argc, char* argv[])
                 next_dda_retry = std::chrono::steady_clock::now() +
                                  std::chrono::seconds(2);
                 dda_retry_delay = std::chrono::seconds(2);
-                std::cout << COL_YELLOW << "[capture] Desktop Duplication "
-                          << "returned no pixels – GDI capture\n"
-                          << COL_RESET << std::flush;
+                mivaraStatWrite(std::string(COL_YELLOW) +
+                                "[capture] Desktop Duplication returned no "
+                                "pixels – GDI capture" + COL_RESET);
             } else if (use_dda) {
                 /* Static desktop and a still cursor: nothing to encode. A
                  * tiny control packet keeps the receiver's 30 s read timeout
@@ -2617,8 +3100,8 @@ int main(int argc, char* argv[])
             if (g_running &&
                 now - capture_fail_since < std::chrono::seconds(3)) {
                 if (capture_misses++ == 0)
-                    std::cerr << COL_YELLOW
-                              << "Capture failed – retrying\n" << COL_RESET;
+                    mivaraStatErrWrite(std::string(COL_YELLOW) +
+                                       "Capture failed – retrying" + COL_RESET);
                 std::this_thread::sleep_for(frame_dur);
                 continue;
             }
@@ -2637,8 +3120,8 @@ int main(int argc, char* argv[])
                     ? encoder.encodeBGR24(captured.pixels, captured.stride, au)
                     : encoder.encode(captured.pixels, au);
             if (!enc_err.empty()) {
-                std::cerr << COL_RED << "Encode failed: " << enc_err
-                          << "\n" << COL_RESET;
+                mivaraStatErrWrite(std::string(COL_RED) +
+                                   "Encode failed: " + enc_err + COL_RESET);
                 emitStatError("encode_failed");
                 break;
             }
@@ -2646,7 +3129,8 @@ int main(int argc, char* argv[])
                 uint32_t net_sz = htonl((uint32_t)au.size());
                 if (!conn.sendAll(&net_sz, 4) ||
                     !conn.sendAll(au.data(), au.size())) {
-                    std::cerr << COL_RED << "Frame send failed\n" << COL_RESET;
+                    mivaraStatErrWrite(std::string(COL_RED) +
+                                       "Frame send failed" + COL_RESET);
                     emitStatError("send_failed");
                     break;
                 }
@@ -2665,7 +3149,8 @@ int main(int argc, char* argv[])
             uint32_t net_sz = htonl(send_size);
             if (!conn.sendAll(&net_sz, 4) ||
                 !conn.sendAll(send_ptr, send_size)) {
-                std::cerr << COL_RED << "Frame send failed\n" << COL_RESET;
+                mivaraStatErrWrite(std::string(COL_RED) +
+                                   "Frame send failed" + COL_RESET);
                 emitStatError("send_failed");
                 break;
             }
@@ -2713,23 +3198,27 @@ int main(int argc, char* argv[])
         std::chrono::steady_clock::now() - sess_start).count();
     float total_mb = (float)total_bytes / (1024.0f * 1024.0f);
 
-    std::cout << COL_CYAN << COL_BOLD
-              << "\n========================================\n"
-                 "  SESSION STATISTICS\n"
-                 "========================================\n" << COL_RESET
-              << "  Mode       : " << modeLabel << "\n"
-              << "  Source res : " << SCREEN_WIDTH  << "x" << SCREEN_HEIGHT << "\n"
-              << "  Recv res   : " << RECV_WIDTH    << "x" << RECV_HEIGHT   << "\n"
-              << "  Frames     : " << frames_sent << "\n"
-              << "  Duration   : " << total_s << " s\n";
-    if (total_s > 0)
-        std::cout << "  Avg FPS    : " << frames_sent / total_s << "\n"
-                  << "  Data       : " << std::fixed << std::setprecision(2)
-                                       << total_mb << " MB\n"
-                  << "  Avg BW     : " << total_mb / (float)total_s
-                                       << " MB/s\n";
-    std::cout << COL_CYAN << "========================================\n"
-              << COL_RESET;
+    {
+        std::ostringstream os;
+        os << COL_CYAN << COL_BOLD
+           << "\n========================================\n"
+              "  SESSION STATISTICS\n"
+              "========================================\n" << COL_RESET
+           << "  Mode       : " << modeLabel << "\n"
+           << "  Source res : " << SCREEN_WIDTH  << "x" << SCREEN_HEIGHT << "\n"
+           << "  Recv res   : " << RECV_WIDTH    << "x" << RECV_HEIGHT   << "\n"
+           << "  Frames     : " << frames_sent << "\n"
+           << "  Duration   : " << total_s << " s\n";
+        if (total_s > 0)
+            os << "  Avg FPS    : " << frames_sent / total_s << "\n"
+               << "  Data       : " << std::fixed << std::setprecision(2)
+                                    << total_mb << " MB\n"
+               << "  Avg BW     : " << total_mb / (float)total_s
+                                    << " MB/s\n";
+        os << COL_CYAN << "========================================\n"
+           << COL_RESET;
+        mivaraStatWrite(os.str());
+    }
 
     emitStatStop((long)total_s, frames_sent);
 

@@ -19,6 +19,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <errno.h>
+#include <ctype.h>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -54,6 +55,8 @@
 #include <iomanip>
 #include <fstream>
 #include <algorithm>
+#include <map>
+#include <unordered_map>
 #include <atomic>
 #include <chrono>
 #include <iostream>
@@ -202,11 +205,13 @@ static void ports_set_nonblocking(int sock)
 #endif
 }
 
-static int recv_all_stop(int sock, void *buf, size_t size, ports_stop_fn stop)
+static int recv_all_stop(int sock, void *buf, size_t size, ports_stop_fn stop,
+                         std::chrono::milliseconds timeout =
+                             std::chrono::milliseconds(30000))
 {
     char *p = (char *)buf;
     size_t got = 0;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (got < size)
     {
         int n;
@@ -580,24 +585,35 @@ static void parse_hex_ipv4(const std::string &s, uint8_t out[16])
 
 static void parse_hex_ipv6(const std::string &s, uint8_t out[16])
 {
-    // Format: 00000000000000000000000000000000 (32 hex chars)
-    for (int i = 0; i < 16; i++)
+    /* /proc/net/tcp6 prints four host-order 32-bit words as 8 hex digits
+     * each (%08X%08X%08X%08X).  On little-endian hosts one word's bytes in
+     * the printed number are reversed relative to its in-memory order, so
+     * reverse each 4-byte group to recover the network-order bytes. */
+    for (int word = 0; word < 4; word++)
     {
-        char byte_str[3] = {s[i * 2], s[i * 2 + 1], '\0'};
-        out[i] = (uint8_t)strtoul(byte_str, nullptr, 16);
+        uint32_t n = (uint32_t)strtoul(s.substr((size_t)word * 8, 8).c_str(),
+                                       nullptr, 16);
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+        out[word * 4 + 0] = (uint8_t)((n >> 24) & 0xFF);
+        out[word * 4 + 1] = (uint8_t)((n >> 16) & 0xFF);
+        out[word * 4 + 2] = (uint8_t)((n >> 8) & 0xFF);
+        out[word * 4 + 3] = (uint8_t)(n & 0xFF);
+#else
+        out[word * 4 + 0] = (uint8_t)(n & 0xFF);
+        out[word * 4 + 1] = (uint8_t)((n >> 8) & 0xFF);
+        out[word * 4 + 2] = (uint8_t)((n >> 16) & 0xFF);
+        out[word * 4 + 3] = (uint8_t)((n >> 24) & 0xFF);
+#endif
     }
 }
 
-struct PidInode
-{
-    uint32_t pid;
-    uint64_t inode;
-};
+using InodePidMap = std::unordered_map<uint64_t, uint32_t>;
 
 /* Build a map inode-to-pid by scanning proc-pid-fd - OPTIMIZED VERSION */
-static std::vector<PidInode> build_inode_map()
+static InodePidMap build_inode_map()
 {
-    std::vector<PidInode> map;
+    InodePidMap map;
     DIR *proc = opendir("/proc");
     if (!proc)
     {
@@ -640,12 +656,15 @@ static std::vector<PidInode> build_inode_map()
                 continue;
             link_target[len] = '\0';
 
-            // Check for socket inode pattern: socket:[12345]
+            // Check for socket inode pattern: socket:[12345].  A process can
+            // own several sockets; keep every inode (emplace deduplicates
+            // the same fd/socket seen more than once).
             if (strncmp(link_target, "socket:[", 8) == 0)
             {
-                uint64_t inode = strtoull(link_target + 8, NULL, 10);
-                map.push_back({(uint32_t)pid, inode});
-                break; // Found one socket for this PID, move to next PID
+                char *inode_end = NULL;
+                uint64_t inode = (uint64_t)strtoull(link_target + 8, &inode_end, 10);
+                if (inode > 0 && inode_end && *inode_end == ']')
+                    map.emplace(inode, (uint32_t)pid);
             }
         }
         closedir(fd_dir);
@@ -656,20 +675,16 @@ static std::vector<PidInode> build_inode_map()
     return map;
 }
 
-static uint32_t inode_to_pid(const std::vector<PidInode> &map, uint64_t inode)
+static uint32_t inode_to_pid(const InodePidMap &map, uint64_t inode)
 {
-    for (const auto &e : map)
-    {
-        if (e.inode == inode)
-            return e.pid;
-    }
-    return 0;
+    auto it = map.find(inode);
+    return (it == map.end()) ? 0 : it->second;
 }
 
 static std::vector<PortEntry> parse_proc_net(const char *path,
                                              uint8_t proto,
                                              bool is_v6,
-                                             const std::vector<PidInode> &imap)
+                                             const InodePidMap &imap)
 {
     std::vector<PortEntry> out;
     std::ifstream f(path);
@@ -698,13 +713,15 @@ static std::vector<PortEntry> parse_proc_net(const char *path,
             continue;
         }
 
-        // Skip the 4 fields: tx_queue rx_queue tr tm->when
+        /* Fields after the state column:
+         *   tx_queue:rx_queue  tr:tm->when  retrnsmt  uid  timeout  inode  refcount
+         * Skip the first five tokens, then read the inode. */
         std::string drop;
-        for (int i = 0; i < 4; i++)
+        for (int i = 0; i < 5; i++)
             ss >> drop;
 
         std::string inode_str;
-        ss >> drop >> drop >> inode_str; // retrnsmt uid timeout inode
+        ss >> inode_str; // inode (refcount follows)
 
         // Parse local address and port
         auto colon = local.find(':');
@@ -818,13 +835,193 @@ static std::string macos_process_name(pid_t pid)
     return std::string(path);
 }
 
+static uint8_t macos_tcp_state_from_name(const std::string &raw)
+{
+    std::string st;
+    for (char c : raw)
+    {
+        if (c == '_')
+            continue;
+        st.push_back((char)toupper((unsigned char)c));
+    }
+    if (st == "LISTEN" || st == "LISTENING")
+        return PSTATE_LISTEN;
+    if (st == "ESTABLISHED")
+        return PSTATE_ESTABLISHED;
+    if (st == "SYNSENT")
+        return PSTATE_SYN_SENT;
+    /* lsof reports SYN_RECV on some dialects (the man page names SYN_RCDV);
+     * underscores are stripped above, and lsof's own state-string table uses
+     * SYN_RECV. Accept the observed and documented spellings. */
+    if (st == "SYNRECV" || st == "SYNRCVD" || st == "SYNRECEIVED" ||
+        st == "SYNRCDV" || st == "SYNRCD")
+        return PSTATE_SYN_RECV;
+    if (st == "FINWAIT1")
+        return PSTATE_FIN_WAIT1;
+    if (st == "FINWAIT2")
+        return PSTATE_FIN_WAIT2;
+    if (st == "TIMEWAIT")
+        return PSTATE_TIME_WAIT;
+    if (st == "CLOSEWAIT")
+        return PSTATE_CLOSE_WAIT;
+    if (st == "LASTACK")
+        return PSTATE_LAST_ACK;
+    if (st == "CLOSING")
+        return PSTATE_CLOSING;
+    if (st == "CLOSED" || st == "CLOSE")
+        return PSTATE_CLOSE;
+    return PSTATE_UNKNOWN;
+}
+
+/* Parse a lsof T field line (leading 'T' already removed).  lsof emits
+ * tokens such as "ST=LISTEN" (or "TST=LISTEN"); later T fields may carry
+ * queue counters we do not need. */
+static bool macos_parse_tcp_state_line(const char *content, uint8_t *out)
+{
+    std::string s(content ? content : "");
+    size_t pos = 0;
+    while (pos < s.size())
+    {
+        size_t end = s.find_first_of(" \t\r\n", pos);
+        if (end == std::string::npos)
+            end = s.size();
+        std::string tok = s.substr(pos, end - pos);
+        if (tok.compare(0, 3, "ST=") == 0)
+        {
+            if (out)
+                *out = macos_tcp_state_from_name(tok.substr(3));
+            return true;
+        }
+        if (tok.compare(0, 4, "TST=") == 0)
+        {
+            if (out)
+                *out = macos_tcp_state_from_name(tok.substr(4));
+            return true;
+        }
+        pos = end;
+        while (pos < s.size() && isspace((unsigned char)s[pos]))
+            pos++;
+    }
+    return false;
+}
+
+/* Parse a single lsof endpoint ("host:port", IPv6 as "[addr]:port") into
+ * bytes and port.  Wildcard hosts ("*" or empty) map to an all-zero IP.
+ * `type_ver` is the address family from lsof's TYPE field (4 or 6, 0 when
+ * unknown): lsof prints both IPv4 INADDR_ANY and IPv6 IN6_IS_ADDR_UNSPECIFIED
+ * as "*", so only TYPE distinguishes an IPv6 wildcard from an IPv4 one. */
+static bool macos_parse_endpoint(const std::string &ep, uint8_t *ip,
+                                 uint8_t *ip_ver, uint16_t *port,
+                                 uint8_t type_ver)
+{
+    auto colon = ep.rfind(':');
+    if (colon == std::string::npos)
+        return false;
+
+    std::string host = ep.substr(0, colon);
+    std::string port_str = ep.substr(colon + 1);
+    char *endptr = nullptr;
+    long parsed_port = strtol(port_str.c_str(), &endptr, 10);
+    if (parsed_port < 0 || parsed_port > 65535 || !endptr || *endptr != '\0')
+        return false;
+
+    bool has_brackets = host.size() >= 2 && host.front() == '[' && host.back() == ']';
+    if (has_brackets)
+        host = host.substr(1, host.size() - 2);
+
+    const bool wildcard = (host == "*" || host.empty());
+    const bool colon_host = (host.find(':') != std::string::npos);
+    if (has_brackets || colon_host || type_ver == 6)
+    {
+        *ip_ver = 6;
+        if (wildcard)
+        {
+            memset(ip, 0, 16);
+        }
+        else if (has_brackets || colon_host)
+        {
+            auto pct = host.find('%'); // strip scope id (fe80::1%lo0)
+            if (pct != std::string::npos)
+                host = host.substr(0, pct);
+            if (inet_pton(AF_INET6, host.c_str(), ip) != 1)
+                memset(ip, 0, 16);
+        }
+        else
+        {
+            /* lsof labels an AF_INET6 socket carrying a v4-mapped address
+             * (e.g. a dual-stack listener) tIPv6 but prints the dotted IPv4
+             * form; encode it as ::ffff:a.b.c.d like Windows/Linux tables. */
+            uint8_t v4[4] = {};
+            memset(ip, 0, 16);
+            if (inet_pton(AF_INET, host.c_str(), v4) == 1)
+            {
+                ip[10] = 0xff;
+                ip[11] = 0xff;
+                memcpy(ip + 12, v4, 4);
+            }
+        }
+    }
+    else
+    {
+        *ip_ver = 4;
+        if (wildcard || inet_pton(AF_INET, host.c_str(), ip) != 1)
+            memset(ip, 0, 4);
+    }
+    *port = (uint16_t)parsed_port;
+    return true;
+}
+
+/* Parse an lsof n field: "local" for listeners/UDP, "local->remote" for
+ * connected sockets.  A missing remote end stays empty. */
+static bool macos_parse_address(const std::string &raw, uint8_t type_ver,
+                                PortEntry &e)
+{
+    std::string addr = raw;
+    while (!addr.empty() &&
+           (addr.back() == '\n' || addr.back() == '\r' || addr.back() == ' '))
+        addr.pop_back();
+
+    auto arrow = addr.find("->");
+    std::string local = (arrow == std::string::npos)
+                            ? addr
+                            : addr.substr(0, arrow);
+    auto local_colon = local.rfind(':');
+    std::string local_host = (local_colon == std::string::npos)
+                                 ? local
+                                 : local.substr(0, local_colon);
+    const bool local_wildcard = (local_host == "*" || local_host.empty());
+    if (!macos_parse_endpoint(local, e.local_ip, &e.ip_ver, &e.local_port,
+                              type_ver))
+        return false;
+
+    if (arrow != std::string::npos)
+    {
+        std::string remote = addr.substr(arrow + 2);
+        uint8_t remote_ver = 0;
+        uint16_t remote_port = 0;
+        if (macos_parse_endpoint(remote, e.remote_ip, &remote_ver,
+                                 &remote_port, type_ver))
+        {
+            e.remote_port = remote_port;
+            /* Keep the remote's parsed family: when lsof omitted TYPE and the
+             * local side is "*", an explicit remote address is the only
+             * family evidence we have. */
+            if (type_ver == 0 && local_wildcard && remote_ver != 0)
+                e.ip_ver = remote_ver;
+        }
+    }
+    return true;
+}
+
 static std::vector<PortEntry> collect_ports_macos(uint8_t proto_filter)
 {
     std::vector<PortEntry> out;
     DEBUG_PRINT("Collecting ports on macOS, filter=%d", proto_filter);
 
-    // Use lsof with machine-readable output
-    std::string cmd = "lsof -nP -F pcnP ";
+    // Use lsof with machine-readable output.  P gives the protocol (TCP/UDP),
+    // T gives the TCP state (TST=...), t gives TYPE (IPv4/IPv6), and f
+    // delimits each socket record.
+    std::string cmd = "lsof -nP -F pctnPTf ";
     if (proto_filter == 0)
     {
         cmd += "-iTCP -sTCP:LISTEN";
@@ -835,7 +1032,10 @@ static std::vector<PortEntry> collect_ports_macos(uint8_t proto_filter)
     }
     else
     {
-        cmd += "-iTCP -sTCP:LISTEN -iUDP";
+        /* -sTCP:LISTEN would exclude UDP too (lsof applies the state
+         * inclusion list to all network files), so list both protocols;
+         * the T fields carry the real TCP state. */
+        cmd += "-iTCP -iUDP";
     }
     cmd += " 2>/dev/null";
 
@@ -846,108 +1046,144 @@ static std::vector<PortEntry> collect_ports_macos(uint8_t proto_filter)
         return out;
     }
 
-    std::map<pid_t, std::string> process_names;
     std::map<pid_t, std::vector<PortEntry>> entries_by_pid;
 
     char line[1024];
-    PortEntry current;
-    memset(&current, 0, sizeof(current));
-    bool in_entry = false;
     pid_t current_pid = 0;
+    std::string current_cmd;
+    std::vector<PortEntry> file_entries;
+    std::vector<std::string> file_names;
+    uint8_t file_proto = 0;
+    uint8_t file_state = PSTATE_UNKNOWN;
+    uint8_t file_type = 0; /* 4 or 6 from lsof 't' (IPv4/IPv6) */
+    bool file_has_proto = false;
+
+    auto copy_process_name = [&](PortEntry &e) {
+        memset(e.process, 0, sizeof(e.process));
+        if (!current_cmd.empty())
+        {
+            strncpy(e.process, current_cmd.c_str(), sizeof(e.process) - 1);
+            e.process[sizeof(e.process) - 1] = '\0';
+        }
+    };
+
+    auto finalize_file = [&]() {
+        for (const auto &e : file_entries)
+        {
+            if (current_pid > 0 && (e.proto == proto_filter || proto_filter == 2))
+                entries_by_pid[current_pid].push_back(e);
+        }
+        file_entries.clear();
+        file_names.clear();
+    };
 
     while (fgets(line, sizeof(line), fp))
     {
-        if (line[0] == 'p')
+        const char field = line[0];
+        if (field == 'p')
         { // PID
-            if (in_entry && current_pid > 0)
-            {
-                if (current.proto == proto_filter || proto_filter == 2)
-                {
-                    entries_by_pid[current_pid].push_back(current);
-                }
-            }
-
-            memset(&current, 0, sizeof(current));
-            current_pid = atoi(line + 1);
-            current.pid = current_pid;
-            in_entry = true;
+            finalize_file();
+            current_pid = (pid_t)atoi(line + 1);
+            current_cmd.clear();
+            file_proto = 0;
+            file_state = PSTATE_UNKNOWN;
+            file_type = 0;
+            file_has_proto = false;
         }
-        else if (line[0] == 'c' && in_entry)
+        else if (field == 'c')
         { // Command
-            strncpy(current.process, line + 1, sizeof(current.process) - 1);
-            current.process[sizeof(current.process) - 1] = '\0';
-            process_names[current_pid] = current.process;
-        }
-        else if (line[0] == 'n' && in_entry)
-        { // Name (address:port)
-            char *name = line + 1;
-            char *colon = strrchr(name, ':');
-            if (colon)
+            current_cmd = line + 1;
+            while (!current_cmd.empty() &&
+                   (current_cmd.back() == '\n' || current_cmd.back() == '\r'))
+                current_cmd.pop_back();
+            for (auto &e : file_entries)
             {
-                *colon = '\0';
-                char *port_str = colon + 1;
-
-                // Parse port
-                char *endptr;
-                long port = strtol(port_str, &endptr, 10);
-                if (*endptr == '\0' || *endptr == ' ')
+                e.pid = (uint32_t)current_pid;
+                copy_process_name(e);
+            }
+        }
+        else if (field == 'f')
+        { // New open file: flush the previous socket record
+            finalize_file();
+            file_proto = 0;
+            file_state = PSTATE_UNKNOWN;
+            file_type = 0;
+            file_has_proto = false;
+        }
+        else if (field == 'n')
+        { // Name (address:port): one record per socket
+            PortEntry e = {};
+            e.pid = (uint32_t)current_pid;
+            e.proto = file_proto;
+            e.state = (file_proto == 0 && file_state != PSTATE_UNKNOWN)
+                          ? file_state
+                          : PSTATE_UNKNOWN;
+            copy_process_name(e);
+            std::string raw = line + 1;
+            if (macos_parse_address(raw, file_type, e))
+            {
+                file_entries.push_back(e);
+                file_names.push_back(raw);
+            }
+        }
+        else if (field == 't')
+        { // Type: IPv4 / IPv6.  lsof prints "*" for both IPv4 and IPv6
+          // wildcards, so the name alone cannot tell the address family.
+            uint8_t ver = 0;
+            if (strncmp(line + 1, "IPv4", 4) == 0)
+                ver = 4;
+            else if (strncmp(line + 1, "IPv6", 4) == 0)
+                ver = 6;
+            if (ver != 0 && ver != file_type)
+            {
+                file_type = ver;
+                /* On lsof builds that emit t after n, re-parse each buffered
+                 * name so a "*:port" endpoint picks up the real family. */
+                for (size_t i = 0;
+                     i < file_entries.size() && i < file_names.size(); i++)
+                    macos_parse_address(file_names[i], file_type,
+                                        file_entries[i]);
+            }
+        }
+        else if (field == 'P')
+        { // Protocol: TCP or UDP.  A repeated P without an f boundary marks
+          // the next socket record on lsof builds that omit f.
+            if (file_has_proto)
+            {
+                finalize_file();
+                file_state = PSTATE_UNKNOWN;
+                file_type = 0;
+            }
+            file_has_proto = true;
+            file_proto = 0;
+            if (strncmp(line + 1, "UDP", 3) == 0)
+                file_proto = 1;
+            for (auto &e : file_entries)
+            {
+                e.proto = file_proto;
+                if (file_proto == 1)
+                    e.state = PSTATE_UNKNOWN;
+                else if (file_state != PSTATE_UNKNOWN)
+                    e.state = file_state;
+            }
+        }
+        else if (field == 'T')
+        { // TCP state (TST=LISTEN / ESTABLISHED / ...); other TPI fields
+          // (queues, options) also start with 'T' and must not clear it.
+            uint8_t st = PSTATE_UNKNOWN;
+            if (macos_parse_tcp_state_line(line + 1, &st))
+            {
+                file_state = st;
+                for (auto &e : file_entries)
                 {
-                    current.local_port = (uint16_t)port;
-                }
-
-                // Parse IP address
-                if (strchr(name, '['))
-                { // IPv6
-                    current.ip_ver = 6;
-                    char *ip_start = strchr(name, '[') + 1;
-                    char *ip_end = strchr(ip_start, ']');
-                    if (ip_end)
-                    {
-                        *ip_end = '\0';
-                        inet_pton(AF_INET6, ip_start, current.local_ip);
-                    }
-                }
-                else
-                { // IPv4
-                    current.ip_ver = 4;
-                    inet_pton(AF_INET, name, current.local_ip);
-                }
-
-                // Determine protocol from name
-                if (strstr(name, "UDP") || strstr(port_str, "UDP"))
-                {
-                    current.proto = 1;
-                }
-                else
-                {
-                    current.proto = 0;
-                }
-
-                // Set state for TCP
-                if (current.proto == 0)
-                {
-                    if (strstr(port_str, "LISTEN"))
-                    {
-                        current.state = PSTATE_LISTEN;
-                    }
-                    else if (strstr(port_str, "ESTABLISHED"))
-                    {
-                        current.state = PSTATE_ESTABLISHED;
-                    }
+                    if (e.proto == 0)
+                        e.state = st;
                 }
             }
         }
     }
 
-    // Add last entry
-    if (in_entry && current_pid > 0)
-    {
-        if (current.proto == proto_filter || proto_filter == 2)
-        {
-            entries_by_pid[current_pid].push_back(current);
-        }
-    }
-
+    finalize_file();
     pclose(fp);
 
     // Collect all entries
@@ -1037,20 +1273,161 @@ static bool ports_token_live(const uint8_t token[32])
     return false;
 }
 
-void ports_service_handle_client(int client_sock, ports_stop_fn should_stop)
+/* ─── Per-source admission control / worker tracking (8083) ──────
+ * The token read happens before authentication, so a silent connection
+ * must neither pin a worker nor block the accept loop.  Limit the auth
+ * wait and bound concurrent sessions/connections per source address and
+ * in total. */
+static constexpr std::chrono::milliseconds PORTS_AUTH_TIMEOUT{2000};
+static constexpr int PORTS_MAX_CLIENTS = 8;
+static constexpr int PORTS_MAX_PER_SOURCE = 4;
+static constexpr int PORTS_MAX_AUTH_PER_SOURCE = 2;
+static constexpr double PORTS_RATE_BURST = 12.0;
+static constexpr double PORTS_RATE_PER_SEC = 2.0;
+
+struct PortsSourceState
+{
+    int active = 0; /* sessions from this source */
+    int auth = 0;   /* sessions still reading/verifying the token */
+    double tokens = PORTS_RATE_BURST;
+    std::chrono::steady_clock::time_point last_refill{};
+    std::chrono::steady_clock::time_point last_seen{};
+};
+
+struct PortsClientTracker
+{
+    std::mutex mtx;
+    std::condition_variable cv;
+    int active = 0; /* total active workers */
+    std::map<uint32_t, PortsSourceState> sources;
+};
+
+/* Admission result; its destructor releases the slot exactly once. */
+struct PortsClientSlot
+{
+    std::shared_ptr<PortsClientTracker> tracker;
+    uint32_t source = 0;
+    bool active = false;
+    bool auth = false;
+
+    PortsClientSlot() = default;
+    PortsClientSlot(const PortsClientSlot &) = delete;
+    PortsClientSlot &operator=(const PortsClientSlot &) = delete;
+    PortsClientSlot(PortsClientSlot &&o) noexcept
+        : tracker(std::move(o.tracker)), source(o.source),
+          active(o.active), auth(o.auth)
+    {
+        o.active = false;
+        o.auth = false;
+    }
+
+    void mark_authenticated()
+    {
+        if (!tracker || !auth)
+            return;
+        {
+            std::lock_guard<std::mutex> lk(tracker->mtx);
+            auto it = tracker->sources.find(source);
+            if (it != tracker->sources.end() && it->second.auth > 0)
+                it->second.auth--;
+            auth = false;
+        }
+        tracker->cv.notify_all();
+    }
+
+    ~PortsClientSlot()
+    {
+        if (!active || !tracker)
+            return;
+        {
+            std::lock_guard<std::mutex> lk(tracker->mtx);
+            auto it = tracker->sources.find(source);
+            if (it != tracker->sources.end())
+            {
+                if (auth && it->second.auth > 0)
+                    it->second.auth--;
+                if (it->second.active > 0)
+                    it->second.active--;
+                it->second.last_seen = std::chrono::steady_clock::now();
+            }
+            if (tracker->active > 0)
+                tracker->active--;
+        }
+        tracker->cv.notify_all();
+    }
+};
+
+static bool ports_admit_client(const std::shared_ptr<PortsClientTracker> &tracker,
+                               uint32_t source, PortsClientSlot &slot)
+{
+    if (!tracker)
+        return false;
+    const auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lk(tracker->mtx);
+        if (tracker->active >= PORTS_MAX_CLIENTS)
+            return false;
+        if (tracker->sources.size() > 64)
+        {
+            for (auto it = tracker->sources.begin();
+                 it != tracker->sources.end();)
+            {
+                if (it->second.active == 0 &&
+                    now - it->second.last_seen > std::chrono::seconds(60))
+                    it = tracker->sources.erase(it);
+                else
+                    ++it;
+            }
+        }
+        auto inserted = tracker->sources.try_emplace(source);
+        PortsSourceState &st = inserted.first->second;
+        if (inserted.second)
+        {
+            st.tokens = PORTS_RATE_BURST;
+            st.last_refill = now;
+            st.last_seen = now;
+        }
+        const double elapsed =
+            std::chrono::duration<double>(now - st.last_refill).count();
+        st.tokens = std::min(PORTS_RATE_BURST,
+                             st.tokens + elapsed * PORTS_RATE_PER_SEC);
+        st.last_refill = now;
+        st.last_seen = now;
+        if (st.active >= PORTS_MAX_PER_SOURCE ||
+            st.auth >= PORTS_MAX_AUTH_PER_SOURCE || st.tokens < 1.0)
+            return false;
+        st.tokens -= 1.0;
+        st.active++;
+        st.auth++;
+        tracker->active++;
+    }
+    slot.tracker = tracker;
+    slot.source = source;
+    slot.active = true;
+    slot.auth = true;
+    return true;
+}
+
+static void ports_service_handle_client_impl(int client_sock,
+                                             ports_stop_fn should_stop,
+                                             PortsClientSlot *slot)
 {
     uint8_t token[32] = {};
     if (g_token_check)
     {
         /* 8083 can list sockets and kill processes: it is only reachable with
-         * the token of an authorized 8081 session. */
-        if (recv_all_stop(client_sock, token, sizeof(token), should_stop) < 0 ||
+         * the token of an authorized 8081 session.  The token is still
+         * unauthenticated input, so use the short auth deadline. */
+        if (recv_all_stop(client_sock, token, sizeof(token), should_stop,
+                          PORTS_AUTH_TIMEOUT) < 0 ||
             !g_token_check(token, sizeof(token)))
         {
             fprintf(stderr, "[PORTS-SVC] Unauthorized client – closing\n");
             return;
         }
     }
+    if (slot)
+        slot->mark_authenticated();
 
     char client_ip[INET_ADDRSTRLEN] = "unknown";
     struct sockaddr_in addr;
@@ -1234,6 +1611,11 @@ void ports_service_handle_client(int client_sock, ports_stop_fn should_stop)
     printf("[PORTS-SVC] Client %s disconnected\n", client_ip);
 }
 
+void ports_service_handle_client(int client_sock, ports_stop_fn should_stop)
+{
+    ports_service_handle_client_impl(client_sock, should_stop, nullptr);
+}
+
 void ports_service_run(ports_stop_fn should_stop)
 {
     ports_set_startup_status(0, 0, 0);
@@ -1332,15 +1714,7 @@ void ports_service_run(ports_stop_fn should_stop)
     printf("[PORTS-SVC] ✓ Port service listening on TCP %d\n", PORTS_SERVICE_PORT);
     printf("[PORTS-SVC] Press Ctrl+C to stop\n");
 
-#ifndef _WIN32
-    struct PortsClientTracker
-    {
-        std::mutex mtx;
-        std::condition_variable cv;
-        int active = 0;
-    };
     auto tracker = std::make_shared<PortsClientTracker>();
-#endif
 
     for (;;)
     {
@@ -1402,52 +1776,61 @@ void ports_service_run(ports_stop_fn should_stop)
         }
 #endif
 
-        printf("[PORTS-SVC] Connection from %s\n", inet_ntoa(ca.sin_addr));
+        char source_ip[INET_ADDRSTRLEN] = "unknown";
+        inet_ntop(AF_INET, &ca.sin_addr, source_ip, sizeof(source_ip));
+        const uint32_t source_key = (uint32_t)ca.sin_addr.s_addr;
+
+        PortsClientSlot slot;
+        if (!ports_admit_client(tracker, source_key, slot))
+        {
+            fprintf(stderr,
+                    "[PORTS-SVC] Rejected connection from %s (limit reached)\n",
+                    source_ip);
+#ifdef _WIN32
+            closesocket(client);
+#else
+            close(client);
+#endif
+            continue;
+        }
+
+        printf("[PORTS-SVC] Connection from %s\n", source_ip);
         ports_set_nonblocking((int)client);
 
-        // Handle client in a separate thread for concurrent connections
+        // One worker thread per client, bounded by the admission limits.
 #ifdef _WIN32
-        // On Windows, we'll handle synchronously for simplicity
-        ports_service_handle_client((int)client, should_stop);
-        closesocket(client);
-#else
-        // On Unix, one worker thread per client
-        {
-            std::lock_guard<std::mutex> lk(tracker->mtx);
-            if (tracker->active >= 4) {
-                close(client);
-                continue;
-            }
-            tracker->active++;
-        }
         try
         {
-            std::thread client_thread([client, should_stop, tracker]()
-                                      {
-                ports_service_handle_client(client, should_stop);
-                close(client);
+            std::thread client_thread(
+                [client, should_stop, slot = std::move(slot)]() mutable
                 {
-                    std::lock_guard<std::mutex> lk(tracker->mtx);
-                    tracker->active--;
-                }
-                tracker->cv.notify_one(); });
+                    ports_service_handle_client_impl((int)client, should_stop, &slot);
+                    closesocket(client);
+                });
             client_thread.detach();
         }
         catch (const std::system_error &)
         {
-            {
-                std::lock_guard<std::mutex> lk(tracker->mtx);
-                tracker->active--;
-            }
+            closesocket(client);
+        }
+#else
+        try
+        {
+            std::thread client_thread(
+                [client, should_stop, slot = std::move(slot)]() mutable
+                {
+                    ports_service_handle_client_impl(client, should_stop, &slot);
+                    close(client);
+                });
+            client_thread.detach();
+        }
+        catch (const std::system_error &)
+        {
             close(client);
         }
 #endif
     }
 
-#ifdef _WIN32
-    closesocket(server);
-    WSACleanup();
-#else
     {
         /* Detached workers must observe the stop flag before we return. */
         std::unique_lock<std::mutex> lk(tracker->mtx);
@@ -1460,6 +1843,10 @@ void ports_service_run(ports_stop_fn should_stop)
                     tracker->active);
         }
     }
+#ifdef _WIN32
+    closesocket(server);
+    WSACleanup();
+#else
     close(server);
 #endif
 }

@@ -50,6 +50,10 @@ fi
 # Strip a trailing slash so the generated paths stay stable.
 PREFIX=${PREFIX%/}
 [ -n "$PREFIX" ] || PREFIX=/
+case "$PREFIX" in
+  *'
+'*) echo "error: --prefix must not contain a newline" >&2; exit 2 ;;
+esac
 
 APPDIR="$PREFIX/lib/mivara"
 BINDIR="$PREFIX/bin"
@@ -105,8 +109,24 @@ install_files() {
 
   exec_path="$APPDIR/bin/app"
   exec_quoted=$(quote_desktop "$exec_path")
-  sed "s|^Exec=.*|Exec=\"$exec_quoted\"|" "$HERE/mivara.desktop" > "$D_APPDESKTOP/mivara.desktop"
-  chmod 644 "$D_APPDESKTOP/mivara.desktop"
+  # Do not splice the path into a sed replacement: `&`, `|` and newlines in a
+  # legal prefix would corrupt the expression (or truncate the target file).
+  # Pass the already-escaped value through the environment and replace atomically.
+  tmp_desktop="$D_APPDESKTOP/.mivara.desktop.tmp.$$"
+  if ! EXEC="$exec_quoted" awk '
+        /^Exec=/ { print "Exec=\"" ENVIRON["EXEC"] "\""; next }
+        { print }
+      ' "$HERE/mivara.desktop" > "$tmp_desktop"; then
+    rm -f "$tmp_desktop"
+    echo "error: failed to generate desktop entry" >&2
+    exit 1
+  fi
+  chmod 644 "$tmp_desktop"
+  if ! mv -f "$tmp_desktop" "$D_APPDESKTOP/mivara.desktop"; then
+    rm -f "$tmp_desktop"
+    echo "error: failed to install desktop entry" >&2
+    exit 1
+  fi
   cp "$HERE/mivara.png" "$D_ICONDIR/mivara.png"
   chmod 644 "$D_ICONDIR/mivara.png"
 

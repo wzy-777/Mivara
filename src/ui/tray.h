@@ -40,6 +40,11 @@ void traySingleInstanceRelease();
  *  still be live, so callers must not treat false as "tray dead". */
 bool trayInit(const std::string &tooltip);
 
+/** Whether the tray icon is actually live right now. `trayInit` may time out
+ *  before a slow shell finishes adding the icon; callers must poll this
+ *  instead of caching the initial `trayInit` result. Returns false on POSIX. */
+bool trayLive();
+
 /** Replace the tooltip. Cheap enough for every frame; the caller is expected
  *  to skip unchanged text. Safe from any thread. */
 void traySetTooltip(const std::string &tooltip);
@@ -55,6 +60,7 @@ struct TrayHostEntry {
     std::string name;              /* friendly name; empty or == ip → show ip */
     std::string ip;
     int         port = 8081;
+    std::string dev_id;            /* receiver device id; returned with launches */
     int         last_mode = 0;     /* 0 mirror / 1 extend / 2 stitch */
     std::string detail;            /* submenu header, pre-formatted by the GUI
                                     * (上次：投屏 · 3 小时前 · 共 5 次) */
@@ -90,12 +96,14 @@ enum TrayStopAction {
 struct TrayRequests {
     bool show = false;   /* icon click / 显示主界面 */
     bool quit = false;   /* 退出 */
-    /* A history host action was chosen. The request only names the peer and
-     * the action; the GUI thread performs the actual launch/dialog work. */
+    /* A history host action was chosen. The request names the chosen row
+     * (including its device id) and the action; the GUI thread performs the
+     * actual launch/dialog work. */
     int         launch = TRAY_LAUNCH_NONE;
     std::string ip;
     std::string name;
     int         port = 8081;
+    std::string dev_id;  /* echoed from the chosen TrayHostEntry */
     /* The live-session row's submenu asked to stop. */
     int         stop = TRAY_STOP_NONE;
 };

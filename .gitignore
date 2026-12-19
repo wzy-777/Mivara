@@ -17,7 +17,7 @@ build/
 
 # local Claude Code state (never commit)
 .claude/settings.local.json
-.claude/local-notes.md
+CLAUDE.local.md
 
 # test code and diagnostics
 test/

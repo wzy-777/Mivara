@@ -31,7 +31,7 @@ This page covers building Mivara from source on Linux, Windows and macOS, what e
 
 > `SDL2_ttf` is a required dependency (localized GUI).
 >
-> **Note**: on Windows deployment the runtime DLLs must sit next to the exe (`bin/` already contains the full closure). After adding a dependency, resolve the closure with `ldd bin/app.exe`.
+> **Note**: on Windows deployment the runtime DLLs must sit next to the exe (`bin/` already contains the full closure). After adding a dependency, run `make copy-dlls` to refresh the closure (it resolves imports recursively with `objdump -p`; do not use `ldd` — MSYS2's `ldd` debug-loads the target and silently reports nothing for the `requireAdministrator` sender/app). If `SDL2.dll` is sdl2-compat it also needs `SDL3.dll`; `make copy-dlls` copies it automatically.
 
 ## Installing Dependencies
 

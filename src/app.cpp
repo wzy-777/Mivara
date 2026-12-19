@@ -36,6 +36,7 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <initializer_list>
 #include <iostream>
 #include <mutex>
 #include <set>
@@ -237,25 +238,48 @@
  * buildButtons() and the renderer read fileLayout(), so a control can never be
  * painted in one place and clicked in another. */
 #define FILE_PANE_GAP 12
+#define FILE_SPLIT_GAP 12
 #define FILE_ROW_H 32
 #define FILE_COL_H 22
-#define FILE_VISIBLE 6
+#define FILE_VISIBLE 6          /* default visible rows */
+#define FILE_VISIBLE_MIN 2
+#define FILE_VISIBLE_MAX 12
 #define FILE_TASK_ROW_H 30
 #define FILE_TASK_VISIBLE_MAX 6
 #define FILE_TOOL_BTN 26
 #define FILE_TITLE_H 28
 #define FILE_DEV_H 32
 #define FILE_TASK_HDR_H 42
+#define FILE_TASK_MIN_ROWS 2
+/* Column resize floor (logical px); dates fall back to the short format. */
+#define FILE_COL_PAD 8
+#define FILE_COL_DATE_CHROME (FILE_COL_PAD + 2)
+#define FILE_COL_MIN_NAME 72
+/* Date text draws inside date_w - FILE_COL_DATE_CHROME.  84/126 drawable px
+ * keeps "MM/DD HH:MM" / "YYYY/MM/DD HH:MM" unclipped at every quarter-step
+ * display scale up to 300% (94/136 total column widths). */
+#define FILE_COL_MIN_DATE_DRAW 84
+#define FILE_COL_MIN_DATE (FILE_COL_MIN_DATE_DRAW + FILE_COL_DATE_CHROME)
+#define FILE_COL_FULL_DATE_DRAW 126
+#define FILE_COL_FULL_DATE (FILE_COL_FULL_DATE_DRAW + FILE_COL_DATE_CHROME)
+#define FILE_COL_MIN_TYPE 42
+#define FILE_COL_MIN_SIZE 60
+
+/* Pane height offset from the default six-row layout; the splitter under the
+ * two directory panes edits this and the file rows follow (clamped per mode). */
+static int g_file_split_extra = 0;
 
 struct FileLayout {
     SDL_Rect canvas, title, dev;
     SDL_Rect panes[2], toolBtn[2][5], pathBox[2], roots[2];
-    SDL_Rect colHdr[2], rows[2][FILE_VISIBLE], checks[2][FILE_VISIBLE];
+    SDL_Rect colHdr[2], rows[2][FILE_VISIBLE_MAX], checks[2][FILE_VISIBLE_MAX];
     SDL_Rect checkAll[2], send[2], foot[2];
     SDL_Rect detach, backMain;
+    SDL_Rect split;          /* grab strip between the panes and the task card */
     SDL_Rect card, cardHdr, cardCols, cardFooter, qa[4];
     SDL_Rect taskRows[FILE_TASK_VISIBLE_MAX];
     SDL_Rect taskLoc[FILE_TASK_VISIBLE_MAX], taskRem[FILE_TASK_VISIBLE_MAX];
+    int file_visible = FILE_VISIBLE;
     int task_visible = 0;
 };
 
@@ -263,6 +287,24 @@ static SDL_Rect fileCanvas(bool detached)
 {
     const int y = (detached ? 0 : HEADER_H) + 14;
     return SDL_Rect{detached ? PAD : BODY_X, y, BODY_W, WIN_H - y - 14};
+}
+
+/* Valid range for g_file_split_extra in one page geometry: file rows stay
+ * between FILE_VISIBLE_MIN and MAX and the task card keeps room for two rows. */
+static void fileSplitBounds(const SDL_Rect &c, int &lo, int &hi)
+{
+    const int toolbar_h = FILE_TOOL_BTN + 16;
+    const int chrome_h = toolbar_h + FILE_COL_H + 24;
+    const int base_h = chrome_h + FILE_VISIBLE * FILE_ROW_H;
+    const int min_pane_h = chrome_h + FILE_VISIBLE_MIN * FILE_ROW_H;
+    const int min_card_h = FILE_TASK_HDR_H + FILE_COL_H +
+                           FILE_TASK_MIN_ROWS * FILE_TASK_ROW_H + 6 + 28;
+    const int pane_top = c.y + FILE_TITLE_H + FILE_DEV_H + 12;
+    const int total_h = c.y + c.h - pane_top;
+    int max_pane_h = total_h - FILE_SPLIT_GAP - min_card_h;
+    if (max_pane_h < min_pane_h) max_pane_h = min_pane_h;
+    lo = min_pane_h - base_h;
+    hi = max_pane_h - base_h;
 }
 
 static FileLayout fileLayout(const SDL_Rect &c)
@@ -274,7 +316,16 @@ static FileLayout fileLayout(const SDL_Rect &c)
     const int pane_top = L.dev.y + L.dev.h + 6;
     const int pane_w = (c.w - FILE_PANE_GAP) / 2;
     const int toolbar_h = FILE_TOOL_BTN + 16;
-    const int pane_h = toolbar_h + FILE_COL_H + FILE_VISIBLE * FILE_ROW_H + 24;
+    const int chrome_h = toolbar_h + FILE_COL_H + 24;
+    const int base_pane_h = chrome_h + FILE_VISIBLE * FILE_ROW_H;
+    int lo = 0, hi = 0;
+    fileSplitBounds(c, lo, hi);
+    int extra = std::clamp(g_file_split_extra, lo, hi);
+    const int pane_h = base_pane_h + extra;
+    L.file_visible = (pane_h - chrome_h) / FILE_ROW_H;
+    L.file_visible = std::clamp(L.file_visible, FILE_VISIBLE_MIN,
+                                FILE_VISIBLE_MAX);
+    const int rows = L.file_visible;
     for (int side = 0; side < 2; ++side) {
         SDL_Rect &p = L.panes[side];
         p = SDL_Rect{c.x + side * (pane_w + FILE_PANE_GAP), pane_top,
@@ -291,7 +342,7 @@ static FileLayout fileLayout(const SDL_Rect &c)
         const int header_y = p.y + toolbar_h;
         L.colHdr[side] = SDL_Rect{p.x + 4, header_y, p.w - 8, FILE_COL_H};
         L.checkAll[side] = SDL_Rect{p.x + 8, header_y + (FILE_COL_H - 16) / 2, 16, 16};
-        for (int slot = 0; slot < FILE_VISIBLE; ++slot) {
+        for (int slot = 0; slot < rows; ++slot) {
             SDL_Rect &r = L.rows[side][slot];
             r = SDL_Rect{p.x + 4, header_y + FILE_COL_H + slot * FILE_ROW_H,
                          p.w - 8, FILE_ROW_H - 2};
@@ -303,9 +354,9 @@ static FileLayout fileLayout(const SDL_Rect &c)
     L.send[1] = SDL_Rect{L.panes[1].x, L.dev.y + 3, 80, 26};
     L.detach = SDL_Rect{c.x + c.w - 64, c.y + 1, 64, 26};
     L.backMain = SDL_Rect{c.x + c.w - 134, c.y + 1, 64, 26};
-
-    L.card = SDL_Rect{c.x, pane_top + pane_h + 12, c.w,
-                      c.y + c.h - (pane_top + pane_h + 12)};
+    L.split = SDL_Rect{c.x, pane_top + pane_h, c.w, FILE_SPLIT_GAP};
+    L.card = SDL_Rect{c.x, pane_top + pane_h + FILE_SPLIT_GAP, c.w,
+                      c.y + c.h - (pane_top + pane_h + FILE_SPLIT_GAP)};
     L.cardHdr = SDL_Rect{L.card.x, L.card.y, L.card.w, FILE_TASK_HDR_H};
     L.cardCols = SDL_Rect{L.card.x + 12, L.card.y + FILE_TASK_HDR_H,
                           L.card.w - 24, FILE_COL_H};
@@ -638,9 +689,9 @@ enum BtnId {
     BTN_HDR_MINIMIZE,                   /* custom caption buttons (Windows:
                                          * the native title bar is removed) */
     BTN_HDR_CLOSE,
-    /* 拼接 direction: the live four-way switch on the home stitch card. Same
-     * order as KvmSide (left/right/top/bottom), so id - base indexes the side
-     * tables. */
+    /* 拼接 direction: the live four-way switch on the home stitch card. The
+     * id offset is the KvmSide value (left/top/bottom/right), not the on-screen
+     * chip order, so id - base indexes the side tables. */
     BTN_STITCH_SWITCH_BASE = 9000,      /* +0..3 */
 
     /* authorization modals (receiver approval / sender password) */
@@ -696,27 +747,28 @@ enum BtnId {
     BTN_FILE_RESUME,
     BTN_FILE_CANCEL_ALL,
     BTN_FILE_CLEAR_DONE,
-    BTN_FILE_LOCAL_ROW_BASE = 9300,     /* +0..5 */
-    BTN_FILE_REMOTE_ROW_BASE = 9310,    /* +0..5 */
-    BTN_FILE_LOCAL_CHECK_BASE = 9320,   /* +0..5 */
-    BTN_FILE_REMOTE_CHECK_BASE = 9330,  /* +0..5 */
-    BTN_FILE_LOCAL_CHECKALL = 9340,
+    BTN_FILE_LOCAL_ROW_BASE = 9300,     /* +0..FILE_VISIBLE_MAX-1 */
+    BTN_FILE_REMOTE_ROW_BASE = 9312,
+    BTN_FILE_LOCAL_CHECK_BASE = 9324,
+    BTN_FILE_REMOTE_CHECK_BASE = 9336,
+    BTN_FILE_LOCAL_CHECKALL = 9348,
     BTN_FILE_REMOTE_CHECKALL,
     BTN_FILE_TASK_LOCATE_BASE = 9350,   /* +0..5 */
     BTN_FILE_TASK_REMOVE_BASE = 9360,   /* +0..5 */
 };
 
 /* The file-page ranges are dispatched by first-match arithmetic; keep them
- * disjoint if FILE_VISIBLE or the task row count changes. */
-static_assert(BTN_FILE_LOCAL_ROW_BASE + FILE_VISIBLE <= BTN_FILE_REMOTE_ROW_BASE,
+ * disjoint if FILE_VISIBLE_MAX or the task row count changes. */
+static_assert(BTN_FILE_LOCAL_ROW_BASE + FILE_VISIBLE_MAX <=
+                  BTN_FILE_REMOTE_ROW_BASE,
               "file row id ranges overlap");
-static_assert(BTN_FILE_REMOTE_ROW_BASE + FILE_VISIBLE <=
+static_assert(BTN_FILE_REMOTE_ROW_BASE + FILE_VISIBLE_MAX <=
                   BTN_FILE_LOCAL_CHECK_BASE,
               "file row/check id ranges overlap");
-static_assert(BTN_FILE_LOCAL_CHECK_BASE + FILE_VISIBLE <=
+static_assert(BTN_FILE_LOCAL_CHECK_BASE + FILE_VISIBLE_MAX <=
                   BTN_FILE_REMOTE_CHECK_BASE,
               "file check id ranges overlap");
-static_assert(BTN_FILE_REMOTE_CHECK_BASE + FILE_VISIBLE <=
+static_assert(BTN_FILE_REMOTE_CHECK_BASE + FILE_VISIBLE_MAX <=
                   BTN_FILE_LOCAL_CHECKALL,
               "file check/check-all id ranges overlap");
 static_assert(BTN_FILE_LOCAL_CHECKALL + 1 <= BTN_FILE_TASK_LOCATE_BASE,
@@ -777,7 +829,7 @@ enum BtnVariant {
 /* Tiny geometric glyphs drawn from the primitive set (see the icon helpers). */
 enum GlyphId {
     GLYPH_NONE = 0,
-    GLYPH_HOME,        /* 至 GLYPH_CHECK 为等比线宽图标 */
+    GLYPH_HOME,        /* 至 GLYPH_FILE_UNKNOWN 为等比线宽图标 */
     GLYPH_MIRROR,
     GLYPH_EXTEND,
     GLYPH_STITCH,
@@ -789,14 +841,24 @@ enum GlyphId {
     GLYPH_POWER,
     GLYPH_DOWNLOAD,
     GLYPH_CHECK,
-    GLYPH_MONITOR,
-    GLYPH_ARROW_UP,
+    GLYPH_ARROW_LEFT,   /* file toolbar: 返回                     */
+    GLYPH_ARROW_UP,     /* file toolbar: 上一级                   */
     GLYPH_ARROW_DOWN,
+    GLYPH_PLUS,         /* file toolbar: 新建文件夹               */
+    GLYPH_REFRESH,      /* 文件页刷新 / 头部：有可用更新           */
+    GLYPH_FOLDER,       /* history / file page: directory         */
+    GLYPH_FILE_IMAGE,   /* 文件类型图标（统一 16px 方框）           */
+    GLYPH_FILE_VIDEO,
+    GLYPH_FILE_AUDIO,
+    GLYPH_FILE_ARCHIVE,
+    GLYPH_FILE_DOC,
+    GLYPH_FILE_CODE,
+    GLYPH_FILE_EXE,
+    GLYPH_FILE_UNKNOWN,
+    GLYPH_MONITOR,
     GLYPH_SLIDERS,
     GLYPH_SUN,          /* appearance: 亮色                       */
     GLYPH_MOON,         /* appearance: 暗色                       */
-    GLYPH_UPDATE,       /* header: 有可用更新                     */
-    GLYPH_FOLDER,       /* history / file page: directory         */
     GLYPH_LOGO,         /* original overlapping-frame Mivara mark   */
 };
 
@@ -857,6 +919,7 @@ struct LiveStats {
     std::string reason;     /* event=stitch state=reconnecting: loss token */
     std::string id;         /* event=auth: approval request id            */
     std::string dev, ip;    /* event=auth|start|stop: peer identity      */
+    std::string dev_id;     /* event=start: receiver's persistent 32-hex id */
     std::string req;        /* event=auth: video (8081) | stitch (8084) | files (8086) */
     std::string policy;     /* receiver: open | password | manual        */
     std::string record;     /* receiver: ok | bad (password record)      */
@@ -1039,6 +1102,18 @@ static bool                  g_file_detached = false;
 static std::vector<Button>   g_file_buttons;
 static int                   g_file_hot = BTN_NONE;
 static int                   g_file_press = BTN_NONE;
+enum FileDragKind { FILE_DRAG_NONE = 0, FILE_DRAG_SPLIT, FILE_DRAG_COL };
+static int    g_file_drag = FILE_DRAG_NONE;
+static Uint32 g_file_drag_win = 0;          /* SDL windowID that owns the drag */
+static bool   g_file_drag_detached = false;
+static int    g_file_drag_x0 = 0, g_file_drag_y0 = 0;
+static int    g_file_drag_extra0 = 0;
+static int    g_file_drag_col_boundary = 0;
+static int    g_file_drag_col_side = 0;
+static int    g_file_drag_col_w0[4] = {0, 0, 0, 0};
+static bool   g_file_split_hot = false;
+static int    g_file_col_hot = -1;
+static int    g_file_col_hot_side = -1;
 static bool                  g_pw_file_transfer = false;
 /* The single password modal can be claimed by the sender or the file client.
  * A request that arrives while the other owner holds it waits here instead of
@@ -1086,7 +1161,11 @@ static AppConfig g_cfg;                 /* live config */
 static AppConfig g_cfg_edit;            /* SCR_SETTINGS working copy */
 static AppConfig g_live_params;         /* params the running sender holds */
 static std::string g_last_ip, g_last_name;
+static std::string g_last_dev_id;       /* receiver's persistent id from event=start */
 static int  g_last_port = 8081;
+/* Direction passed to the running stitch controller before the first STAT
+ * line reports one; the live side comes from g_stats.side. */
+static int  g_stitch_launch_side = (int)KVM_SIDE_RIGHT;
 static std::atomic<int> g_recv_state{RSV_OFF};
 static std::atomic<unsigned long> g_recv_epoch{0}; /* incremented per launch/stop */
 static std::mutex       g_recv_mtx;
@@ -1129,10 +1208,10 @@ static SDL_Rect settingsMenuRow(int i)
 static std::string      g_auth_wait_note;  /* sender: 等待授权 / 正在验证 */
 
 /* Windows tray state. `g_hidden` means the main window is hidden but the
- * process (and its children) keep running; `g_tray_ok` is false on POSIX or
- * when the shell refused the icon, in which case closing the window exits as
- * before. */
-static bool             g_tray_ok = false;
+ * process (and its children) keep running; trayLive() is false on POSIX or
+ * while the shell has not accepted the icon, in which case closing the window
+ * exits as before. It is polled rather than cached because a slow shell can
+ * finish adding the icon after trayInit's wait. */
 static bool             g_hidden = false;
 static std::string      g_tray_tip_last;
 static bool             g_exit_requested = false;  /* UI asked to quit      */
@@ -1144,7 +1223,7 @@ static std::mutex g_stat_q_mtx;
 static std::deque<StatMsg> g_stat_q;
 static std::vector<HistEntry> g_hist;
 static int g_hist_scroll = 0;
-/* 按 IP 和端口确认删除，避免弹窗期间历史重排后删错设备。 */
+/* 按 IP、端口和设备 ID 确认删除，避免弹窗期间历史重排或 IP 复用后删错设备。 */
 static bool g_history_confirm = false;
 static HistEntry g_pending_remove;  /* 空 IP 表示清空所有记录 */
 
@@ -1160,11 +1239,15 @@ static ChildProc g_sender;
 static ChildProc g_receiver;
 
 /* ── 拼接 sides ──────────────────────────────────────────────────────────── */
-/* Order matches KvmSide and the BTN_STITCH_*_BASE offsets. "左侧" = the peer
+/* Indexed by KvmSide (and the BTN_STITCH_*_BASE offsets). "左侧" = the peer
  * sits to the left of this machine, so that is also the edge the cursor must
  * leave through. */
 static const char *kStitchSideKey[4]   = {"left", "right", "top", "bottom"};
 static const char *kStitchSideLabel[4] = {"左侧", "右侧", "上方", "下方"};
+/* On-screen chip order: 左侧 / 上方 / 下方 / 右侧. */
+static const int kStitchSideOrder[4] = {
+    KVM_SIDE_LEFT, KVM_SIDE_TOP, KVM_SIDE_BOTTOM, KVM_SIDE_RIGHT
+};
 static const char *kStitchEnterEdge[4] = {"左缘", "右缘", "上缘", "下缘"};
 static const char *kStitchBackEdge[4]  = {"右缘", "左缘", "下缘", "上缘"};
 
@@ -1174,14 +1257,51 @@ static int stitchSideFromConfig()
     return s < 0 ? (int)KVM_SIDE_RIGHT : s;
 }
 
-/* The side the running controller reports; the saved preference is the
- * fallback before the first STAT line (and in console mode, which has no
- * stdin channel and therefore never switches). */
+/* Remembered side for one peer (device id first, stored address fallback);
+ * the configured default applies only to a peer with no record yet. */
+static int stitchSideForTarget(const std::string &dev_id,
+                               const std::string &ip, int port)
+{
+    const int s = kvmSideFromKey(stitchSideGet(dev_id, ip, port).c_str());
+    return s >= 0 ? s : stitchSideFromConfig();
+}
+
+/* The side the running controller reports; the side chosen at launch is the
+ * fallback before the first STAT line. */
 static int stitchSideCurrent()
 {
     std::lock_guard<std::mutex> lk(g_stats_mtx);
     const int s = kvmSideFromKey(g_stats.side.c_str());
-    return s >= 0 ? s : stitchSideFromConfig();
+    return s >= 0 ? s : g_stitch_launch_side;
+}
+
+static bool sendToChild(ChildProc &child, const std::string &line);
+
+/* Bind the side memory to the peer's device id once the controller reports
+ * event=start (which carries the device id and the side in use). When discovery
+ * matched nothing (e.g. the peer's IP just changed) but the device id has a
+ * remembered side, switch the live session to it; a new device records the
+ * side it started with. The stored address is refreshed every time so a later
+ * launch from discovery can resolve the side before the handshake. */
+static void stitchSideSyncOnStart(const LiveStats &s)
+{
+    if (g_child_mode != SEND_STITCH || g_last_ip.empty()) return;
+    int cur = kvmSideFromKey(s.side.c_str());
+    if (cur < 0) cur = g_stitch_launch_side;
+    if (cur < 0 || cur > (int)KVM_SIDE_BOTTOM) cur = (int)KVM_SIDE_RIGHT;
+
+    const std::string saved = stitchSideGet(g_last_dev_id, g_last_ip, g_last_port);
+    const int savedSide = kvmSideFromKey(saved.c_str());
+    if (savedSide >= 0 && savedSide != cur) {
+        const std::string key = kStitchSideKey[savedSide];
+        if (sendToChild(g_sender, "STITCH|side=" + key))
+            g_stitch_launch_side = savedSide;
+        /* A console-mode child has no stdin channel; it keeps the launch
+         * side, but the device's stored ip/port/side is still refreshed. */
+        stitchSideSet(g_last_dev_id, g_last_ip, g_last_port, key);
+        return;
+    }
+    stitchSideSet(g_last_dev_id, g_last_ip, g_last_port, kStitchSideKey[cur]);
 }
 
 /* ── home layout ─────────────────────────────────────────────────────────── */
@@ -1988,14 +2108,6 @@ static void glyphMonitor(SDL_Renderer *ren, int cx, int cy, int size, SDL_Color 
     fillRoundRect(ren, {cx - size / 4, y + h + 2, size / 2, 2}, 1, c);
 }
 
-static void glyphFolder(SDL_Renderer *ren, int cx, int cy, int size, SDL_Color c)
-{
-    const int x = cx - size / 2, y = cy - size / 2;
-    fillRoundRect(ren, {x, y + 1, size / 2, 5}, 2, c);
-    fillRoundRect(ren, {x, y + 3, size, size - 4}, 2, c);
-    glyphCutout(ren, {x + 2, y + 5, size - 4, size - 8}, 1);
-}
-
 static void glyphLogo(SDL_Renderer *ren, int cx, int cy, int size, SDL_Color c)
 {
     const int left = cx - size / 2, top = cy - size / 2;
@@ -2016,18 +2128,108 @@ static void glyphLogo(SDL_Renderer *ren, int cx, int cy, int size, SDL_Color c)
     frame(88, 88, 136, 136, 22);
 }
 
-static void glyphArrow(SDL_Renderer *ren, int cx, int cy, int size, bool up, SDL_Color c)
+/* 18 格等比线稿的圆头笔画：沿线段按 ≤0.5 画布像素的步距盖章圆帽，再交给
+ * MASK_SS 超采样烘焙，斜线与圆弧因此和轴对齐矩形一样得到平滑抗锯齿。 */
+static int glyphUnit(int size, double v)
 {
-    setColor(ren, c);
-    int half = size / 2, head = size / 3;
-    int yTip = up ? cy - half : cy + half;
-    int yEnd = up ? cy + half : cy - half;
-    int yWing = yTip + (up ? head : -head);
-    for (int i = 0; i < 2; i++) {          /* 2px stem, readable at 18px */
-        SDL_RenderDrawLine(ren, cx + i, yEnd, cx + i, yTip);
-        SDL_RenderDrawLine(ren, cx - head, yWing + (up ? i : -i), cx + i, yTip);
-        SDL_RenderDrawLine(ren, cx + head, yWing + (up ? i : -i), cx + i, yTip);
+    return (int)std::lround(v * size / 18.0);
+}
+
+/* 圆盘逐行 fill-rect：蒙版烘焙开启 BLEND，fillCircleRaw 在圆盘两极用
+ * 起止点重合的 SDL_RenderDrawLine 画单像素行，会被 SDL 丢弃，令横笔比竖笔
+ * 薄半像素；fillRect 对 1px 行同样有效，圆盘保持上下左右对称。 */
+static void glyphStampDisc(SDL_Renderer *ren, int cx, int cy, int rad)
+{
+    if (rad <= 0) return;
+    for (int dy = -rad; dy <= rad; ++dy) {
+        const int dx = (int)std::sqrt((float)(rad * rad - dy * dy));
+        SDL_Rect row{cx - dx, cy + dy, 2 * dx + 1, 1};
+        SDL_RenderFillRect(ren, &row);
     }
+}
+
+static void glyphStrokeLine(SDL_Renderer *ren, int cx, int cy, int size,
+                            double x0, double y0, double x1, double y1)
+{
+    const int cap = std::max(1, glyphUnit(size, 2.0) / 2);
+    const double dx = x1 - x0, dy = y1 - y0;
+    const double len = std::hypot(dx, dy) * size / 18.0;
+    const int steps = std::max(1, (int)std::ceil(len / 0.5));
+    for (int s = 0; s <= steps; ++s) {
+        const double t = (double)s / steps;
+        glyphStampDisc(ren, cx + glyphUnit(size, x0 + dx * t),
+                       cy + glyphUnit(size, y0 + dy * t), cap);
+    }
+}
+
+static void glyphStrokeArc(SDL_Renderer *ren, int cx, int cy, int size,
+                           double ox, double oy, double r,
+                           double a0, double a1)
+{
+    const double kPi = 3.14159265358979;
+    const double span = std::abs(a1 - a0) * (kPi / 180.0);
+    const int seg = std::max(8, (int)std::ceil(span * r * size / 18.0 / 0.5));
+    double px = 0, py = 0;
+    for (int i = 0; i <= seg; ++i) {
+        const double a = (a0 + (a1 - a0) * i / seg) * (kPi / 180.0);
+        const double x = ox + std::cos(a) * r;
+        const double y = oy + std::sin(a) * r;
+        if (i) glyphStrokeLine(ren, cx, cy, size, px, py, x, y);
+        px = x; py = y;
+    }
+}
+
+/* 18 格图标镂空（透明色 + 不混合，写到烘焙蒙版上就是挖空）：与墨迹共用
+ * 同一套圆盘/圆头线/扫描线多边形几何，保证边缘在 4× 超采样下一致。 */
+static void glyphCutDisc(SDL_Renderer *ren, int cx, int cy, int rad)
+{
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE);
+    SDL_SetRenderDrawColor(ren, 0, 0, 0, 0);
+    glyphStampDisc(ren, cx, cy, rad);
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+}
+
+static void glyphCutStroke(SDL_Renderer *ren, int cx, int cy, int size,
+                           double x0, double y0, double x1, double y1)
+{
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE);
+    SDL_SetRenderDrawColor(ren, 0, 0, 0, 0);
+    glyphStrokeLine(ren, cx, cy, size, x0, y0, x1, y1);
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+}
+
+static void glyphCutPoly(SDL_Renderer *ren, const std::vector<SDL_Point> &pts)
+{
+    if (pts.size() < 3) return;
+    int ymin = pts[0].y, ymax = pts[0].y;
+    for (const SDL_Point &p : pts) {
+        ymin = std::min(ymin, p.y);
+        ymax = std::max(ymax, p.y);
+    }
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE);
+    SDL_SetRenderDrawColor(ren, 0, 0, 0, 0);
+    std::vector<double> xs;
+    for (int y = ymin; y <= ymax; ++y) {
+        const double yc = y + 0.5;
+        xs.clear();
+        for (size_t i = 0; i < pts.size(); ++i) {
+            const SDL_Point &a = pts[i], &b = pts[(i + 1) % pts.size()];
+            if (a.y == b.y) continue;
+            const int lo = std::min(a.y, b.y), hi = std::max(a.y, b.y);
+            if (yc >= lo && yc < hi)
+                xs.push_back(a.x + (yc - a.y) * (b.x - a.x) / (b.y - a.y));
+        }
+        std::sort(xs.begin(), xs.end());
+        for (size_t i = 0; i + 1 < xs.size(); i += 2) {
+            const int x0 = (int)std::ceil(xs[i] - 0.5);
+            const int x1 = (int)std::floor(xs[i + 1] - 0.5);
+            if (x0 <= x1) {
+                SDL_Rect row{x0, y, x1 - x0 + 1, 1};
+                SDL_RenderFillRect(ren, &row);
+            }
+        }
+    }
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
 }
 
 static void glyphSliders(SDL_Renderer *ren, int cx, int cy, int size, SDL_Color c)
@@ -2098,57 +2300,6 @@ static void glyphMoon(SDL_Renderer *ren, int cx, int cy, int size, SDL_Color c)
     }
 }
 
-/* Update: a circular arrow. The obvious alternative — an arrow dropping into a
- * tray — is exactly what 接收 already looks like (a down arrow), and 发送 owns
- * the up arrow, so anything straight would read as a second copy of one of the
- * home-screen cards sitting in the header. Drawn 2px thick to match glyphArrow
- * at 18px, which is the only size the header asks for. */
-static void glyphUpdate(SDL_Renderer *ren, int cx, int cy, int size, SDL_Color c)
-{
-    const double kPi  = 3.14159265358979;
-    const double r    = size / 2.0 - 1.0;
-    const double gap  = 0.50;                       /* half-opening, radians */
-    const double a0   = -kPi / 2.0 + gap;           /* open at the top       */
-    const double a1   = a0 + 2.0 * kPi - 2.0 * gap;
-    const int    seg  = 28;
-    setColor(ren, c);
-    double px = 0, py = 0;
-    for (int i = 0; i <= seg; i++) {
-        const double a = a0 + (a1 - a0) * i / seg;
-        const double x = cx + std::cos(a) * r;
-        const double y = cy + std::sin(a) * r;
-        if (i) {
-            for (int t = 0; t < 2; t++)             /* 2px stroke, as elsewhere */
-                SDL_RenderDrawLine(ren, (int)std::lround(px) + t, (int)std::lround(py),
-                                   (int)std::lround(x) + t, (int)std::lround(y));
-        }
-        px = x; py = y;
-    }
-    /* Arrowhead closing the sweep, tip at the end of the arc and pointing along
-     * it. The head is a closed triangle, not two open barbs: at 18px a barb is
-     * only ~5px long, so the open form reads as a tail hanging off the ring
-     * rather than as an arrow. hlen/angle are deliberately tight — a wide head
-     * stops looking like an arrowhead and starts looking like a bend. */
-    const double hx = cx + std::cos(a1) * r;
-    const double hy = cy + std::sin(a1) * r;
-    const double tx = -std::sin(a1), ty = std::cos(a1);
-    const double hlen = size * 0.30, hrot = 0.52;
-    double bx[2], by[2];
-    for (int k = 0; k < 2; k++) {
-        const double rot = (k ? 1.0 : -1.0) * hrot;
-        const double dx = tx * std::cos(rot) - ty * std::sin(rot);
-        const double dy = tx * std::sin(rot) + ty * std::cos(rot);
-        bx[k] = hx - dx * hlen;
-        by[k] = hy - dy * hlen;
-        for (int t = 0; t < 2; t++)
-            SDL_RenderDrawLine(ren, (int)std::lround(hx) + t, (int)std::lround(hy),
-                               (int)std::lround(bx[k]) + t, (int)std::lround(by[k]));
-    }
-    for (int t = 0; t < 2; t++)
-        SDL_RenderDrawLine(ren, (int)std::lround(bx[0]) + t, (int)std::lround(by[0]),
-                           (int)std::lround(bx[1]) + t, (int)std::lround(by[1]));
-}
-
 /** The warning triangle's ink, as a COVERAGE mask: white where the mark is,
  * transparent where the exclamation punches through. The knockout is written
  * with blending off rather than painted in the surface colour — a mask has no
@@ -2205,11 +2356,46 @@ static void paintGlyph(SDL_Renderer *ren, int glyph, int cx, int cy, int size)
     case GLYPH_LOCK:
     case GLYPH_POWER:
     case GLYPH_DOWNLOAD:
-    case GLYPH_SEARCH: {
+    case GLYPH_SEARCH:
+    case GLYPH_ARROW_LEFT:
+    case GLYPH_ARROW_UP:
+    case GLYPH_ARROW_DOWN:
+    case GLYPH_PLUS:
+    case GLYPH_REFRESH:
+    case GLYPH_FOLDER:
+    case GLYPH_FILE_IMAGE:
+    case GLYPH_FILE_VIDEO:
+    case GLYPH_FILE_AUDIO:
+    case GLYPH_FILE_ARCHIVE:
+    case GLYPH_FILE_DOC:
+    case GLYPH_FILE_CODE:
+    case GLYPH_FILE_EXE:
+    case GLYPH_FILE_UNKNOWN: {
         /* 这些小图标按 18 格绘制，线宽随图标等比缩放。 */
         auto at = [size](int v) { return (int)std::lround(v * size / 18.0); };
+        auto atf = [size](double v) { return (int)std::lround(v * size / 18.0); };
         auto box = [&](int x, int y, int w, int h, int r = 1) {
             fillRoundRect(ren, {cx + at(x), cy + at(y), at(w), at(h)}, at(r), WHITE);
+        };
+        auto boxf = [&](double x, double y, double w, double h, double r) {
+            fillRoundRect(ren, {cx + atf(x), cy + atf(y), atf(w), atf(h)},
+                          atf(r), WHITE);
+        };
+        auto cutf = [&](double x, double y, double w, double h, double r) {
+            glyphCutout(ren, {cx + atf(x), cy + atf(y), atf(w), atf(h)}, atf(r));
+        };
+        auto cutDisc = [&](double x, double y, double r) {
+            glyphCutDisc(ren, cx + atf(x), cy + atf(y), atf(r));
+        };
+        auto cutLine = [&](double x0, double y0, double x1, double y1) {
+            glyphCutStroke(ren, cx, cy, size, x0, y0, x1, y1);
+        };
+        auto cutPoly = [&](std::initializer_list<std::pair<double, double>> pts) {
+            std::vector<SDL_Point> px;
+            px.reserve(pts.size());
+            for (const auto &p : pts)
+                px.push_back(SDL_Point{cx + atf(p.first), cy + atf(p.second)});
+            glyphCutPoly(ren, px);
         };
         auto frame = [&](int x, int y, int w, int h, int r) {
             box(x, y, w, h, r);
@@ -2255,6 +2441,89 @@ static void paintGlyph(SDL_Renderer *ren, int glyph, int cx, int cy, int size)
                 const int dy = y - std::abs(i);
                 box(x + i - 1, glyph == GLYPH_CHEVRON_UP ? -dy - 2 : dy, 3, 3);
             }
+        } else if (glyph == GLYPH_ARROW_LEFT) {
+            /* 文件工具栏：同一套 2 单位圆头笔画，返回与上一级互为 90° 旋转。 */
+            setColor(ren, WHITE);
+            glyphStrokeLine(ren, cx, cy, size, 6.75, 0.0, -6.75, 0.0);
+            glyphStrokeLine(ren, cx, cy, size, -6.75, 0.0, -1.5, -5.25);
+            glyphStrokeLine(ren, cx, cy, size, -6.75, 0.0, -1.5, 5.25);
+        } else if (glyph == GLYPH_ARROW_UP || glyph == GLYPH_ARROW_DOWN) {
+            const double tip = glyph == GLYPH_ARROW_UP ? -6.75 : 6.75;
+            const double wing = tip + (glyph == GLYPH_ARROW_UP ? 5.25 : -5.25);
+            setColor(ren, WHITE);
+            glyphStrokeLine(ren, cx, cy, size, 0.0, -tip, 0.0, tip);
+            glyphStrokeLine(ren, cx, cy, size, 0.0, tip, -5.25, wing);
+            glyphStrokeLine(ren, cx, cy, size, 0.0, tip, 5.25, wing);
+        } else if (glyph == GLYPH_PLUS) {
+            setColor(ren, WHITE);
+            glyphStrokeLine(ren, cx, cy, size, -6.5, 0.0, 6.5, 0.0);
+            glyphStrokeLine(ren, cx, cy, size, 0.0, -6.5, 0.0, 6.5);
+        } else if (glyph == GLYPH_REFRESH) {
+            /* 顺时针单弧 + 两枚圆头倒钩：开口约 50° 居中于 3 点钟方向，
+             * 45° 倒钩与返回/上一级同源，整枚按墨量重心略作光学居中。 */
+            const double kPi = 3.14159265358979;
+            const double r = 6.0, ox = -0.25, oy = 0.28;
+            const double a1 = 330.0;
+            setColor(ren, WHITE);
+            glyphStrokeArc(ren, cx, cy, size, ox, oy, r, 20.0, a1);
+            const double ae = a1 * kPi / 180.0;
+            const double px = ox + std::cos(ae) * r;
+            const double py = oy + std::sin(ae) * r;
+            const double tx = -std::sin(ae), ty = std::cos(ae);
+            const double nx = std::cos(ae), ny = std::sin(ae);
+            const double len = 4.4, rot = 45.0 * kPi / 180.0;
+            const double back = len * std::cos(rot), side = len * std::sin(rot);
+            for (int s = -1; s <= 1; s += 2)
+                glyphStrokeLine(ren, cx, cy, size, px, py,
+                                px - tx * back + s * nx * side,
+                                py - ty * back + s * ny * side);
+        } else if (glyph == GLYPH_FOLDER) {
+            boxf(-8.0, -7.4, 8.2, 5.6, 2.0);
+            boxf(-8.0, -4.9, 16.0, 12.3, 2.4);
+            cutf(-5.8, -2.4, 11.6, 7.3, 1.4);
+        } else if (glyph == GLYPH_FILE_IMAGE) {
+            boxf(-8.0, -8.0, 16.0, 16.0, 3.0);
+            cutDisc(4.4, -3.8, 2.0);
+            cutPoly({{-6.0, 5.6}, {-2.6, -1.8}, {0.2, 2.0},
+                     {2.0, 0.2}, {6.0, 5.6}});
+        } else if (glyph == GLYPH_FILE_VIDEO) {
+            boxf(-8.0, -8.0, 16.0, 16.0, 3.0);
+            cutPoly({{-3.0, -5.0}, {-3.0, 5.0}, {5.2, 0.0}});
+        } else if (glyph == GLYPH_FILE_AUDIO) {
+            boxf(-8.0, -8.0, 16.0, 16.0, 3.0);
+            cutDisc(-4.2, 3.4, 1.95);
+            cutDisc(2.8, 2.2, 1.95);
+            cutLine(-3.05, 3.2, -3.05, -3.2);
+            cutLine(3.95, 2.0, 3.95, -4.3);
+            cutLine(-3.05, -3.2, 3.95, -4.3);
+        } else if (glyph == GLYPH_FILE_ARCHIVE) {
+            boxf(-8.0, -8.0, 16.0, 16.0, 3.0);
+            cutf(-0.9, -6.2, 1.8, 12.4, 0.6);
+            cutf(-3.4, -5.0, 3.9, 2.4, 0.6);
+            cutf(-0.5, -1.2, 3.9, 2.4, 0.6);
+            cutf(-3.4, 2.6, 3.9, 2.4, 0.6);
+        } else if (glyph == GLYPH_FILE_DOC) {
+            boxf(-8.0, -8.0, 16.0, 16.0, 3.0);
+            cutf(-4.8, -5.4, 9.6, 2.4, 1.2);
+            cutf(-4.8, -1.2, 9.6, 2.4, 1.2);
+            cutf(-4.8, 3.0, 6.0, 2.4, 1.2);
+        } else if (glyph == GLYPH_FILE_CODE) {
+            boxf(-8.0, -8.0, 16.0, 16.0, 3.0);
+            cutLine(-1.8, -4.7, -5.6, 0.0);
+            cutLine(-5.6, 0.0, -1.8, 4.7);
+            cutLine(1.8, -4.7, 5.6, 0.0);
+            cutLine(5.6, 0.0, 1.8, 4.7);
+        } else if (glyph == GLYPH_FILE_EXE) {
+            boxf(-8.0, -8.0, 16.0, 16.0, 3.0);
+            cutf(-6.5, -4.6, 13.0, 2.4, 1.0);
+            cutDisc(-5.8, -6.55, 0.95);
+            cutDisc(-2.8, -6.55, 0.95);
+            cutDisc(0.2, -6.55, 0.95);
+        } else if (glyph == GLYPH_FILE_UNKNOWN) {
+            boxf(-8.0, -8.0, 16.0, 16.0, 3.0);
+            cutPoly({{2.0, -8.0}, {8.0, -8.0}, {8.0, -2.0}});
+            cutLine(2.0, -7.2, 2.0, -2.2);
+            cutLine(2.0, -2.2, 7.2, -2.2);
         } else {
             frame(-8, -8, 13, 13, 6);
             for (int i = 2; i <= 6; ++i) box(i, i, 3, 3);
@@ -2262,19 +2531,15 @@ static void paintGlyph(SDL_Renderer *ren, int glyph, int cx, int cy, int size)
         break;
     }
     case GLYPH_MONITOR:    glyphMonitor(ren, cx, cy, size, WHITE); break;
-    case GLYPH_ARROW_UP:   glyphArrow(ren, cx, cy, size, true,  WHITE); break;
-    case GLYPH_ARROW_DOWN: glyphArrow(ren, cx, cy, size, false, WHITE); break;
     case GLYPH_SLIDERS:    glyphSliders(ren, cx, cy, size, WHITE); break;
     case GLYPH_SUN:        glyphSun(ren, cx, cy, size, WHITE); break;
     case GLYPH_MOON:       glyphMoon(ren, cx, cy, size, WHITE); break;
-    case GLYPH_UPDATE:     glyphUpdate(ren, cx, cy, size, WHITE); break;
-    case GLYPH_FOLDER:     glyphFolder(ren, cx, cy, size, WHITE); break;
     case GLYPH_LOGO:       glyphLogo(ren, cx, cy, size, WHITE); break;
     default: break;
     }
 }
 
-/* 固定像素线宽的字形（如 glyphArrow）必须按逻辑尺寸烘焙，
+/* 固定像素线宽的字形（滑杆、太阳、月亮、标志）必须按逻辑尺寸烘焙，
  * 否则下采样会把笔画缩成细线。设备缩放由线性插值完成。 */
 static SDL_Texture *glyphMask(SDL_Renderer *ren, int glyph, int size, int &halfLog)
 {
@@ -2285,7 +2550,7 @@ static SDL_Texture *glyphMask(SDL_Renderer *ren, int glyph, int size, int &halfL
 
     const int n = 2 * hl + 1;
     /* 仅这组图标连线宽也按比例缩放，可先在高分辨率蒙版上绘制。 */
-    const int ss = glyph >= GLYPH_HOME && glyph <= GLYPH_CHECK ? MASK_SS : 1;
+    const int ss = glyph >= GLYPH_HOME && glyph <= GLYPH_FILE_UNKNOWN ? MASK_SS : 1;
     SDL_Surface *cov = nullptr;
     {
         MaskCanvas cv(n * ss, n * ss);
@@ -2552,11 +2817,36 @@ static void recordStartedSession()
     g_history_recorded = true;
     historyUpsert(g_last_ip, g_last_port,
                   g_last_name.empty() ? g_last_ip : g_last_name,
-                  sendModeKey(g_child_mode));
+                  sendModeKey(g_child_mode), g_last_dev_id);
     g_hist = historyLoad();
     g_hist_scroll = 0;
-    /* 新会话写入后，「全部」的范围已变，必须重新确认。 */
-    if (g_history_confirm && g_pending_remove.ip.empty()) g_history_confirm = false;
+    /* 清空全部的范围随新记录变化，必须重新确认；单条删除保留确认框，由
+     * BTN_HIST_CONFIRM 按稳定键重新定位目标行。 */
+    if (g_history_confirm) {
+        if (g_pending_remove.ip.empty()) {
+            g_history_confirm = false;
+        } else if (g_pending_remove.dev_id.empty() &&
+                   !g_last_dev_id.empty() &&
+                   g_pending_remove.ip == g_last_ip &&
+                   g_pending_remove.port == g_last_port) {
+            /* historyUpsert() 把同地址的无 dev_id 旧行吸收进刚写入的新行
+             * 并补上 dev_id；把待删键提升为该行的稳定键。旧行仍在（例如
+             * 写盘失败）时保持空 dev_id，由确认处理按地址匹配。 */
+            bool legacy_kept = false;
+            std::string adopted;
+            for (const HistEntry &e : g_hist) {
+                if (e.ip != g_pending_remove.ip ||
+                    e.port != g_pending_remove.port)
+                    continue;
+                if (e.dev_id.empty()) {
+                    legacy_kept = true;
+                    break;
+                }
+                if (adopted.empty()) adopted = e.dev_id;
+            }
+            if (!legacy_kept) g_pending_remove.dev_id = adopted;
+        }
+    }
     if (g_press >= BTN_HIST_BASE && g_press <= BTN_HIST_CLEAR) g_press = BTN_NONE;
 }
 
@@ -3161,6 +3451,7 @@ static void parseStatLine(const std::string &line, bool from_receiver)
             else if (k == "reason") s.reason = v;
             else if (k == "id") s.id = v;
             else if (k == "dev") s.dev = v;
+            else if (k == "dev_id") s.dev_id = v;
             else if (k == "ip") s.ip = v;
             else if (k == "req") s.req = v;
             else if (k == "policy") s.policy = v;
@@ -3263,6 +3554,8 @@ static void parseStatLine(const std::string &line, bool from_receiver)
                 g_status_tone = StatusTone::Info;
             }
         }
+        if (!s.dev_id.empty()) g_last_dev_id = s.dev_id;
+        if (g_child_mode == SEND_STITCH) stitchSideSyncOnStart(s);
         setSendPhase(SP_LIVE);
         recordStartedSession();
         g_auth_wait_note.clear();
@@ -3292,6 +3585,7 @@ static void parseStatLine(const std::string &line, bool from_receiver)
                     g_status_tone = StatusTone::Info;
                 }
             }
+            if (!s.dev_id.empty()) g_last_dev_id = s.dev_id;
             setSendPhase(SP_LIVE);
             recordStartedSession();
             g_auth_wait_note.clear();
@@ -4088,6 +4382,9 @@ static void stopChild(ChildProc &child, bool extend = false)
      * vddShutdown() – detach the virtual display from here instead. */
     if (hard_kill && extend) {
         std::cout << "强制停止：正在移除虚拟显示器...\n";
+        /* Resolve the same receiver record the sender was using so the
+         * force-detach fallback never saves into another device's row. */
+        vddSetPeer(g_last_dev_id, g_last_ip, g_last_port);
         if (vddForceDetach())
             std::cout << "虚拟显示器已移除\n";
         else
@@ -4430,7 +4727,8 @@ static bool streamTargetIsCurrent(const std::string &ip, int port, int mode)
 /* Own the target strings: history callers pass references into g_hist, and
  * recordStartedSession() reloads that vector when the session actually starts.
  * Returns true when a new child was spawned. */
-static bool launchStream(std::string ip, int port, int mode, std::string name)
+static bool launchStream(std::string ip, int port, int mode, std::string name,
+                         std::string dev_id = std::string())
 {
     /* One sender per process. A different target/mode is a deliberate switch:
      * stop the live child (bounded, graceful) and start the new session. */
@@ -4455,6 +4753,7 @@ static bool launchStream(std::string ip, int port, int mode, std::string name)
     g_last_ip = ip;
     g_last_port = port;
     g_last_name = name;
+    g_last_dev_id = dev_id;
     g_history_recorded = false;
     g_sender_stop_requested = false;
     g_stitch_reconnecting = false;
@@ -4494,11 +4793,13 @@ static bool launchStream(std::string ip, int port, int mode, std::string name)
     /* A stitch session has no capture/encoder: passing codec/quality flags
      * would only suggest they do something. */
     if (stitch) {
-        /* The saved direction is the starting edge; the live card switches it
-         * afterwards with STITCH|side=… . Always one of the four keys. */
-        const int s = kvmSideFromKey(g_cfg.stitch_side.c_str());
+        /* Start on the side remembered for this peer (device id, then stored
+         * address; config.ini is only the default for an unseen device). The
+         * live card switches it afterwards with STITCH|side=… . */
+        const int s = stitchSideForTarget(dev_id, ip, port);
+        g_stitch_launch_side = s;
         args.push_back("--stitch-side");
-        args.push_back(kStitchSideKey[s < 0 ? (int)KVM_SIDE_RIGHT : s]);
+        args.push_back(kStitchSideKey[s]);
         args.push_back("--file-drop");
         args.push_back(g_cfg.file_drop_send ? "1" : "0");
         args.push_back("--accept-files");
@@ -4513,6 +4814,12 @@ static bool launchStream(std::string ip, int port, int mode, std::string name)
             "--scale", std::to_string(g_cfg.scale_percent),
             "--chroma", g_cfg.chroma
         });
+        if (extend && !dev_id.empty()) {
+            /* Let the sender resolve this receiver's remembered VDD
+             * placement before the handshake (address fallback otherwise). */
+            args.push_back("--peer-dev-id");
+            args.push_back(dev_id);
+        }
         if (extend && g_cfg.extend_res != "auto") {
             args.push_back("--extend-res");
             args.push_back(g_cfg.extend_res);
@@ -4574,6 +4881,7 @@ static bool launchStream(std::string ip, int port, int mode, std::string name)
 static void drawFilePage(SDL_Renderer *ren, const FileLayout &L, int hot,
                          int press, bool detached);
 static void fileStopEdit(bool commit);
+static void fileEndDrag();
 static int &fileScroll(bool remote);
 static bool settingsDirty();
 
@@ -4603,10 +4911,28 @@ static std::vector<int> fileVisibleIndices(bool remote)
     return out;
 }
 
+static int fileCurrentVisibleRows()
+{
+    return fileLayout(fileCanvas(g_file_detached)).file_visible;
+}
+
+static void fileClampPaneScrolls()
+{
+    const int rows = fileCurrentVisibleRows();
+    const int max_local =
+        std::max(0, (int)fileVisibleIndices(false).size() - rows);
+    const int max_remote =
+        std::max(0, (int)fileVisibleIndices(true).size() - rows);
+    if (g_file_local_scroll > max_local) g_file_local_scroll = max_local;
+    if (g_file_remote_scroll > max_remote) g_file_remote_scroll = max_remote;
+    if (g_file_local_scroll < 0) g_file_local_scroll = 0;
+    if (g_file_remote_scroll < 0) g_file_remote_scroll = 0;
+}
+
 static int fileMaxScroll(bool remote)
 {
     const int count = (int)fileVisibleIndices(remote).size();
-    return std::max(0, count - FILE_VISIBLE);
+    return std::max(0, count - fileCurrentVisibleRows());
 }
 
 static int fileEntryAtSlot(bool remote, int slot, int scroll)
@@ -4681,8 +5007,7 @@ static void fileLoadLocal(const std::string &path, bool push_history = true,
     for (const FtEntry &e : g_file_local.entries)
         if (g_file_local_marks.count(e.name)) keep.insert(e.name);
     g_file_local_marks.swap(keep);
-    const int max_scroll = std::max(
-        0, (int)fileVisibleIndices(false).size() - FILE_VISIBLE);
+    const int max_scroll = fileMaxScroll(false);
     if (g_file_local_scroll > max_scroll) g_file_local_scroll = max_scroll;
     if (g_file_local_scroll < 0) g_file_local_scroll = 0;
 }
@@ -4815,6 +5140,7 @@ static bool fileOpenDetached()
 {
     if (!openFileWindow()) return false;
     g_file_detached = true;
+    fileClampPaneScrolls();
     if (g_screen == SCR_FILES) setScreen(SCR_HOME);
     g_press = BTN_NONE;
     g_file_press = BTN_NONE;
@@ -4831,6 +5157,7 @@ static void fileAttachToMain()
     }
     closeFileWindow();
     g_file_detached = false;
+    fileClampPaneScrolls();
     setScreen(SCR_FILES);
     if (g_hidden) {
         showFromTray();
@@ -4910,6 +5237,7 @@ static void fileScrollWheel(int dir, int mx, int my, bool detached)
 /* ── page lifecycle ──────────────────────────────────────────────────────── */
 static void closeFileTransfer()
 {
+    if (g_file_drag != FILE_DRAG_NONE) fileEndDrag();
     fileStopEdit(false);
     g_file_pw_pending = false;
     if (g_pw_file_transfer && g_pw_ask.open) closePasswordAsk(false);
@@ -5546,6 +5874,59 @@ static std::string fileTypeText(const FtEntry &e, bool compact)
     return ext;
 }
 
+/* File rows are classified by their last extension for the icon column; the
+ * list is deliberately short so the 16px solid-tile glyphs stay distinct. */
+static bool fileExtMatch(const std::string &ext, const char *tokens)
+{
+    if (ext.empty()) return false;
+    const char *p = tokens;
+    while (*p) {
+        while (*p == ' ') ++p;
+        const char *q = p;
+        while (*q && *q != ' ') ++q;
+        if ((size_t)(q - p) == ext.size() &&
+            std::equal(p, q, ext.begin()))
+            return true;
+        p = q;
+    }
+    return false;
+}
+
+static int fileEntryGlyph(const FtEntry &e)
+{
+    if (e.directory) return GLYPH_FOLDER;
+    const size_t dot = e.name.find_last_of('.');
+    if (dot == std::string::npos || dot == 0 || dot + 1 >= e.name.size())
+        return GLYPH_FILE_UNKNOWN;
+    std::string ext = e.name.substr(dot + 1);
+    if (ext.size() > 10) ext.resize(10);
+    for (char &c : ext) c = (char)std::tolower((unsigned char)c);
+    if (fileExtMatch(ext, "png jpg jpeg gif bmp webp svg ico tif tiff heic "
+                          "heif avif raw psd"))
+        return GLYPH_FILE_IMAGE;
+    if (fileExtMatch(ext, "mp4 mkv mov avi webm flv wmv m4v mpg mpeg ts "
+                          "m2ts 3gp rmvb vob"))
+        return GLYPH_FILE_VIDEO;
+    if (fileExtMatch(ext, "mp3 wav flac aac ogg m4a wma opus ape mid midi "
+                          "aiff alac"))
+        return GLYPH_FILE_AUDIO;
+    if (fileExtMatch(ext, "zip rar 7z tar gz tgz bz2 xz zst lz cab iso img "
+                          "dmg vhd vmdk jar"))
+        return GLYPH_FILE_ARCHIVE;
+    if (fileExtMatch(ext, "txt md markdown pdf doc docx xls xlsx ppt pptx "
+                          "odt ods odp rtf csv tsv epub mobi log"))
+        return GLYPH_FILE_DOC;
+    if (fileExtMatch(ext, "js mjs cjs tsx mts cts jsx py c h cpp cc cxx hpp "
+                          "hh cs java kt kts go rs rb php swift lua pl r sql "
+                          "json jsonc yaml yml toml xml html htm css scss less "
+                          "vue svelte sh bash zsh bat cmd ps1 vbs"))
+        return GLYPH_FILE_CODE;
+    if (fileExtMatch(ext, "exe msi msix appx apk ipa deb rpm pkg appimage "
+                          "bin com dll so dylib sys"))
+        return GLYPH_FILE_EXE;
+    return GLYPH_FILE_UNKNOWN;
+}
+
 static std::string fileTaskStatusText(const FileTask &t)
 {
     switch (t.state) {
@@ -5628,9 +6009,7 @@ static void drainFileEvents()
                         if (g_file_remote_marks.count(en.name))
                             keep.insert(en.name);
                     g_file_remote_marks.swap(keep);
-                    const int max_scroll = std::max(
-                        0,
-                        (int)fileVisibleIndices(true).size() - FILE_VISIBLE);
+                    const int max_scroll = fileMaxScroll(true);
                     if (g_file_remote_scroll > max_scroll)
                         g_file_remote_scroll = max_scroll;
                     if (g_file_remote_scroll < 0) g_file_remote_scroll = 0;
@@ -6074,7 +6453,7 @@ static void requestWindowClose()
 
 static void hideToTray()
 {
-    if (!g_tray_ok || g_hidden) return;
+    if (!trayLive() || g_hidden) return;
     /* A pending prompt (approval / password) is time-limited; hiding the
      * window would make it unanswerable while the deadline keeps running. */
     if (g_auth_ask.open || g_pw_ask.open || g_set_pw.open)
@@ -6257,6 +6636,7 @@ static void trayMenuSync()
         h.name = e.name;
         h.ip = e.ip;
         h.port = e.port;
+        h.dev_id = e.dev_id;
         h.last_mode = sendModeFromKey(e.mode);
         /* The submenu's floating header: what a click would repeat, when it
          * last happened and how often the host was used. */
@@ -6391,7 +6771,9 @@ static void buildFileButtons()
                                     BTN_FILE_REMOTE_ROW_BASE};
     static const int check_base[2] = {BTN_FILE_LOCAL_CHECK_BASE,
                                       BTN_FILE_REMOTE_CHECK_BASE};
-    static const char *tool_label[5] = {"←", "↑", "", "＋", "隐"};
+    static const char *tool_label[5] = {"", "", "", "", "隐"};
+    static const int tool_glyph[5] = {GLYPH_ARROW_LEFT, GLYPH_ARROW_UP,
+                                     GLYPH_REFRESH, GLYPH_PLUS, GLYPH_NONE};
     for (int side = 0; side < 2; ++side) {
         const bool remote = side != 0;
         const FtListing &list = fileListing(remote);
@@ -6418,7 +6800,7 @@ static void buildFileButtons()
             default: break;
             }
             addButton(r.x, r.y, r.w, r.h, tool_label[i], id, BTN_V_SECONDARY,
-                      i == 2 ? GLYPH_UPDATE : GLYPH_NONE, g_fontS, can_nav && on);
+                      tool_glyph[i], g_fontS, can_nav && on);
         }
         addButton(L.pathBox[side].x, L.pathBox[side].y, L.pathBox[side].w,
                   L.pathBox[side].h, "", path_ids[side], BTN_V_GHOST,
@@ -6429,7 +6811,7 @@ static void buildFileButtons()
         addButton(L.checkAll[side].x, L.checkAll[side].y, L.checkAll[side].w,
                   L.checkAll[side].h, "", check_all_ids[side], BTN_V_GHOST,
                   GLYPH_NONE, nullptr, !vis.empty());
-        for (int slot = 0; slot < FILE_VISIBLE; ++slot) {
+        for (int slot = 0; slot < L.file_visible; ++slot) {
             if (fileEntryAtSlot(remote, slot, fileScroll(remote)) < 0) break;
             const SDL_Rect cb = L.checks[side][slot];
             addButton(cb.x, cb.y, cb.w, cb.h, "",
@@ -6600,10 +6982,12 @@ static void buildButtons()
             if (g_child_mode == SEND_STITCH && homeSenderSession() &&
                 g_send_phase == SP_LIVE) {
                 const int cur = stitchSideCurrent();
-                for (int i = 0; i < 4; i++)
+                for (int i = 0; i < 4; i++) {
+                    const int side = kStitchSideOrder[i];
                     addChoice(HOME_STITCH_CHIP_X(i), HOME_STITCH_DIR_Y,
-                              ST_DIR_CHIP_W, ST_DIR_CHIP_H, kStitchSideLabel[i],
-                              BTN_STITCH_SWITCH_BASE + i, i == cur, g_fontS);
+                              ST_DIR_CHIP_W, ST_DIR_CHIP_H, kStitchSideLabel[side],
+                              BTN_STITCH_SWITCH_BASE + side, side == cur, g_fontS);
+                }
             }
             if (homeSenderFailed()) {
                 addButton(HOME_SESSION_FAIL_LOG_X, HOME_SESSION_ACTION_Y,
@@ -6924,7 +7308,7 @@ static std::string stitchControlHint(SDL_Color &color)
         return sendPhaseLabel();
     }
     int side = kvmSideFromKey(s.side.c_str());
-    if (side < 0) side = stitchSideFromConfig();
+    if (side < 0) side = g_stitch_launch_side;
     if (s.valid && s.event == "stitch") {
         if (s.state == "reconnecting") {
             color = THEME.warning;
@@ -7210,7 +7594,7 @@ static void drawHeader()
                           done ? THEME.successTint : THEME.primaryTint);
             if (g_hot == BTN_HDR_UPDATE || g_press == BTN_HDR_UPDATE)
                 fillRoundRect(g_ren, r, rad, withAlpha(WHITE, 0x1F));
-            drawGlyph(g_ren, GLYPH_UPDATE, r.x + r.w / 2, r.y + r.h / 2 - 2, 18,
+            drawGlyph(g_ren, GLYPH_REFRESH, r.x + r.w / 2, r.y + r.h / 2 - 2, 18,
                       done ? THEME.onSuccessTint : THEME.onPrimaryTint);
             if (ui.state == UpdateState::Downloading) {
                 int p = updateProgress();
@@ -7289,29 +7673,49 @@ static int fileDrawChip(SDL_Renderer *ren, int x, int y, const char *text,
     return r.w;
 }
 
+/* User-resizable right-hand column widths (logical px); 名称 takes the rest. */
+static int g_file_col_date = FILE_COL_FULL_DATE;
+static int g_file_col_type = 54;
+static int g_file_col_size = 62;
+
 struct FileCols {
     int name_x, name_w, date_x, date_w, type_x, type_w, size_x, size_w;
 };
 static FileCols fileCols(const SDL_Rect &p)
 {
     FileCols c{};
-    /* 仅在窄栏时压缩日期和类型，主窗口和分离窗口都按实际列宽计算。 */
-    const bool compact = p.w < 380;
-    /* Measured at 14 px: "MM/DD HH:MM" ~77 px, "YYYY/MM/DD HH:MM" ~115 px;
+    /* 修改日期/类型/大小可拖动表头分隔线调整，名称列占用剩余宽度。
+     * Measured at 14 px: "MM/DD HH:MM" ~77 px, "YYYY/MM/DD HH:MM" ~115 px;
      * at a 125% display the font is rasterised at 18 px (105/157 px) while the
-     * layout rounds to uiPx. 88/130 are the smallest widths that still fit at
-     * every quarter-step scale up to 300% (see the review measurements). */
-    const int date_w = compact ? 88 : 130;
-    const int type_w = compact ? 38 : 50;
-    const int size_w = 62, pad = 10;
+     * layout rounds to uiPx.  Date text draws inside date_w - FILE_COL_DATE_CHROME,
+     * so FILE_COL_MIN_DATE / FILE_COL_FULL_DATE (94/136 total → 84/126
+     * drawable) are the smallest widths that fit every quarter-step scale up
+     * to 300%. */
+    const int pad = 10;
     c.name_x = p.x + 50;
-    c.name_w = p.w - 50 - date_w - type_w - size_w - pad;
-    if (c.name_w < 40) c.name_w = 40;
+    const int avail = p.w - 50 - pad;
+    int date_w = std::max(FILE_COL_MIN_DATE, g_file_col_date);
+    int type_w = std::max(FILE_COL_MIN_TYPE, g_file_col_type);
+    int size_w = std::max(FILE_COL_MIN_SIZE, g_file_col_size);
+    int name_w = avail - date_w - type_w - size_w;
+    if (name_w < FILE_COL_MIN_NAME) {
+        int deficit = FILE_COL_MIN_NAME - name_w;
+        auto take = [&](int &w, int floor_w) {
+            const int d = std::min(deficit, std::max(0, w - floor_w));
+            w -= d;
+            deficit -= d;
+        };
+        take(date_w, FILE_COL_MIN_DATE);
+        take(type_w, FILE_COL_MIN_TYPE);
+        take(size_w, FILE_COL_MIN_SIZE);
+        name_w = std::max(1, avail - date_w - type_w - size_w);
+    }
+    c.name_w = name_w;
     c.date_x = c.name_x + c.name_w;
     c.date_w = date_w;
     c.type_x = c.date_x + c.date_w;
     c.type_w = type_w;
-    c.size_x = p.x + p.w - pad - size_w;
+    c.size_x = c.type_x + c.type_w;
     c.size_w = size_w;
     return c;
 }
@@ -7378,9 +7782,14 @@ static void fileDrawListing(SDL_Renderer *ren, const FileLayout &L, int side,
                             int hot, int press)
 {
     const bool remote = side != 0;
-    const bool compact = L.panes[side].w < 380;
     const FtListing &list = fileListing(remote);
     const FileCols c = fileCols(L.panes[side]);
+    /* 列被拖窄后日期自动改用短格式，类型列用短标签，避免裁出残缺字段。
+     * 日期阈值直接比较实际交给 fitText 的可绘制宽度。 */
+    const int date_draw_w = c.date_w - FILE_COL_DATE_CHROME;
+    const bool date_compact =
+        L.panes[side].w < 380 || date_draw_w < FILE_COL_FULL_DATE_DRAW;
+    const bool type_compact = L.panes[side].w < 380 || c.type_w < 48;
     const SDL_Rect hdr = L.colHdr[side];
     const std::vector<int> vis = fileVisibleIndices(remote);
     const std::set<std::string> &marks = fileMarks(remote);
@@ -7399,14 +7808,23 @@ static void fileDrawListing(SDL_Renderer *ren, const FileLayout &L, int side,
                   hot == check_all_id || press == check_all_id);
     drawTextV(ren, "名称", c.name_x, hdr.y + hdr.h / 2, THEME.textDim,
               g_fontS, ALIGN_LEFT);
-    drawTextV(ren, "修改日期", c.date_x, hdr.y + hdr.h / 2, THEME.textDim,
-              g_fontS, ALIGN_LEFT);
-    drawTextV(ren, "类型", c.type_x, hdr.y + hdr.h / 2, THEME.textDim,
-              g_fontS, ALIGN_LEFT);
+    drawTextV(ren, "修改日期", c.date_x + FILE_COL_PAD, hdr.y + hdr.h / 2,
+              THEME.textDim, g_fontS, ALIGN_LEFT);
+    drawTextV(ren, "类型", c.type_x + FILE_COL_PAD, hdr.y + hdr.h / 2,
+              THEME.textDim, g_fontS, ALIGN_LEFT);
     drawTextV(ren, "大小", L.panes[side].x + L.panes[side].w - 8,
               hdr.y + hdr.h / 2, THEME.textDim, g_fontS, ALIGN_RIGHT);
+    /* 列分隔线同时是拖动把手；悬停/拖动时用主色加粗提示。 */
+    const int col_bx[3] = {c.date_x, c.type_x, c.size_x};
+    for (int i = 0; i < 3; ++i) {
+        const bool active = g_file_col_hot == i && g_file_col_hot_side == side;
+        const int lw = active ? 2 : 1;
+        fillRoundRect(ren, {col_bx[i] - (active ? 1 : 0), hdr.y + 4,
+                            lw, hdr.h - 8}, 0,
+                      active ? THEME.accent : withAlpha(THEME.border, 0x60));
+    }
 
-    for (int slot = 0; slot < FILE_VISIBLE; ++slot) {
+    for (int slot = 0; slot < L.file_visible; ++slot) {
         const int idx = fileEntryAtSlot(remote, slot, scroll);
         if (idx < 0) break;
         const FtEntry &e = list.entries[(size_t)idx];
@@ -7423,24 +7841,25 @@ static void fileDrawListing(SDL_Renderer *ren, const FileLayout &L, int side,
         fileDrawCheck(ren, L.checks[side][slot], marks.count(e.name) != 0,
                       hot == check_id || press == check_id);
         if (e.directory) {
-            drawGlyph(ren, GLYPH_FOLDER, row.x + 32, row.y + row.h / 2, 14,
+            drawGlyph(ren, GLYPH_FOLDER, row.x + 32, row.y + row.h / 2, 16,
                       THEME.accent);
         } else {
-            drawRoundRect(ren, SDL_Rect{row.x + 26, row.y + 7, 12, 16}, 2,
-                          THEME.surfaceAlt, THEME.border);
+            drawGlyph(ren, fileEntryGlyph(e), row.x + 32, row.y + row.h / 2, 16,
+                      THEME.accent);
         }
         drawText(ren, fitText(e.name, g_fontS, c.name_w - 6), c.name_x,
                  row.y + 7, THEME.text, g_fontS);
         drawText(ren,
-                 fitText(fileDateText(e.mtime, compact), g_fontS, c.date_w - 4),
-                 c.date_x, row.y + 7, THEME.textDim, g_fontS);
+                 fitText(fileDateText(e.mtime, date_compact), g_fontS,
+                         date_draw_w),
+                 c.date_x + FILE_COL_PAD, row.y + 7, THEME.textDim, g_fontS);
         /* If an extension cannot fit, show 文件/目录 instead of an ellipsized
          * fragment; a clipped 文件夹 must never read as a plain file. */
-        std::string type = fileTypeText(e, compact);
-        if (fitText(type, g_fontS, c.type_w - 4) != type)
+        std::string type = fileTypeText(e, type_compact);
+        if (fitText(type, g_fontS, c.type_w - FILE_COL_PAD - 2) != type)
             type = e.directory ? "目录" : "文件";
-        drawText(ren, fitText(type, g_fontS, c.type_w - 4),
-                 c.type_x, row.y + 7, THEME.textDim, g_fontS);
+        drawText(ren, fitText(type, g_fontS, c.type_w - FILE_COL_PAD - 2),
+                 c.type_x + FILE_COL_PAD, row.y + 7, THEME.textDim, g_fontS);
         drawTextV(ren,
                   fitText(e.directory ? "—" : fileSizeText(e.size), g_fontS,
                           c.size_w),
@@ -7463,9 +7882,9 @@ static void fileDrawListing(SDL_Renderer *ren, const FileLayout &L, int side,
 
     std::string foot;
     const int total = (int)vis.size();
-    if (total > FILE_VISIBLE) {
+    if (total > L.file_visible) {
         foot = std::to_string(scroll + 1) + "–" +
-               std::to_string(std::min(total, scroll + FILE_VISIBLE)) + " / " +
+               std::to_string(std::min(total, scroll + L.file_visible)) + " / " +
                std::to_string(total) + " · 滚轮翻页";
     }
     if (list.truncated)
@@ -7638,6 +8057,151 @@ static void drawFilePage(SDL_Renderer *ren, const FileLayout &L, int hot,
         fileDrawListing(ren, L, side, hot, press);
     }
     fileDrawTasks(ren, L, hot);
+    /* 拖动条：位于目录面板与传输列表之间的空档，可上下拉动分配高度。 */
+    const bool split_active = g_file_drag == FILE_DRAG_SPLIT || g_file_split_hot;
+    const int gw = split_active ? 64 : 44;
+    const int gh = 4;
+    fillRoundRect(ren, {L.split.x + (L.split.w - gw) / 2,
+                        L.split.y + (L.split.h - gh) / 2, gw, gh}, gh / 2,
+                  split_active ? THEME.accent : THEME.border);
+}
+
+/* ── file page resize handles (splitter + column dividers) ─────────────── */
+static bool fileSplitAt(const FileLayout &L, int x, int y)
+{
+    return x >= L.split.x && x < L.split.x + L.split.w &&
+           y >= L.split.y && y < L.split.y + L.split.h;
+}
+
+static int fileColumnBoundaryAt(const FileLayout &L, int x, int y, int &side)
+{
+    for (int s = 0; s < 2; ++s) {
+        const SDL_Rect &hdr = L.colHdr[s];
+        if (y < hdr.y || y >= hdr.y + hdr.h) continue;
+        const FileCols c = fileCols(L.panes[s]);
+        const int bx[3] = {c.date_x, c.type_x, c.size_x};
+        for (int i = 0; i < 3; ++i)
+            if (std::abs(x - bx[i]) <= 4) { side = s; return i; }
+    }
+    return -1;
+}
+
+static bool fileBeginResize(const FileLayout &L, bool detached, Uint32 win_id,
+                            int x, int y)
+{
+    if (fileSplitAt(L, x, y)) {
+        int lo = 0, hi = 0;
+        fileSplitBounds(fileCanvas(detached), lo, hi);
+        g_file_drag = FILE_DRAG_SPLIT;
+        g_file_drag_win = win_id;
+        g_file_drag_detached = detached;
+        g_file_drag_y0 = y;
+        g_file_drag_extra0 = std::clamp(g_file_split_extra, lo, hi);
+        g_file_split_hot = true;
+        g_file_col_hot = -1;
+        g_file_col_hot_side = -1;
+        SDL_CaptureMouse(SDL_TRUE);
+        g_ui_dirty = true;
+        return true;
+    }
+    int side = -1;
+    const int boundary = fileColumnBoundaryAt(L, x, y, side);
+    if (boundary >= 0) {
+        const FileCols c = fileCols(L.panes[side]);
+        g_file_drag = FILE_DRAG_COL;
+        g_file_drag_win = win_id;
+        g_file_drag_detached = detached;
+        g_file_drag_x0 = x;
+        g_file_drag_col_boundary = boundary;
+        g_file_drag_col_side = side;
+        g_file_drag_col_w0[0] = c.name_w;
+        g_file_drag_col_w0[1] = c.date_w;
+        g_file_drag_col_w0[2] = c.type_w;
+        g_file_drag_col_w0[3] = c.size_w;
+        g_file_col_hot = boundary;
+        g_file_col_hot_side = side;
+        g_file_split_hot = false;
+        SDL_CaptureMouse(SDL_TRUE);
+        g_ui_dirty = true;
+        return true;
+    }
+    return false;
+}
+
+static void fileUpdateDrag(int mx, int my)
+{
+    if (g_file_drag == FILE_DRAG_SPLIT) {
+        int lo = 0, hi = 0;
+        const SDL_Rect c = fileCanvas(g_file_drag_detached);
+        fileSplitBounds(c, lo, hi);
+        g_file_split_extra = std::clamp(g_file_drag_extra0 + (my - g_file_drag_y0),
+                                        lo, hi);
+        fileClampPaneScrolls();
+        g_ui_dirty = true;
+        return;
+    }
+    if (g_file_drag != FILE_DRAG_COL) return;
+    static const int floors[4] = {FILE_COL_MIN_NAME, FILE_COL_MIN_DATE,
+                                  FILE_COL_MIN_TYPE, FILE_COL_MIN_SIZE};
+    int w[4] = {g_file_drag_col_w0[0], g_file_drag_col_w0[1],
+                g_file_drag_col_w0[2], g_file_drag_col_w0[3]};
+    const int boundary = g_file_drag_col_boundary;
+    const int delta = mx - g_file_drag_x0;
+    if (delta > 0) {
+        /* 向右拉宽左列：依次从右侧相邻列借空间，直到各自下限。 */
+        int remain = delta, moved = 0;
+        for (int j = boundary + 1; j < 4 && remain > 0; ++j) {
+            const int avail = std::max(0, w[j] - floors[j]);
+            const int d = std::min(avail, remain);
+            w[j] -= d;
+            remain -= d;
+            moved += d;
+        }
+        w[boundary] += moved;
+    } else if (delta < 0) {
+        /* 向左收窄左列：让出的宽度先给紧邻的右列。 */
+        const int d = std::min(-delta, std::max(0, w[boundary] - floors[boundary]));
+        w[boundary] -= d;
+        w[boundary + 1] += d;
+    }
+    g_file_col_date = w[1];
+    g_file_col_type = w[2];
+    g_file_col_size = w[3];
+    g_ui_dirty = true;
+}
+
+static void fileEndDrag()
+{
+    if (g_file_drag == FILE_DRAG_NONE) return;
+    g_file_drag = FILE_DRAG_NONE;
+    g_file_drag_win = 0;
+    g_file_split_hot = false;
+    g_file_col_hot = -1;
+    g_file_col_hot_side = -1;
+    SDL_CaptureMouse(SDL_FALSE);
+    g_ui_dirty = true;
+}
+
+enum FileCursorKind { FILE_CUR_DEFAULT = 0, FILE_CUR_VERTICAL, FILE_CUR_HORIZONTAL };
+static SDL_Cursor *g_file_cur_v = nullptr;
+static SDL_Cursor *g_file_cur_h = nullptr;
+static int         g_file_cur_kind = -1;
+
+static void fileSetCursorKind(int kind)
+{
+    if (kind == g_file_cur_kind) return;
+    g_file_cur_kind = kind;
+    SDL_Cursor *cur = SDL_GetDefaultCursor();
+    if (kind == FILE_CUR_VERTICAL) {
+        if (!g_file_cur_v)
+            g_file_cur_v = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_SIZENS);
+        if (g_file_cur_v) cur = g_file_cur_v;
+    } else if (kind == FILE_CUR_HORIZONTAL) {
+        if (!g_file_cur_h)
+            g_file_cur_h = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_SIZEWE);
+        if (g_file_cur_h) cur = g_file_cur_h;
+    }
+    if (cur) SDL_SetCursor(cur);
 }
 
 /* 两块屏幕截取同一幅风景。每种配色只生成一次，之后和图标共用纹理缓存。
@@ -8360,13 +8924,52 @@ static void onButton(int id, bool file_window = false)
         if (id == BTN_HIST_CANCEL) g_history_confirm = false;
         if (id == BTN_HIST_CONFIRM) {
             const bool all = g_pending_remove.ip.empty();
-            if (all) historyClear();
-            else historyDelete(g_pending_remove.ip, g_pending_remove.port);
-            g_hist = historyLoad();
-            const bool failed = all ? !g_hist.empty() : std::any_of(g_hist.begin(), g_hist.end(),
-                [](const HistEntry &e) {
-                    return e.ip == g_pending_remove.ip && e.port == g_pending_remove.port;
-                });
+            bool failed = false;
+            if (all) {
+                historyClear();
+                g_hist = historyLoad();
+                failed = !g_hist.empty();
+            } else {
+                /* 确认期间可能有新会话写入（无 dev_id 的旧行被吸收并补上
+                 * dev_id，或同一 dev_id 的地址被刷新），按稳定键重新定位目标。 */
+                const std::string want_ip = g_pending_remove.ip;
+                const int want_port = g_pending_remove.port;
+                const std::string want_dev = g_pending_remove.dev_id;
+                const std::vector<HistEntry> cur = historyLoad();
+                std::string ip = want_ip, dev = want_dev;
+                int port = want_port;
+                bool found = false;
+                for (const HistEntry &e : cur) {
+                    const bool hit = !want_dev.empty()
+                        ? e.dev_id == want_dev
+                        : (e.ip == want_ip && e.port == want_port &&
+                           e.dev_id.empty());
+                    if (hit) {
+                        ip = e.ip;
+                        port = e.port;
+                        dev = e.dev_id;
+                        found = true;
+                        break;
+                    }
+                }
+                if (found) {
+                    failed = !historyDelete(ip, port, dev);
+                    g_hist = historyLoad();
+                    if (!failed) {
+                        /* 写盘失败时 historyDelete 仍返回 true，再核对一次磁盘结果。 */
+                        const auto still = [&](const HistEntry &e) {
+                            return dev.empty()
+                                ? (e.ip == ip && e.port == port &&
+                                   e.dev_id.empty())
+                                : e.dev_id == dev;
+                        };
+                        failed = std::any_of(g_hist.begin(), g_hist.end(), still);
+                    }
+                } else {
+                    /* 行已被删除或合并，无需再删。 */
+                    g_hist = historyLoad();
+                }
+            }
             g_status_note = failed ? "未能移除记录，请检查历史文件的写入权限" : "";
             g_status_tone = failed ? StatusTone::Error : StatusTone::Info;
             g_history_confirm = false;
@@ -8408,11 +9011,13 @@ static void onButton(int id, bool file_window = false)
     if (id >= BTN_STITCH_SWITCH_BASE && id < BTN_STITCH_SWITCH_BASE + 4) {
         const int side = id - BTN_STITCH_SWITCH_BASE;
         const std::string key = kStitchSideKey[side];
-        /* A 50 ms STAT echo confirms the switch; persist immediately so the
-         * next session starts on the same edge even if the echo is missed. */
-        g_cfg.stitch_side = key;
-        g_cfg_edit.stitch_side = key;
-        configSave(g_cfg);
+        /* Persist this peer's direction immediately (keyed by its dev_id, or
+         * ip:port before an id is known) so the next connection to it starts
+         * on the same edge; g_cfg.stitch_side stays the default for unseen
+         * devices, and other peers keep their own choices. */
+        g_stitch_launch_side = side;
+        if (!g_last_ip.empty())
+            stitchSideSet(g_last_dev_id, g_last_ip, g_last_port, key);
         if (sendToChild(g_sender, std::string("STITCH|side=") + key)) {
             g_status_note = std::string("拼接方向：") + kStitchSideLabel[side];
         } else if (g_child_mode == SEND_STITCH && g_sender.active) {
@@ -8421,9 +9026,10 @@ static void onButton(int id, bool file_window = false)
              * so the target shows its consent dialog again. Say so instead of
              * claiming the switch is already live. */
             const std::string ip = g_last_ip, nm = g_last_name;
+            const std::string did = g_last_dev_id;
             const int port = g_last_port;
             stopSender();
-            launchStream(ip, port, SEND_STITCH, nm);
+            launchStream(ip, port, SEND_STITCH, nm, did);
             /* launchStream leaves its own failure note (and screen) alone. */
             if (g_sender.active)
                 g_status_note = std::string("已按新方向重连：") +
@@ -8512,9 +9118,9 @@ static void onButton(int id, bool file_window = false)
         toggleLogWindow();
         break;
     case BTN_HOME_SESSION_RETRY:
-        /* Retry keeps the saved stitch direction; the live card can switch it
-         * once the session is up. */
-        launchStream(g_last_ip, g_last_port, g_child_mode, g_last_name);
+        /* Retry re-resolves the peer's remembered stitch direction. */
+        launchStream(g_last_ip, g_last_port, g_child_mode, g_last_name,
+                     g_last_dev_id);
         break;
     case BTN_HOME_SESSION_DISMISS:
         /* Return to the connect card; searching must stay reachable after a
@@ -8829,10 +9435,11 @@ static void onButton(int id, bool file_window = false)
                      * session with the new params instead. */
                     const int mode = g_child_mode;
                     const std::string ip = g_last_ip, nm = g_last_name;
+                    const std::string did = g_last_dev_id;
                     const int port = g_last_port;
                     stopSender();
                     g_status_note = "控制台模式：已按新参数重启会话";
-                    launchStream(ip, port, mode, nm);
+                    launchStream(ip, port, mode, nm, did);
                     return;
                 }
             }
@@ -8845,9 +9452,10 @@ static void onButton(int id, bool file_window = false)
         if (stitch_drop_changed && g_sender.active &&
             g_child_mode == SEND_STITCH) {
             const std::string ip = g_last_ip, nm = g_last_name;
+            const std::string did = g_last_dev_id;
             const int port = g_last_port;
             stopSender();
-            launchStream(ip, port, SEND_STITCH, nm);
+            launchStream(ip, port, SEND_STITCH, nm, did);
             if (g_sender.active)
                 g_status_note = g_cfg.file_drop_send
                                     ? "已开启拖拽发送并重连拼接（对方需再次确认）"
@@ -8981,22 +9589,22 @@ static void onButton(int id, bool file_window = false)
 
     default:
         if (id >= BTN_FILE_LOCAL_ROW_BASE &&
-            id < BTN_FILE_LOCAL_ROW_BASE + FILE_VISIBLE) {
+            id < BTN_FILE_LOCAL_ROW_BASE + FILE_VISIBLE_MAX) {
             fileActivateRow(false, id - BTN_FILE_LOCAL_ROW_BASE);
             break;
         }
         if (id >= BTN_FILE_REMOTE_ROW_BASE &&
-            id < BTN_FILE_REMOTE_ROW_BASE + FILE_VISIBLE) {
+            id < BTN_FILE_REMOTE_ROW_BASE + FILE_VISIBLE_MAX) {
             fileActivateRow(true, id - BTN_FILE_REMOTE_ROW_BASE);
             break;
         }
         if (id >= BTN_FILE_LOCAL_CHECK_BASE &&
-            id < BTN_FILE_LOCAL_CHECK_BASE + FILE_VISIBLE) {
+            id < BTN_FILE_LOCAL_CHECK_BASE + FILE_VISIBLE_MAX) {
             fileToggleMark(false, id - BTN_FILE_LOCAL_CHECK_BASE);
             break;
         }
         if (id >= BTN_FILE_REMOTE_CHECK_BASE &&
-            id < BTN_FILE_REMOTE_CHECK_BASE + FILE_VISIBLE) {
+            id < BTN_FILE_REMOTE_CHECK_BASE + FILE_VISIBLE_MAX) {
             fileToggleMark(true, id - BTN_FILE_REMOTE_CHECK_BASE);
             break;
         }
@@ -9044,10 +9652,11 @@ static void onButton(int id, bool file_window = false)
                 } else if (kind == 5) {
                     openFileTransfer(e.ip, e.name);
                 } else if (kind >= 1 && kind <= 3) {
-                    launchStream(e.ip, e.port, kind - 1, e.name);
+                    launchStream(e.ip, e.port, kind - 1, e.name, e.dev_id);
                 } else {
                     /* row body click: reconnect with the entry's last mode */
-                    launchStream(e.ip, e.port, sendModeFromKey(e.mode), e.name);
+                    launchStream(e.ip, e.port, sendModeFromKey(e.mode), e.name,
+                                 e.dev_id);
                 }
             }
             break;
@@ -9199,9 +9808,8 @@ int main(int argc, char *argv[])
 
     /* Windows tray: the close button hides the window instead of ending a
      * session. Unsupported platforms keep the normal close-to-exit behaviour. */
-    g_tray_ok = trayInit(trayTooltip());
+    if (trayInit(trayTooltip())) logPush("[gui] 托盘图标已创建");
     g_tray_tip_last = trayTooltip();
-    if (g_tray_ok) logPush("[gui] 托盘图标已创建");
 
     if (g_cfg.show_log_window) openLogWindow();
 
@@ -9246,7 +9854,7 @@ int main(int argc, char *argv[])
                         stopReceiver();       /* single stop path, even on quit */
                         running = false;
                     }
-                } else if (g_tray_ok) {
+                } else if (trayLive()) {
                     hideToTray();                 /* window X: keep running */
                 } else {
                     running = false;
@@ -9257,9 +9865,11 @@ int main(int argc, char *argv[])
                 if (g_log_win && ev.window.windowID == SDL_GetWindowID(g_log_win))
                     closeLogWindow();
                 else if (g_file_win &&
-                         ev.window.windowID == SDL_GetWindowID(g_file_win))
+                         ev.window.windowID == SDL_GetWindowID(g_file_win)) {
+                    if (g_file_drag != FILE_DRAG_NONE) fileEndDrag();
                     closeFileTransfer();
-                else if (g_tray_ok)
+                }
+                else if (trayLive())
                     hideToTray();
                 else
                     running = false;
@@ -9271,8 +9881,14 @@ int main(int argc, char *argv[])
                     /* A path edit belongs to whichever window had focus; do
                      * not leave SDL text input enabled for a hidden field. */
                     if (g_file_edit_side >= 0) fileStopEdit(false);
+                    if (g_file_drag != FILE_DRAG_NONE &&
+                        g_file_drag_win == ev.window.windowID)
+                        fileEndDrag();
                     g_file_press = BTN_NONE;
                 } else if (ev.window.windowID == SDL_GetWindowID(g_win)) {
+                    if (g_file_drag != FILE_DRAG_NONE &&
+                        g_file_drag_win == ev.window.windowID)
+                        fileEndDrag();
                     g_press = BTN_NONE;
                 }
             }
@@ -9317,6 +9933,11 @@ int main(int argc, char *argv[])
                     scrollDeviceList(-dir);
                 }
             }
+            else if (ev.type == SDL_MOUSEMOTION) {
+                if (g_file_drag != FILE_DRAG_NONE &&
+                    ev.motion.windowID == g_file_drag_win)
+                    fileUpdateDrag(uiCoord(ev.motion.x), uiCoord(ev.motion.y));
+            }
             else if (ev.type == SDL_MOUSEBUTTONDOWN &&
                      ev.button.button == SDL_BUTTON_LEFT) {
                 if (g_log_win && ev.button.windowID == SDL_GetWindowID(g_log_win)) {
@@ -9332,11 +9953,12 @@ int main(int argc, char *argv[])
                     }
                     g_file_press = BTN_NONE;
                     SDL_Point p{uiCoord(ev.button.x), uiCoord(ev.button.y)};
-                    if (g_file_edit_side >= 0) {
-                        const FileLayout L = fileLayout(fileCanvas(true));
-                        if (!SDL_PointInRect(&p, &L.pathBox[g_file_edit_side]))
-                            fileStopEdit(false);
-                    }
+                    const FileLayout L = fileLayout(fileCanvas(true));
+                    if (g_file_edit_side >= 0 &&
+                        !SDL_PointInRect(&p, &L.pathBox[g_file_edit_side]))
+                        fileStopEdit(false);
+                    if (fileBeginResize(L, true, ev.button.windowID, p.x, p.y))
+                        continue;
                     for (const Button &b : g_file_buttons) {
                         if (!b.enabled) continue;
                         if (SDL_PointInRect(&p, &b.rect)) {
@@ -9352,6 +9974,11 @@ int main(int argc, char *argv[])
                         if (!SDL_PointInRect(&p, &L.pathBox[g_file_edit_side]))
                             fileStopEdit(false);
                     }
+                    if (g_screen == SCR_FILES && topModal() == MODAL_NONE) {
+                        const FileLayout L = fileLayout(fileCanvas(false));
+                        if (fileBeginResize(L, false, ev.button.windowID, p.x, p.y))
+                            continue;
+                    }
                     const bool modal = (topModal() != MODAL_NONE);
                     for (size_t i = 0; i < g_buttons.size(); i++) {
                         const Button &b = g_buttons[i];
@@ -9362,6 +9989,14 @@ int main(int argc, char *argv[])
             }
             else if (ev.type == SDL_MOUSEBUTTONUP &&
                      ev.button.button == SDL_BUTTON_LEFT) {
+                if (g_file_drag != FILE_DRAG_NONE) {
+                    if (ev.button.windowID == g_file_drag_win) {
+                        fileEndDrag();
+                        g_press = BTN_NONE;
+                        g_file_press = BTN_NONE;
+                    }
+                    continue;
+                }
                 if (g_file_win &&
                     ev.button.windowID == SDL_GetWindowID(g_file_win)) {
                     if (topModal() != MODAL_NONE) {
@@ -9816,10 +10451,13 @@ int main(int argc, char *argv[])
                            tr.launch <= TRAY_LAUNCH_STITCH) {
                     /* launchStream switches a live session (stop + relaunch)
                      * when the target or mode differs, and is a no-op when the
-                     * same endpoint/mode is already running. */
+                     * same endpoint/mode is already running. The tray request
+                     * echoes the chosen row's device id, so a reused address
+                     * with several devices resolves to the right one. */
                     const bool started =
                         launchStream(tr.ip, tr.port,
-                                     tr.launch - TRAY_LAUNCH_MIRROR, tr.name);
+                                     tr.launch - TRAY_LAUNCH_MIRROR, tr.name,
+                                     tr.dev_id);
                     if (g_hidden) {
                         if (started) {
                             trayNotify("正在连接",
@@ -9842,7 +10480,7 @@ int main(int argc, char *argv[])
                     }
                 }
             }
-            if (g_tray_ok) {
+            if (trayLive()) {
                 const std::string tip = trayTooltip();
                 if (tip != g_tray_tip_last) {
                     g_tray_tip_last = tip;
@@ -9902,6 +10540,18 @@ int main(int argc, char *argv[])
             }
         }
         g_file_hot = BTN_NONE;
+        g_file_split_hot = false;
+        g_file_col_hot = -1;
+        g_file_col_hot_side = -1;
+        int cur_kind = FILE_CUR_DEFAULT;
+        if (g_file_drag == FILE_DRAG_SPLIT) {
+            g_file_split_hot = true;
+            cur_kind = FILE_CUR_VERTICAL;
+        } else if (g_file_drag == FILE_DRAG_COL) {
+            g_file_col_hot = g_file_drag_col_boundary;
+            g_file_col_hot_side = g_file_drag_col_side;
+            cur_kind = FILE_CUR_HORIZONTAL;
+        }
         if (g_file_detached && g_file_win &&
             SDL_GetMouseFocus() == g_file_win) {
             int fmx = 0, fmy = 0;
@@ -9916,7 +10566,38 @@ int main(int argc, char *argv[])
                     break;
                 }
             }
+            if (g_file_drag == FILE_DRAG_NONE && !modal) {
+                const FileLayout L = fileLayout(fileCanvas(true));
+                if (fileSplitAt(L, fmx, fmy)) {
+                    g_file_split_hot = true;
+                    cur_kind = FILE_CUR_VERTICAL;
+                } else {
+                    int side = -1;
+                    const int b = fileColumnBoundaryAt(L, fmx, fmy, side);
+                    if (b >= 0) {
+                        g_file_col_hot = b;
+                        g_file_col_hot_side = side;
+                        cur_kind = FILE_CUR_HORIZONTAL;
+                    }
+                }
+            }
+        } else if (!g_file_detached && g_screen == SCR_FILES && !modal &&
+                   SDL_GetMouseFocus() == g_win && g_file_drag == FILE_DRAG_NONE) {
+            const FileLayout L = fileLayout(fileCanvas(false));
+            if (fileSplitAt(L, mx, my)) {
+                g_file_split_hot = true;
+                cur_kind = FILE_CUR_VERTICAL;
+            } else {
+                int side = -1;
+                const int b = fileColumnBoundaryAt(L, mx, my, side);
+                if (b >= 0) {
+                    g_file_col_hot = b;
+                    g_file_col_hot_side = side;
+                    cur_kind = FILE_CUR_HORIZONTAL;
+                }
+            }
         }
+        fileSetCursorKind(cur_kind);
         /* Re-resolve "follow system" before painting; the call rate-limits
          * itself, and it is a no-op unless the mode is System. */
         themeTick(SDL_GetTicks());
@@ -9944,9 +10625,14 @@ int main(int argc, char *argv[])
     if (g_fontB) TTF_CloseFont(g_fontB);
     if (g_fontBS) TTF_CloseFont(g_fontBS);
     TTF_Quit();
+    SDL_SetCursor(SDL_GetDefaultCursor());
     dropMasks(g_ren);           /* a mask texture may not outlive its renderer */
     SDL_DestroyRenderer(g_ren);
     SDL_DestroyWindow(g_win);
+    if (g_file_cur_v) SDL_FreeCursor(g_file_cur_v);
+    if (g_file_cur_h) SDL_FreeCursor(g_file_cur_h);
+    g_file_cur_v = nullptr;
+    g_file_cur_h = nullptr;
     SDL_Quit();
     return 0;
 }

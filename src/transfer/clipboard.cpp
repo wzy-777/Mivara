@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "auth.h"
+#include "statout.h"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -188,12 +189,40 @@ uint64_t clipSignature(const LocalClip &c)
 std::mutex g_clip_mtx;
 
 /* ── file helpers ──────────────────────────────────────────────────────── */
+/* Strict UTF-8 validation (same rules as filexfer.cpp). u8path throws on
+ * invalid UTF-8 in libstdc++ on Windows, and an exception escaping the
+ * clipboard thread would terminate the process. */
+bool validUtf8(const std::string &s)
+{
+    size_t i = 0;
+    while (i < s.size()) {
+        const uint8_t c = (uint8_t)s[i++];
+        if (c < 0x80) continue;
+        unsigned need = 0;
+        uint32_t cp = 0;
+        if (c >= 0xC2 && c <= 0xDF) { need = 1; cp = c & 0x1F; }
+        else if (c >= 0xE0 && c <= 0xEF) { need = 2; cp = c & 0x0F; }
+        else if (c >= 0xF0 && c <= 0xF4) { need = 3; cp = c & 0x07; }
+        else return false;
+        if (i + need > s.size()) return false;
+        for (unsigned j = 0; j < need; ++j) {
+            const uint8_t d = (uint8_t)s[i++];
+            if ((d & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (d & 0x3F);
+        }
+        if ((need == 2 && cp < 0x800) || (need == 3 && cp < 0x10000) ||
+            (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF)
+            return false;
+    }
+    return true;
+}
+
 bool validWireName(const std::string &name)
 {
     /* 1024 bytes is the same bound the file-transfer channel uses; it keeps
      * every locally valid name representable (a Windows 255-UTF-16-unit
      * component is at most 765 UTF-8 bytes). */
-    if (name.empty() || name.size() > 1024) return false;
+    if (name.empty() || name.size() > 1024 || !validUtf8(name)) return false;
     if (name == "." || name == "..") return false;
     for (unsigned char c : name) {
         if (c == '/' || c == '\\' || c == 0 || c < 0x20) return false;
@@ -201,14 +230,72 @@ bool validWireName(const std::string &name)
     return true;
 }
 
+#ifdef _WIN32
+/* Fold a UTF-8 name through UTF-16 with the invariant Unicode case table so
+ * BMP non-ASCII case variants collide the same way NTFS treats them. NTFS
+ * folds per UTF-16 code unit, so surrogate code units (supplementary-plane
+ * characters) are left untouched: LCMapStringEx on the whole string would
+ * fold, e.g., Deseret pairs that NTFS keeps distinct. */
+std::string foldWindowsName(const std::string &name)
+{
+    const int wlen = MultiByteToWideChar(CP_UTF8, 0, name.data(),
+                                         (int)name.size(), nullptr, 0);
+    if (wlen <= 0) return name;
+    std::wstring w((size_t)wlen, L'\0');
+    if (MultiByteToWideChar(CP_UTF8, 0, name.data(), (int)name.size(), &w[0],
+                            wlen) != wlen)
+        return name;
+
+    std::wstring folded;
+    folded.reserve(w.size());
+    size_t pos = 0;
+    while (pos < w.size()) {
+        const wchar_t c = w[pos];
+        if (c >= 0xD800 && c <= 0xDFFF) {   /* surrogate: copy verbatim */
+            folded.push_back(c);
+            ++pos;
+            continue;
+        }
+        size_t end = pos + 1;
+        while (end < w.size() &&
+               !(w[end] >= 0xD800 && w[end] <= 0xDFFF))
+            ++end;
+        const int seglen = (int)(end - pos);
+        const int flen = LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE,
+                                       w.data() + pos, seglen, nullptr, 0,
+                                       nullptr, nullptr, 0);
+        bool mapped_ok = false;
+        if (flen > 0) {
+            std::wstring mapped((size_t)flen, L'\0');
+            if (LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE,
+                              w.data() + pos, seglen, &mapped[0], flen,
+                              nullptr, nullptr, 0) == flen) {
+                folded.append(mapped);
+                mapped_ok = true;
+            }
+        }
+        if (!mapped_ok) folded.append(w, pos, end - pos);
+        pos = end;
+    }
+    w.swap(folded);
+
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(),
+                                      nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return name;
+    std::string k((size_t)n, '\0');
+    if (WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &k[0], n,
+                            nullptr, nullptr) != n)
+        return name;
+    return k;
+}
+#endif
+
 /* Windows filenames collide case-insensitively; the wire dedupe key must
  * match the filesystem's collision rules or two entries would overwrite. */
 std::string nameKey(const std::string &name)
 {
 #ifdef _WIN32
-    std::string k = name;
-    for (char &c : k) c = (char)tolower((unsigned char)c);
-    return k;
+    return foldWindowsName(name);
 #else
     return name;
 #endif
@@ -493,16 +580,21 @@ bool readTextLocked(LocalClip &out)
     const wchar_t *p = static_cast<const wchar_t *>(GlobalLock(h));
     if (!p) return false;
     const int n = (int)wcslen(p);
+    bool ok = false;
     if (n > 0) {
         const int need = WideCharToMultiByte(CP_UTF8, 0, p, n, nullptr, 0,
                                              nullptr, nullptr);
         if (need > 0 && (size_t)need <= CLIPBOARD_MAX_TEXT_BYTES) {
             out.text.resize((size_t)need);
-            WideCharToMultiByte(CP_UTF8, 0, p, n, &out.text[0], need, nullptr,
-                                nullptr);
+            if (WideCharToMultiByte(CP_UTF8, 0, p, n, &out.text[0], need,
+                                    nullptr, nullptr) == need)
+                ok = true;
+            else
+                out.text.clear();
         }
     }
     GlobalUnlock(h);
+    if (!ok) return false;   /* empty or over the cap: skip, never send 0 len */
     out.kind = ClipKind::Text;
     return true;
 }
@@ -715,10 +807,9 @@ PosixTool resolveTool()
      * Say so once (resolveTool is cached for the process lifetime) instead of
      * leaving an idle 8088 link that looks healthy. */
     if (tool == PosixTool::None)
-        std::cout << "[clip] no clipboard tool found; install xclip (or "
-                     "wl-clipboard on Wayland) and restart Mivara to enable "
-                     "clipboard sync\n"
-                  << std::flush;
+        mivaraStatWrite("[clip] no clipboard tool found; install xclip (or "
+                        "wl-clipboard on Wayland) and restart Mivara to "
+                        "enable clipboard sync");
     return tool;
 }
 
@@ -926,7 +1017,8 @@ bool readLocalClip(LocalClip &out)
     default:
         break;
     }
-    if (rc != 0) return false;
+    if (rc != 0 || text.empty() || text.size() > CLIPBOARD_MAX_TEXT_BYTES)
+        return false;
     out.text.swap(text);
     out.kind = ClipKind::Text;
     return true;
@@ -1092,7 +1184,8 @@ int selectReadable(clip_sock_t s, int timeout_ms)
 #endif
 }
 
-/* >0 writable, 0 timeout, <0 error. */
+/* >0 ready (writable, or failed on Windows), 0 timeout, <0 error.
+ * Winsock reports a failed non-blocking connect in exceptfds, not writefds. */
 int selectWritable(clip_sock_t s, int timeout_ms)
 {
     fd_set fds;
@@ -1100,7 +1193,10 @@ int selectWritable(clip_sock_t s, int timeout_ms)
     FD_SET(s, &fds);
     struct timeval tv = {timeout_ms / 1000, (timeout_ms % 1000) * 1000};
 #ifdef _WIN32
-    return select(0, nullptr, &fds, nullptr, &tv);
+    fd_set excepts;
+    FD_ZERO(&excepts);
+    FD_SET(s, &excepts);
+    return select(0, nullptr, &fds, &excepts, &tv);
 #else
     return select(s + 1, nullptr, &fds, nullptr, &tv);
 #endif
@@ -1162,10 +1258,18 @@ clip_sock_t connectTo(const char *ip, uint16_t port,
         const int e = lastSockError();
         if (e != WSAEWOULDBLOCK) { closeSock(s); return kClipInvalid; }
         const int64_t deadline = nowMs() + timeout_ms;
+        bool connected = false;
         while (nowMs() < deadline && keep.load()) {
             const int w = selectWritable(s, 100);
-            if (w > 0) break;
-            if (w < 0) { closeSock(s); return kClipInvalid; }
+            if (w > 0) { connected = true; break; }
+            if (w < 0 && !sockInterrupted(lastSockError())) {
+                closeSock(s);
+                return kClipInvalid;
+            }
+        }
+        if (!connected) {
+            closeSock(s);
+            return kClipInvalid;
         }
         int err = 0, elen = sizeof(err);
         if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&err, &elen) != 0 ||
@@ -1378,11 +1482,18 @@ bool readIn(Session &ss)
 
 void abortIncoming(Session &ss, bool remove = true)
 {
-    if (ss.inc.active && remove && !ss.inc.dir.empty()) {
-        std::error_code ec;
-        fs::remove_all(fs::u8path(ss.inc.dir), ec);
-    }
+    const bool had_dir = ss.inc.active && remove && !ss.inc.dir.empty();
+    const std::string dir = had_dir ? ss.inc.dir : std::string();
+    /* Close open ofstreams first: Windows refuses to delete open files that
+     * were not opened with FILE_SHARE_DELETE, which would strand the folder. */
     ss.inc.reset();
+    if (!had_dir) return;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        std::error_code ec;
+        fs::remove_all(fs::u8path(dir), ec);
+        if (!ec) return;
+        if (attempt == 0) sleepMs(20);   /* AV/indexer may briefly hold a handle */
+    }
 }
 
 void cancelOutgoing(Session &ss)
@@ -1395,8 +1506,12 @@ bool openIncomingFile(Session &ss)
 {
     if (ss.inc.index >= ss.inc.files.size()) return false;
     InFile &f = ss.inc.files[ss.inc.index];
-    const fs::path p = fs::u8path(ss.inc.dir) / fs::u8path(f.name);
-    f.os.open(p, std::ios::binary | std::ios::trunc);
+    try {
+        const fs::path p = fs::u8path(ss.inc.dir) / fs::u8path(f.name);
+        f.os.open(p, std::ios::binary | std::ios::trunc);
+    } catch (const fs::filesystem_error &) {
+        return false;   /* defence in depth; names are validated upstream */
+    }
     if (!f.os.is_open()) return false;
     f.written = 0;
     mivaraSha256Init(&f.sha);
@@ -1413,7 +1528,13 @@ bool finishIncoming(Session &ss)
         if (f.os.is_open()) f.os.close();
         if (!ok) continue;
         std::error_code ec;
-        const fs::path p = fs::u8path(ss.inc.dir) / fs::u8path(f.name);
+        fs::path p;
+        try {
+            p = fs::u8path(ss.inc.dir) / fs::u8path(f.name);
+        } catch (const fs::filesystem_error &) {
+            ok = false;
+            continue;
+        }
         if (f.written != f.size || fs::file_size(p, ec) != f.size || ec)
             ok = false;
         else
@@ -1760,6 +1881,13 @@ void pollLocal(Session &ss)
         return;
     }
     if (lc.kind == ClipKind::Text) {
+        /* A zero-length TEXT frame is a protocol error on the peer; skip it
+         * (only remember the signature so the next change still sends). */
+        if (lc.text.empty() || lc.text.size() > CLIPBOARD_MAX_TEXT_BYTES) {
+            ss.last_sig = sig;
+            ss.have_sig = true;
+            return;
+        }
         if (queueFrame(ss, kFrameText, lc.text.data(), lc.text.size())) {
             ss.last_sig = sig;
             ss.have_sig = true;
@@ -1824,8 +1952,20 @@ clip_sock_t listenSocket(int &stage, int &err)
         err = lastSockError();
         return kClipInvalid;
     }
+#ifdef _WIN32
+    /* Windows SO_REUSEADDR lets another local process bind the same port and
+     * shadow or hijack the service; require exclusive ownership. */
+    BOOL exclusive = TRUE;
+    if (setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                   (const char *)&exclusive, sizeof(exclusive)) != 0) {
+        err = lastSockError();
+        closeSock(s);
+        return kClipInvalid;
+    }
+#else
     const int yes = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, sizeof(yes));
+#endif
 
     sockaddr_in addr = {};
     addr.sin_family = AF_INET;
@@ -1920,7 +2060,7 @@ void clipServiceRun(std::atomic<bool> &running, const ClipTargetAuth *auth)
         const bool replied = sendExact(c, &reply, sizeof(reply), running);
 
         if (replied && status == CLIP_OK) {
-            std::cout << "[clip] peer " << ip << " connected\n" << std::flush;
+            mivaraStatWrite("[clip] peer " + ip + " connected");
             ServiceGateCtx gctx;
             gctx.auth = auth;
             gctx.ip = ip;
@@ -1929,8 +2069,7 @@ void clipServiceRun(std::atomic<bool> &running, const ClipTargetAuth *auth)
             gate.allowed = serviceAllowed;
             gate.ctx = &gctx;
             runPeer(c, running, gate);
-            std::cout << "[clip] peer " << ip << " disconnected\n"
-                      << std::flush;
+            mivaraStatWrite("[clip] peer " + ip + " disconnected");
         }
         closeSock(c);
     }
@@ -1988,14 +2127,14 @@ void clientLoop(ClipClient::Impl *im)
         if (ok && ntohl(reply.magic) == CLIPBOARD_MAGIC &&
             ntohl(reply.version) == CLIPBOARD_VERSION && status == CLIP_OK) {
             backoff = 500;
-            std::cout << "[clip] connected to " << im->ip << ":"
-                      << im->port << "\n" << std::flush;
+            mivaraStatWrite("[clip] connected to " + im->ip + ":" +
+                            std::to_string(im->port));
             PeerGate gate;
             gate.enabled = im->enabled;
             gate.allowed = nullptr;
             gate.ctx = nullptr;
             runPeer(s, im->keep, gate);
-            std::cout << "[clip] clipboard link closed\n" << std::flush;
+            mivaraStatWrite("[clip] clipboard link closed");
         }
 
         {

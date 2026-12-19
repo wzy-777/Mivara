@@ -89,7 +89,7 @@ Other platforms and packaging: [Building & Packaging](docs/en/building.md).
 |----------|----------|
 | [Website](https://mivara.link) | Product overview, download mirror, comparisons and guides |
 | [User Guide](docs/en/usage.md) | Display modes, GUI flow, shortcuts, settings and history |
-| [Architecture & Protocol](docs/en/architecture.md) | Directory layout, data flow, protocol v3 and connection authorization, codecs and sidecar services |
+| [Architecture & Protocol](docs/en/architecture.md) | Directory layout, data flow, protocol v4 and connection authorization, codecs and sidecar services |
 | [Building & Packaging](docs/en/building.md) | Requirements, dependencies, build targets, Windows and Linux packages |
 | [Virtual Display Driver](docs/en/virtual-display.md) | MttVDD installation and resolution configuration |
 | [Network & Firewall](docs/en/network.md) | Ports, firewall rules, network requirements |

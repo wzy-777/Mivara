@@ -171,6 +171,50 @@ void hmacSha256Raw(const uint8_t *key, size_t key_len,
     sha256Final(c, out);
 }
 
+/* HMAC over a sequence of non-contiguous buffers. Streaming the PRF input
+ * lets PBKDF2 append the RFC 8018 block index and lets authProof cover a bound
+ * of any length without a fixed stack limit or silent truncation. */
+struct HmacSegment
+{
+    const void *data;
+    size_t len;
+};
+
+void hmacSha256RawSegments(const uint8_t *key, size_t key_len,
+                           const HmacSegment *segs, size_t nseg,
+                           uint8_t out[32])
+{
+    uint8_t k[64];
+    std::memset(k, 0, sizeof(k));
+    if (key_len > 64) {
+        uint8_t kh[32];
+        mivaraSha256(key, key_len, kh);
+        std::memcpy(k, kh, 32);
+    } else if (key_len) {
+        std::memcpy(k, key, key_len);
+    }
+    uint8_t ipad[64], opad[64];
+    for (int i = 0; i < 64; i++) {
+        ipad[i] = (uint8_t)(k[i] ^ 0x36);
+        opad[i] = (uint8_t)(k[i] ^ 0x5c);
+    }
+    uint8_t inner[32];
+    {
+        Sha256Ctx c;
+        sha256Init(c);
+        sha256Update(c, ipad, 64);
+        for (size_t i = 0; i < nseg; i++)
+            if (segs[i].len)
+                sha256Update(c, segs[i].data, segs[i].len);
+        sha256Final(c, inner);
+    }
+    Sha256Ctx c;
+    sha256Init(c);
+    sha256Update(c, opad, 64);
+    sha256Update(c, inner, 32);
+    sha256Final(c, out);
+}
+
 int64_t nowMs()
 {
     using namespace std::chrono;
@@ -213,23 +257,23 @@ void mivaraPbkdf2Sha256(const void *password, size_t pw_len,
                         const uint8_t *salt, size_t salt_len,
                         uint32_t iterations, uint8_t out[32])
 {
+    /* RFC 8018 §5.2 requires c >= 1. There is no error return in this
+     * primitive, so an invalid count fails closed with an all-zero key
+     * instead of silently behaving like one iteration. */
+    if (iterations == 0) {
+        std::memset(out, 0, 32);
+        return;
+    }
     /* dkLen == hLen == 32, so exactly one PBKDF2 block is produced.
      * U1 = PRF(P, S || INT(1)); the hash of that salt block happens inside the
-     * HMAC, not before it (RFC 8018 §5.2). */
-    uint8_t saltblock[60 + 4];
-    const uint8_t *sb = salt;
-    size_t sb_len = salt_len;
-    if (salt_len <= sizeof(saltblock) - 4) {
-        std::memcpy(saltblock, salt, salt_len);
-        saltblock[salt_len + 0] = 0;
-        saltblock[salt_len + 1] = 0;
-        saltblock[salt_len + 2] = 0;
-        saltblock[salt_len + 3] = 1;
-        sb = saltblock;
-        sb_len = salt_len + 4;
-    }
+     * HMAC, not before it (RFC 8018 §5.2). Feeding the salt and INT(1) as
+     * separate HMAC segments handles every salt length, not just <= 60 bytes. */
+    static const uint8_t kBlockIndex[4] = {0, 0, 0, 1};
+    HmacSegment segs[2] = {
+        {salt, salt_len},
+        {kBlockIndex, sizeof(kBlockIndex)}};
     uint8_t u[32], acc[32];
-    hmacSha256Raw((const uint8_t *)password, pw_len, sb, sb_len, u);
+    hmacSha256RawSegments((const uint8_t *)password, pw_len, segs, 2, u);
     std::memcpy(acc, u, 32);
     for (uint32_t i = 1; i < iterations; i++) {
         hmacSha256Raw((const uint8_t *)password, pw_len, u, 32, u);
@@ -440,20 +484,22 @@ void mivaraAuthProof(const uint8_t record[32], MivaraAuthPurpose purpose,
     uint8_t key[32];
     mivaraAuthPurposeKey(record, purpose, key);
 
-    uint8_t msg[sizeof(kLabel) - 1 + 1 + 32 + 256];
-    size_t n = 0;
-    std::memcpy(msg, kLabel, sizeof(kLabel) - 1);
-    n += sizeof(kLabel) - 1;
-    msg[n++] = (uint8_t)purpose;
-    std::memcpy(msg + n, nonce, 32);
-    n += 32;
-    if (bound_len > sizeof(msg) - n) bound_len = sizeof(msg) - n;
-    if (bound_len) std::memcpy(msg + n, bound, bound_len);
-    n += bound_len;
-    mivaraHmacSha256(key, 32, msg, n, out);
+    uint8_t head[sizeof(kLabel) - 1 + 1 + 32];
+    size_t hn = 0;
+    std::memcpy(head, kLabel, sizeof(kLabel) - 1);
+    hn += sizeof(kLabel) - 1;
+    head[hn++] = (uint8_t)purpose;
+    std::memcpy(head + hn, nonce, 32);
+    hn += 32;
+    /* Cover the full bound input; there is no fixed buffer to truncate. */
+    if (!bound) bound_len = 0;
+    HmacSegment segs[2] = {
+        {head, hn},
+        {bound, bound_len}};
+    hmacSha256RawSegments(key, 32, segs, 2, out);
 
     mivaraSecureZero(key, sizeof(key));
-    mivaraSecureZero(msg, sizeof(msg));
+    mivaraSecureZero(head, sizeof(head));
 }
 
 /* ══════════════════════════════════════════════════════════════════════════
@@ -768,6 +814,26 @@ int main()
         expectHex("pbkdf2-sha256 iter=4096", d,
                   "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a");
     }
+    /* Salts longer than one SHA-256 block must still append INT(1); the old
+     * fixed 60-byte salt buffer omitted the block index above that limit. */
+    {
+        uint8_t long_salt[80];
+        for (int i = 0; i < 80; i++) long_salt[i] = (uint8_t)i;
+        mivaraPbkdf2Sha256("password", 8, long_salt, sizeof(long_salt), 1, d);
+        expectHex("pbkdf2-sha256 long salt iter=1", d,
+                  "2c6fee97f586f7243bf90f7c95b7906fe34bea24903f00e293580e100fb149f6");
+        mivaraPbkdf2Sha256("password", 8, long_salt, sizeof(long_salt), 2, d);
+        expectHex("pbkdf2-sha256 long salt iter=2", d,
+                  "b0ac6e7bafe73e8019fc7043d70a8889101da3ee6d78ce2673411d3ff32012bd");
+        mivaraPbkdf2Sha256("password", 8, long_salt, sizeof(long_salt), 0, d);
+        uint8_t zero[32] = {};
+        if (mivaraConstEq(d, zero, sizeof(zero))) {
+            std::printf("ok   pbkdf2-sha256 iter=0 fails closed\n");
+        } else {
+            std::printf("FAIL pbkdf2-sha256 iter=0 fails closed\n");
+            fails++;
+        }
+    }
     /* Purpose-separated proof: fixed vector + cross-purpose separation. This
      * pins the wire formula shared by sender, receiver and kvm. */
     {
@@ -782,6 +848,14 @@ int main()
                   "b936f3c3a1ead20cc6793c3d299fb531faae9517a1dc3a68c8adbbca28c7cd96");
         std::printf("proof purpose separation: %s\n",
                     !mivaraConstEq(pv, ps, sizeof(pv)) ? "ok" : "FAIL");
+        /* Bound inputs beyond the old 256-byte fixed buffer must be covered
+         * completely, not truncated to a prefix. */
+        uint8_t long_bound[300];
+        for (int i = 0; i < 300; i++) long_bound[i] = (uint8_t)i;
+        mivaraAuthProof(rec, MIVARA_AUTH_PURPOSE_VIDEO, nonce, long_bound,
+                        sizeof(long_bound), pv);
+        expectHex("auth proof long bound", pv,
+                  "165a54d39e60bfcf0ddceebf868ca1cd802bc5b06ff35ced241aed7bc3a9d61b");
     }
     {
         std::printf("rule check: %s\n",

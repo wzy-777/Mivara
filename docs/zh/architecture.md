@@ -2,7 +2,7 @@
 
 > [文档索引](../README.md) · [返回 README](../../README.md) · [English](../en/architecture.md)
 
-本页说明 Mivara（幻屏）的目录结构、可执行程序、网络端口、一次会话从发现到收尾的完整流程，以及协议 v3 与连接授权的常量与编码选项。安装与构建步骤见[构建与打包](building.md)，日常使用见[使用指南](usage.md)，排障见[故障排除](troubleshooting.md)。
+本页说明 Mivara（幻屏）的目录结构、可执行程序、网络端口、一次会话从发现到收尾的完整流程，以及协议 v4 与连接授权的常量与编码选项。安装与构建步骤见[构建与打包](building.md)，日常使用见[使用指南](usage.md)，排障见[故障排除](troubleshooting.md)。
 
 ## 目录结构
 
@@ -15,10 +15,10 @@ Mivara/
 │   ├── receiver.cpp          # 全屏显示、SSDP 广播、计算服务、端口服务、拼接目标端入口
 │   ├── version.h             # 版本号唯一来源（C++ 与 Inno Setup 共用）
 │   ├── core/                 # 公共基础
-│   │   ├── proto.h           # 协议 v3（握手 + 连接授权 + 控制包/编码枚举）
+│   │   ├── proto.h           # 协议 v4（握手 + 连接授权 + 控制包/编码枚举）
 │   │   ├── auth.cpp/.h       # SHA-256/HMAC/PBKDF2、密码记录、会话令牌、失败节流
-│   │   ├── config.cpp/.h     # GUI 设置持久化（config.ini）
-│   │   └── history.cpp/.h    # 连接历史（history.ini）
+│   │   ├── config.cpp/.h     # GUI 设置与设备标识持久化（config.ini / device.id）
+│   │   └── history.cpp/.h    # 连接历史（history.ini，按接收端设备 ID 归并）
 │   ├── net/                  # 发现与附加网络服务
 │   │   ├── discover.cpp/.h   # SSDP 发现引擎
 │   │   └── ports.cpp/.h      # 远程端口检查服务（8083）
@@ -119,12 +119,12 @@ bin/sender 192.168.1.105 --mode stitch    # 拼接：只连 8084 键鼠通道，
 
 选定接收端与显示模式后，**扩展模式**先发送一个 `width = height = 0` 的 `HsRequestV2` 探测包：接收端在 `HsResponseV2.recv_width / recv_height` 中返回当前显示分辨率，`status = 3`（尺寸错误），随后在创建 SDL 窗口、打开解码器之前关闭连接——不会闪窗。发送端据此在启动虚拟显示器前确定目标尺寸。这是既有协议的合法请求，协议版本不变。
 
-随后发送端连接 TCP 8081 交换正式握手包（协议 v3，全部为网络字节序）：
+随后发送端连接 TCP 8081 交换正式握手包（协议 v4，全部为网络字节序）：
 
 ```
 发送端 → 接收端   HsRequestV2（48 字节，uint32 x 12）
   magic          0x54564853 ('TVHS')
-  version        3
+  version        4
   width, height  采集尺寸（缩放由编码器内部完成）
   fps            目标帧率
   mode           0=镜像  1=扩展
@@ -157,9 +157,11 @@ bin/sender 192.168.1.105 --mode stitch    # 拼接：只连 8084 键鼠通道，
   codec          接受的编码
   codec_flags, reserved[2]
 
-接收端 → 发送端   HsResponseExtV3（44 字节；仅 status=OK）
-  magic 0x54564852 ('TVHR')  version 2  token[32]  flags
+接收端 → 发送端   HsResponseExtV3（60 字节；仅 status=OK）
+  magic 0x54564852 ('TVHR')  version 2  token[32]  flags  device_id[16]
 ```
+
+`device_id` 是接收端保存在配置目录 `device.id` 中的 16 字节随机安装标识（全 0 表示不可用），与 `config.ini` 分开存放；发送端的“最近连接”按它归并同一条目并在每次连接时更新 IP/端口，因此换 Wi-Fi 或 DHCP 导致 IP 变化不会新增记录。它不是认证凭据，除历史分组外还作为每接收端偏好的键：`stitch_side.ini` 中的拼接方向与 `extend_pos.ini` 中的扩展摆放位置；也不读取任何硬件序列号。
 
 授权在**接收端**强制执行：密码只以本地 PBKDF2 记录形式存在，证明按用途分离：
 
@@ -182,7 +184,7 @@ proof       = HMAC-SHA256(purpose_key, "Mivara/v1/auth-proof" ‖ purpose
 > 用途分离与更高的迭代次数只能降低跨端口重放和原始记录被直接当密钥使用的风险，**不能**
 > 消除离线猜测或 `config.ini` 泄露等价于凭据这两项残余风险；详见 [SECURITY.md](../../SECURITY.md)。
 
-两端必须为同一版本。旧版（v2 的 48/36 字节握手）会在授权之前收到 `status=1`，不会被当成可绕过授权的客户端；更旧的 16 字节握手会被识别为 legacy peer 并给出明确报错，不会再黑屏。
+两端必须为同一版本。旧版（v2 的 48/36 字节握手）会在授权之前收到 `status=1`，不会被当成可绕过授权的客户端。接收端先读满 48 字节 `HsRequestV2` 再校验 magic，只有完整帧的 magic 不是 `TVHS` 时才报 legacy peer（给出明确报错，不黑屏）；只发旧版 16 字节握手后等待的对端会按读取超时/残缺帧处理，不会得到 legacy peer 报错。发送端读取接收端首个 4 字节 magic 来区分 `TVHS` 应答与 `TVHA` 质询。
 
 ### 3 — 虚拟显示器生命周期（扩展模式）
 
@@ -196,12 +198,12 @@ proof       = HMAC-SHA256(purpose_key, "Mivara/v1/auth-proof" ‖ purpose
         回读校验），必要时重启设备一次
       → 移除驱动自动建立的 MTT 复制路径，恢复原有显示布局
       → 从实际 CCD 路径选择未占用的源并分配独立复制组
-      → 定位到上次记住的位置（默认现有桌面右侧，记住方向 / 间距 / 偏移）；
-        优先使用接收端分辨率，否则用最接近的比例
+      → 定位到该接收端记住的位置（默认现有桌面右侧，按设备 ID 记住方向 / 间距 / 偏移，
+        无记录时用 extend.pos 默认值）；优先使用接收端分辨率，否则用最接近的比例
       → 回读独立拓扑、实际 GDI 设备名与原布局，再锁定采集源
   → 握手、推流（窗口/鼠标可穿越到虚拟屏）
   → 会话结束 / Ctrl+C / 断开连接 / 关闭控制台窗口
-  → vddShutdown()：记住当前位置 + 仅拆除 MTT 路径 + 禁用 Root\MttVDD 设备 + 恢复原布局
+  → vddShutdown()：按接收端设备 ID 记住当前位置 + 仅拆除 MTT 路径 + 禁用 Root\MttVDD 设备 + 恢复原布局
       → 虚拟屏从「设置 → 屏幕」彻底消失（不是仅从桌面分离）
 ```
 
@@ -265,18 +267,18 @@ Windows 采集优先使用 **DXGI Desktop Duplication**（`src/capture/capture_d
 **握手（全部为网络字节序的 `uint32`）**
 
 ```
-控制器 → 目标   KvmHello（16 字节：magic 'MVK1'、版本 2、保留；reserved[0] = 对方所在侧）
+控制器 → 目标   KvmHello（16 字节：magic 'MVK1'、版本 3、保留；reserved[0] = 对方所在侧）
 
 之后按接收端的「接收与安全」策略分支：
 
-  open     目标 → 控制器   KvmReply（32 字节：magic、版本、状态、目标虚拟桌面 x/y/w/h、保留）
+  open     目标 → 控制器   KvmReply（48 字节：magic、版本、状态、目标虚拟桌面 x/y/w/h、保留、device_id[16]）
 
   password / manual
            目标 → 控制器   HsAuthStart（64 字节，与 8081 共用）
            控制器 → 目标   HsRequestExtV3（48 字节，含发送端主机名）
            控制器 → 目标   HsAuthProof（40 字节，仅密码模式）
            目标 → 控制器   HsResponseV2（36 字节，状态见下）
-           目标 → 控制器   KvmReply（32 字节，仅 HS_OK，后接事件流）
+           目标 → 控制器   KvmReply（48 字节，仅 HS_OK，后接事件流）
 
 控制器 → 目标   KvmEvent（16 字节：type、a、b、c）× N
 ```
@@ -290,7 +292,7 @@ Windows 采集优先使用 **DXGI Desktop Duplication**（`src/capture/capture_d
 - 低层钩子 `WH_MOUSE_LL` / `WH_KEYBOARD_LL` 捕获本机键鼠；钩子回调**绝不做网络 I/O**（超过系统 `LowLevelHooksTimeout` 会被静默卸载），只把事件压入无锁 SPSC 环形队列，由独立线程发送。
 - 光标被系统钳制在虚拟桌面边缘时，钩子的坐标不再变化；因此用 `RIDEV_INPUTSINK` Raw Input 的设备增量判断"继续朝所选方向推"并驱动远端光标。越过所选边缘 3 像素即进入远程状态，本地输入被吞掉；朝其他方向移动会清零累计值。
 - 远程时把对方光标移出**进入时那条边**，或按 `Ctrl+Alt+Shift+Q`，即交还控制；进入/离开时重新同步物理按住的修饰键与鼠标键，避免对端卡键。四条边的对应关系：右侧→本机右缘出、对方左缘入/出；左侧→本机左缘出、对方右缘入/出；上方→本机上缘出、对方下缘入/出；下方→本机下缘出、对方上缘入/出。
-- 方向由 `--stitch-side left|right|top|bottom` 指定（默认 `right`）；GUI 启动时直接沿用 `config.ini` 的 `stitch_side`，不再弹窗询问。会话中切换方向走 GUI→sender 的 stdin 行 `STITCH|side=…`：stdin 线程调用 `kvmSetControllerSide()` 排队，消息循环在 50 ms 定时器里应用——若此刻正在控制对方，会先交还并释放按键，再挂上新边。
+- 方向由 `--stitch-side left|right|top|bottom` 指定（默认 `right`）；GUI 启动时按被控端记忆的方向传入（`stitch_side.ini` 先按设备 ID、再按保存的地址回退，未记录时用 `config.ini` 的 `stitch_side`），不再弹窗询问。会话中切换方向走 GUI→sender 的 stdin 行 `STITCH|side=…`：stdin 线程调用 `kvmSetControllerSide()` 排队，消息循环在 50 ms 定时器里应用——若此刻正在控制对方，会先交还并释放按键，再挂上新边；切换结果按设备 ID 写回该被控端的记录。`event=start` 同时带回设备 ID 与当前方向，若设备已有记忆方向但与启动方向不同（例如换 IP 后从发现列表首次连接），GUI 会自动再发一次 `STITCH|side=…` 校正。
 - 连接失败、握手失败、对方拒绝都会输出对应 `STAT|event=error`；事件状态变化输出 `STAT|event=stitch|state=local|remote|waiting|…|side=…`，GUI 的主页拼接卡片据此显示当前方向并提供四个切换选项（投屏、扩展、拼接都在主页，没有单独的会话页）。已建立的会话因网卡切换/对端重启/Wi-Fi 漫游丢失连接时不会结束会话：`kvmRunControllerResilient` 以 1/2/4/8/16/30 秒退避自动重连，期间输出 `state=reconnecting|reason=…|err=…|retry=…|delay_ms=…`，GUI 保持该卡片和「停止拼接」按钮；断线期间的 `STITCH|side=…` 会应用到下一次连接。首次连接失败（拒绝连接、对方忙、授权拒绝）仍按原样报错，不进入重试。
 - Linux/X11 控制端（`kvm_x11_ctl.cpp`）：XInput2 raw events 提供相对位移；进入远程时用 `XGrabKeyboard` 吞键并改用其 KeyPress/KeyRelease 事件转发（活动键盘抓取会抑制 raw key），鼠标键用 `XGrabButton` 被动抓取（活动 `XGrabPointer` 会抑制 raw motion，因此不用）；进入前用 XTest 释放本机已按下的键/鼠标键并回放给对端，离开时发 `RELEASE_ALL` 并把本机光标 warp 回边缘；XFixes 隐藏本机光标，Ctrl+Alt+Shift+Q 同样生效。Wayland 原生会话不支持。
 
@@ -306,9 +308,9 @@ Windows 采集优先使用 **DXGI Desktop Duplication**（`src/capture/capture_d
 
 ### 7 — 拼接文件投放（8085，可选）
 
-文件投放是拼接会话的伴随通道，**不是新的显示模式，也不是新的会话**：它不占用 8081/8084 的活动会话槽，不额外弹授权框，默认在两端开启（仍可关闭）。Windows 用 `stitchcap.exe` + OLE 捕获/落点，Linux/X11 用共享边 XDND 窗口 + 临时 XDND 源实现同样的语义（见下）。Windows 控制器开启 `--file-drop 1` 且 Medium 完整性的 `stitchcap.exe` 就绪时，在 `KvmHello.reserved[1]` 置 `KVM_FEATURE_FILE_DROP`；接收端仅在 `file_drop_accept=1`、8085 监听正常且授权成功时回显该位，并在 `KvmReply` 之后发送「1 个标记 + 8 个固定 `KvmEvent`」承载 32 字节一次性令牌。控制器在启动 `drainLoop()` 之前按固定长度读完，因此 16 字节事件流不会失步。8085 是独立 TCP 服务：`DropHello` 携带令牌、传输 id、松手坐标与数量/字节上限；之后是 manifest、分块、逐文件 SHA-256 与结果帧。Windows 接收端把文件写入 `%LOCALAPPDATA%\Mivara\Drop\<transfer>`，校验通过后复制到松手位置所在的资源管理器/桌面文件夹；只复制，绝不覆盖、移动或删除源文件。发送端的边缘捕获由 `stitchcap.exe` 完成：它是 asInvoker 进程（用 shell 令牌启动，Medium 完整性），在共享边放一条 3 像素置顶窗口，`DragEnter` 读取 `CF_HDROP` 后经一对单向命名管道上报；`DragEnter`/`DragOver` 返回 `DROPEFFECT_COPY`、`Drop` 返回 `DROPEFFECT_NONE`，因此本机不会发生复制。COPY 是必需的：若拖拽过程中返回 NONE，OLE 松开鼠标时根本不会调用 `Drop`，而是调用会清空捕获的 `DragLeave`。`DragEnter` 上报与边缘穿越之间存在异步竞态：控制器在跨屏时若还没拿到路径，会先不向对端补发按住的左键，并在 200 毫秒宽限期内继续轮询助手；拿到路径就按文件拖拽处理。宽限期内的松手不会当场判定：先等满 200 毫秒；若助手已经宣布拖拽但路径列表仍在生成（例如云文件/虚拟文件的 `CF_HDROP` 渲染较慢），再最多等 2 秒。路径到达就按松手时快照的坐标发起复制；只有完全没有拖拽通知的普通点击才补成点击，取消的拖拽不会被当成复制。Medium 是硬要求：High 窗口收不到 Medium Explorer 的 OLE drop（UIPI）。
+文件投放是拼接会话的伴随通道，**不是新的显示模式，也不是新的会话**：它不占用 8081/8084 的活动会话槽，不额外弹授权框，默认在两端开启（仍可关闭）。Windows 用 `stitchcap.exe` + OLE 捕获/落点，Linux/X11 用共享边 XDND 窗口 + 临时 XDND 源实现同样的语义（见下）。Windows 控制器开启 `--file-drop 1` 且 Medium 完整性的 `stitchcap.exe` 就绪时，在 `KvmHello.reserved[1]` 置 `KVM_FEATURE_FILE_DROP`；接收端仅在 `file_drop_accept=1`、8085 监听正常且授权成功时回显该位，并在 `KvmReply` 之后发送「1 个标记 + 8 个固定 `KvmEvent`」承载 32 字节一次性令牌。控制器在启动 `drainLoop()` 之前按固定长度读完，因此 16 字节事件流不会失步。8085 是独立 TCP 服务：`DropHello` 携带令牌、传输 id、松手坐标与数量/字节上限；之后是 manifest、分块、逐文件 SHA-256 与结果帧。Windows 接收端把文件写入 `%LOCALAPPDATA%\Mivara\Drop\<pid>\<transfer>-<tick>-<seq>`，校验通过后复制到松手位置所在的资源管理器/桌面文件夹；只复制，绝不覆盖、移动或删除源文件。8085/8087 监听启动时调用清理，只移除当前进程自身的残留与属主 PID 已死亡的子树，保留其他仍在运行的 Mivara 进程（如接收端与控制器）的暂存；旧版无 PID 的目录仅在确认过期时清理（Windows 超过 24 小时，POSIX 属主 PID 已死亡）。发送端的边缘捕获由 `stitchcap.exe` 完成：它是 asInvoker 进程（用 shell 令牌启动，Medium 完整性），在共享边放一条 3 像素置顶窗口，`DragEnter` 读取 `CF_HDROP` 后经一对单向命名管道上报；`DragEnter`/`DragOver` 返回 `DROPEFFECT_COPY`、`Drop` 返回 `DROPEFFECT_NONE`，因此本机不会发生复制。COPY 是必需的：若拖拽过程中返回 NONE，OLE 松开鼠标时根本不会调用 `Drop`，而是调用会清空捕获的 `DragLeave`。`DragEnter` 上报与边缘穿越之间存在异步竞态：控制器在跨屏时若还没拿到路径，会先不向对端补发按住的左键，并在 200 毫秒宽限期内继续轮询助手；拿到路径就按文件拖拽处理。宽限期内的松手不会当场判定：先等满 200 毫秒；若助手已经宣布拖拽但路径列表仍在生成（例如云文件/虚拟文件的 `CF_HDROP` 渲染较慢），再最多等 2 秒。路径到达就按松手时快照的坐标发起复制；只有完全没有拖拽通知的普通点击才补成点击，取消的拖拽不会被当成复制。Medium 是硬要求：High 窗口收不到 Medium Explorer 的 OLE drop（UIPI）。
 
-**Linux/X11 侧**：控制端不使用 `stitchcap.exe`。`kvm_x11_ctl.cpp` 在共享边创建一条 3 像素、override-redirect 的 InputOnly 窗口并声明 `XdndAware`（版本 5），接管本地拖拽的 `text/uri-list`；文件名/数量通过 `KVM_EV_DRAG_INFO`/`KVM_EV_DRAG_TEXT` 通知对端，对端用共享的 `KvmGhostX11` 在光标旁绘制卡片；源端发送 Windows Explorer 真实拖拽图（`DRAG_IMAGE_*`）时优先显示，有合成器用 ARGB，否则合成到不透明卡片。松手时控制端用 8085 发送，`DropHello.x/y` 取最近一次远端光标位置，所以建议先在对端把光标移到目标文件夹，再回本机拖文件。Linux 被控端的 8085 实现（`drop.cpp` 的 POSIX 分支）把文件写入 `$XDG_CACHE_HOME/mivara/drop/<transfer>-<pid>`，校验 SHA-256 后，若松手点非 (0,0) 且落在声明 `XdndAware` 的已知文件管理器窗口上（按 `WM_CLASS` 识别 Nautilus、Dolphin、Thunar、PCManFM、Nemo、Caja 等文件管理器，以及 KDE Plasma/Xfce 桌面；终端、编辑器等窗口会被忽略），就以临时 XDND 源身份把 staging 中的顶层项作为 `text/uri-list` 投给该窗口，等 `XdndFinished` 成功后才算完成（`fallback=0`）；没有窗口接受、或正向控制端尚未在对端移动过光标（0,0）时，复制到默认目录 `$XDG_DOWNLOAD_DIR/Mivara`（未设置时为 `~/Downloads/Mivara`，可用 `MIVARA_DROP_DIR` 覆盖），并报告 `fallback=1`；反向传输由接收控制端在松手时用自己的光标解析落点，规则相同。跨系统同样成立：Windows 控制端发来的松手点是有效坐标时走 XDND，Linux 控制端拖出的文件由 Windows 被控端按 OLE 处理。**反向（被控端 → 控制端）**：控制端在「允许对端发送文件」开启时于 `KvmHello.reserved[1]` 通告 `KVM_FEATURE_REVERSE_DROP` 并在高 16 位携带 8087 端口；收到对端回显后，用自己的会话令牌启动第二个 `dropServiceRun` 于 8087。Linux 被控端在「拖拽到边缘发送文件」开启时，由 `sessionBegin` 在**面向控制端的边缘**（`grant.side` 的反向）放一条 3 px `XdndAware` 条带；本地拖拽进入时发送 `KVM_EV_RDRAG` 与文件名/数量帧，松手时用 `dropSendFiles(DROP_FLAG_REVERSE)` 把本地文件发到控制端的 8087。控制端收到 RDRAG 后，用户继续把远端光标推过边缘时调用 `leaveRemote(keepHeldInput=true)`：不释放对端注入的按键、返回本机并显示 `KvmGhostX11` 卡片/真实拖拽图；本机松手通过主动指针抓取或按钮轮询捕获，转发 UP 完成对端 drop，并用本机光标位置解析 8087 反向落点（XDND/默认目录）。Windows 目标端沿用 stitchcap/OLE 与同一 8087 协议；Linux 目标端与 Windows/Linux 控制端均兼容。Wayland 没有通用的屏幕边缘拖放，明确不支持。
+**Linux/X11 侧**：控制端不使用 `stitchcap.exe`。`kvm_x11_ctl.cpp` 在共享边创建一条 3 像素、override-redirect 的 InputOnly 窗口并声明 `XdndAware`（版本 5），接管本地拖拽的 `text/uri-list`；文件名/数量通过 `KVM_EV_DRAG_INFO`/`KVM_EV_DRAG_TEXT` 通知对端，对端用共享的 `KvmGhostX11` 在光标旁绘制卡片；源端发送 Windows Explorer 真实拖拽图（`DRAG_IMAGE_*`）时优先显示，有合成器用 ARGB，否则合成到不透明卡片。松手时控制端用 8085 发送，`DropHello.x/y` 取最近一次远端光标位置，所以建议先在对端把光标移到目标文件夹，再回本机拖文件。Linux 被控端的 8085 实现（`drop.cpp` 的 POSIX 分支）把文件写入 `$XDG_CACHE_HOME/mivara/drop/<pid>/<8hex-transfer>-<pid>`（监听启动时按上述规则清理），校验 SHA-256 后，若松手点非 (0,0) 且落在声明 `XdndAware` 的已知文件管理器窗口上（按 `WM_CLASS` 识别 Nautilus、Dolphin、Thunar、PCManFM、Nemo、Caja 等文件管理器，以及 KDE Plasma/Xfce 桌面；终端、编辑器等窗口会被忽略），就以临时 XDND 源身份把 staging 中的顶层项作为 `text/uri-list` 投给该窗口，等 `XdndFinished` 成功后才算完成（`fallback=0`）；没有窗口接受、或正向控制端尚未在对端移动过光标（0,0）时，复制到默认目录 `$XDG_DOWNLOAD_DIR/Mivara`（未设置时为 `~/Downloads/Mivara`，可用 `MIVARA_DROP_DIR` 覆盖），并报告 `fallback=1`；反向传输由接收控制端在松手时用自己的光标解析落点，规则相同。跨系统同样成立：Windows 控制端发来的松手点是有效坐标时走 XDND，Linux 控制端拖出的文件由 Windows 被控端按 OLE 处理。**反向（被控端 → 控制端）**：控制端在「允许对端发送文件」开启时于 `KvmHello.reserved[1]` 通告 `KVM_FEATURE_REVERSE_DROP` 并在高 16 位携带 8087 端口；收到对端回显后，用自己的会话令牌启动第二个 `dropServiceRun` 于 8087。Linux 被控端在「拖拽到边缘发送文件」开启时，由 `sessionBegin` 在**面向控制端的边缘**（`grant.side` 的反向）放一条 3 px `XdndAware` 条带；本地拖拽进入时发送 `KVM_EV_RDRAG` 与文件名/数量帧，松手时用 `dropSendFiles(DROP_FLAG_REVERSE)` 把本地文件发到控制端的 8087。控制端收到 RDRAG 后，用户继续把远端光标推过边缘时调用 `leaveRemote(keepHeldInput=true)`：不释放对端注入的按键、返回本机并显示 `KvmGhostX11` 卡片/真实拖拽图；本机松手通过主动指针抓取或按钮轮询捕获，转发 UP 完成对端 drop，并用本机光标位置解析 8087 反向落点（XDND/默认目录）。Windows 目标端沿用 stitchcap/OLE 与同一 8087 协议；Linux 目标端与 Windows/Linux 控制端均兼容。Wayland 没有通用的屏幕边缘拖放，明确不支持。
 
 ### 8 — 独立双向文件传输（8086，可选）
 
@@ -325,13 +327,13 @@ Windows 采集优先使用 **DXGI Desktop Duplication**（`src/capture/capture_d
 | 项目 | 值 |
 |------|-----|
 | 握手魔数 | `0x54564853`（`'TVHS'`） |
-| 协议版本 | `3` |
+| 协议版本 | `4` |
 | 握手请求 `HsRequestV2` | 48 字节（12 × `uint32`） |
 | 授权挑战 `HsAuthStart` | 64 字节（模式、KDF 参数、salt、nonce） |
 | 身份扩展 `HsRequestExtV3` | 48 字节（发送端主机名） |
 | 密码证明 `HsAuthProof` | 40 字节（HMAC-SHA256） |
 | 握手响应 `HsResponseV2` | 36 字节 |
-| 会话令牌 `HsResponseExtV3` | 44 字节（32 字节令牌，仅 OK） |
+| 会话令牌 `HsResponseExtV3` | 60 字节（32 字节令牌 + 16 字节设备 ID，仅 OK） |
 | 字节序 | 网络字节序（全部 `uint32`） |
 | 帧数据包 | `[uint32 帧长][帧数据]` |
 | 控制包 | `uint32 0xFFFFFFFF` + `uint32 ctrl_type` + 负载 |

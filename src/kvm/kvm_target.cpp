@@ -44,7 +44,12 @@ unsigned g_kvm_peer_next = 0;
 
 static const uint64_t KVM_DENY_COOLDOWN_MS = 60000;
 static const uint64_t KVM_CANCEL_BACKOFF_MS = 3000;
+/* Minimum start-to-start spacing between manual prompts from any source; the
+ * Windows fallback prompt already enforces this, but the approve hook the
+ * production receiver installs bypasses it unless checked here. */
+static const uint64_t KVM_PROMPT_MIN_INTERVAL_MS = 1500;
 static uint64_t g_kvm_last_cancel = 0;
+static uint64_t g_kvm_last_prompt_start = 0;
 
 void noteCancel(uint64_t now)
 {
@@ -461,6 +466,10 @@ bool targetBegin(kvm_sock_t client, const std::string &peer_ip,
              * is still there: a controller that sent the identity frame and
              * hung up must not hold the slot for the whole 30 s deadline. */
             if (kvmPeerClosed(client)) {
+                const uint64_t now = kvmNowMs();
+                noteCancel(now);
+                if (PeerThrottle *p = peerThrottle(peer_ip, true))
+                    p->cancel_tick = now;
                 std::cout << "[kvm] request from " << peer_ip
                           << " cancelled before approval\n" << std::flush;
                 return false;
@@ -478,48 +487,69 @@ bool targetBegin(kvm_sock_t client, const std::string &peer_ip,
                 }
                 lease.held = true;
             }
-            KvmApprovalResult verdict = KVM_APPROVAL_DENY;
-            if (auth && auth->approve) {
-                verdict = auth->approve(peer_ip.c_str(), device.c_str(),
-                                        (intptr_t)client, auth->ctx);
-            } else {
-                /* Native-prompt fallback (no GUI hooks): keep the cancel
-                 * backoff so a peer that connects + closes cannot flash a
-                 * dialog in a loop. */
+            /* Cancel backoff belongs to the manual policy, not to whichever
+             * prompt implementation runs. The production receiver supplies
+             * an approve hook, so applying it only in the fallback branch let
+             * a peer that connects and hangs up flash a dialog every few
+             * hundred milliseconds. Wait out the per-source/global delay
+             * before asking anyone; give up early if the peer leaves. */
+            {
                 uint64_t backoff = 0;
+                const uint64_t now = kvmNowMs();
                 if (throttle && throttle->cancel_tick) {
-                    const uint64_t age = kvmNowMs() - throttle->cancel_tick;
+                    const uint64_t age = now - throttle->cancel_tick;
                     if (age < KVM_CANCEL_BACKOFF_MS)
                         backoff = KVM_CANCEL_BACKOFF_MS - age;
                 }
                 if (g_kvm_last_cancel) {
-                    const uint64_t age = kvmNowMs() - g_kvm_last_cancel;
+                    const uint64_t age = now - g_kvm_last_cancel;
                     if (age < KVM_CANCEL_BACKOFF_MS &&
                         (KVM_CANCEL_BACKOFF_MS - age) > backoff)
                         backoff = KVM_CANCEL_BACKOFF_MS - age;
                 }
+                if (g_kvm_last_prompt_start) {
+                    const uint64_t age = now - g_kvm_last_prompt_start;
+                    if (age < KVM_PROMPT_MIN_INTERVAL_MS &&
+                        (KVM_PROMPT_MIN_INTERVAL_MS - age) > backoff)
+                        backoff = KVM_PROMPT_MIN_INTERVAL_MS - age;
+                }
                 while (backoff > 0) {
                     if (!running.load() || kvmPeerClosed(client)) {
-                        noteCancel(kvmNowMs());
+                        const uint64_t t = kvmNowMs();
+                        noteCancel(t);
                         if (PeerThrottle *p = peerThrottle(peer_ip, true))
-                            p->cancel_tick = kvmNowMs();
+                            p->cancel_tick = t;
+                        std::cout << "[kvm] request from " << peer_ip
+                                  << " cancelled before approval\n"
+                                  << std::flush;
                         return false;
                     }
                     const uint64_t slice = backoff < 100 ? backoff : 100;
                     kvmSleepMs((unsigned)slice);
                     backoff -= slice;
                 }
+            }
+            KvmApprovalResult verdict = KVM_APPROVAL_DENY;
+            if ((auth && auth->approve) || ops.askConsent)
+                g_kvm_last_prompt_start = kvmNowMs();
+            if (auth && auth->approve) {
+                verdict = auth->approve(peer_ip.c_str(), device.c_str(),
+                                        (intptr_t)client, auth->ctx);
+            } else {
                 verdict = ops.askConsent
                               ? ops.askConsent(peer_ip, side, running, client)
                               : KVM_APPROVAL_FAILED;
-                if (verdict == KVM_APPROVAL_CANCELLED) {
-                    noteCancel(kvmNowMs());
-                    if (PeerThrottle *p = peerThrottle(peer_ip, true))
-                        p->cancel_tick = kvmNowMs();
-                    std::cout << "[kvm] request from " << peer_ip
-                              << " cancelled before consent\n" << std::flush;
-                    return false;
-                }
+            }
+            if (verdict == KVM_APPROVAL_CANCELLED) {
+                /* Peer hung up or the receiver is stopping while the prompt
+                 * was open. Not a refusal: arm the cancel backoff only. */
+                const uint64_t t = kvmNowMs();
+                noteCancel(t);
+                if (PeerThrottle *p = peerThrottle(peer_ip, true))
+                    p->cancel_tick = t;
+                std::cout << "[kvm] request from " << peer_ip
+                          << " cancelled before consent\n" << std::flush;
+                return false;
             }
 
             /* Handle the verdict value by value. Folding timeout, cancel and
@@ -642,6 +672,8 @@ bool targetBegin(kvm_sock_t client, const std::string &peer_ip,
     if ((hello_feat & drag_bits & KVM_FEATURE_DRAG_IMAGE) != 0)
         feat |= KVM_FEATURE_DRAG_IMAGE;
     reply.reserved = htonl(feat);
+    if (auth)
+        std::memcpy(reply.device_id, auth->device_id, sizeof(reply.device_id));
 
     if (mode != MIVARA_AUTH_OPEN) {
         if (!kvmSendHsResponse(client, HS_OK, sw, sh)) return false;

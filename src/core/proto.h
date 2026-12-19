@@ -1,20 +1,22 @@
 /**
- * PROTO.H – Mivara handshake & control protocol v3 (shared sender/receiver)
+ * PROTO.H – Mivara handshake & control protocol v4 (shared sender/receiver)
  *
  * Handshake over TCP 8081, ALL uint32 fields in network byte order.
- * v3 keeps the v2 48-byte request and 36-byte response on the wire and adds a
- * connection-authorization exchange between them:
+ * v4 keeps the v3 48-byte request and 36-byte response on the wire, adds a
+ * connection-authorization exchange between them, and appends the receiver's
+ * persistent 16-byte device id to the grant extension (so connection history
+ * survives IP changes):
  *
- *   sender   → receiver : HsRequestV2   (48 B, version = 3)
+ *   sender   → receiver : HsRequestV2   (48 B, version = 4)
  *   receiver → sender   : HsAuthStart   (64 B; mode, KDF salt, 32-byte nonce)
  *   sender   → receiver : HsRequestExtV3 (48 B; sender device name)
  *                         HsAuthProof   (40 B; password mode only)
  *   receiver → sender   : HsResponseV2  (36 B)
- *                         HsResponseExtV3 (44 B; session token, OK only)
+ *                         HsResponseExtV3 (60 B; session token + device id, OK only)
  *
- * An old (v2) peer is rejected with HS_ERR_VERSION and never reaches the
- * authorization exchange, so it cannot bypass the policy. A v2-shaped
- * display-size probe (width=height=0) is still answered without auth: it only
+ * An old peer is rejected with HS_ERR_VERSION and never reaches the
+ * authorization exchange, so it cannot bypass the policy. A probe-shaped
+ * (width=height=0) request is still answered without auth: it only
  * reveals the display size and starts no session.
  *
  * Stream packets after the handshake:
@@ -36,7 +38,7 @@
 #include <cstdint>
 
 #define TVHS_MAGIC   0x54564853u   /* 'TVHS' big-endian on the wire */
-#define TVHS_VERSION 3u
+#define TVHS_VERSION 4u
 
 /* v3 authorization frames. TVHA is the challenge (receiver → sender) and the
  * proof (sender → receiver); TVHX / TVHR are the request / response
@@ -181,13 +183,16 @@ struct HsAuthProof {
     uint8_t  proof[32];
 };
 
-/* receiver → sender, 44 bytes, status = HS_OK only. The token authorizes the
- * 8083 sidecar service for exactly this session. */
+/* receiver → sender, 60 bytes, status = HS_OK only. The token authorizes the
+ * 8083 sidecar service for exactly this session. `device_id` is the receiver's
+ * persistent random per-install id (all-zero when unavailable): history groups
+ * rows by it instead of by IP, which changes with DHCP/Wi-Fi. */
 struct HsResponseExtV3 {
     uint32_t magic;         /* TVHR_MAGIC                              */
     uint32_t version;       /* TVHA_VERSION                            */
     uint8_t  token[HS_TOKEN_BYTES];
     uint32_t flags;         /* 0                                       */
+    uint8_t  device_id[16]; /* persistent random device id, 0 = none   */
 };
 #pragma pack(pop)
 
@@ -196,6 +201,6 @@ static_assert(sizeof(HsResponseV2) == 36, "HsResponseV2 must be 36 bytes");
 static_assert(sizeof(HsRequestExtV3) == 48, "HsRequestExtV3 must be 48 bytes");
 static_assert(sizeof(HsAuthStart) == 64, "HsAuthStart must be 64 bytes");
 static_assert(sizeof(HsAuthProof) == 40, "HsAuthProof must be 40 bytes");
-static_assert(sizeof(HsResponseExtV3) == 44, "HsResponseExtV3 must be 44 bytes");
+static_assert(sizeof(HsResponseExtV3) == 60, "HsResponseExtV3 must be 60 bytes");
 
 #endif /* MIVARA_PROTO_H */

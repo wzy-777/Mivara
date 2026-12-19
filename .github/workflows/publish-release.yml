@@ -7,7 +7,9 @@
 # second transfer is the bottleneck. This workflow downloads both artifacts on
 # the runner, verifies every checksum and fixed-name copy, creates a DRAFT
 # release with all fourteen assets (including the signed manifest), and only
-# then publishes it.
+# then publishes it. The Windows artifact follows the same SIGNPATH_ENABLED
+# repo variable as release-installer.yml: installer-signed when 'true',
+# installer-unsigned otherwise.
 #
 # Dispatch from main with:
 #   version, installer_run_id, linux_run_id,
@@ -65,10 +67,19 @@ jobs:
       - name: Download both artifacts
         env:
           GH_TOKEN: ${{ github.token }}
+          SIGNPATH_ENABLED: ${{ vars.SIGNPATH_ENABLED }}
         run: |
           set -eu
           mkdir -p dist/win dist/linux-ci
-          gh run download "${{ inputs.installer_run_id }}" --name installer-unsigned -D dist/win
+          # SignPath enables a second, re-hashed artifact; publishing the
+          # unsigned one in that case would silently bypass code signing.
+          if [ "$SIGNPATH_ENABLED" = "true" ]; then
+            installer_artifact=installer-signed
+          else
+            installer_artifact=installer-unsigned
+          fi
+          echo "installer artifact: $installer_artifact"
+          gh run download "${{ inputs.installer_run_id }}" --name "$installer_artifact" -D dist/win
           gh run download "${{ inputs.linux_run_id }}" --name linux-packages -D dist/linux-ci
           find dist/win dist/linux-ci -maxdepth 3 -type f | sort
 

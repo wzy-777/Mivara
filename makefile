@@ -317,8 +317,8 @@ $(OBJ_DISCOVER): $(SRCDIR)/net/discover.h
 $(OBJ_PORTS): $(SRCDIR)/net/ports.h
 $(OBJ_VDD): $(SRCDIR)/capture/vdd.h
 $(OBJ_CODEC): $(SRCDIR)/codec/codec.h $(SRCDIR)/core/proto.h
-$(OBJ_CONFIG): $(SRCDIR)/core/config.h
-$(OBJ_HISTORY): $(SRCDIR)/core/history.h
+$(OBJ_CONFIG): $(SRCDIR)/core/config.h $(SRCDIR)/core/auth.h
+$(OBJ_HISTORY): $(SRCDIR)/core/history.h $(SRCDIR)/core/config.h
 $(OBJ_UPDATE): $(SRCDIR)/update/update.h $(SRCDIR)/update/update_manifest.h $(SRCDIR)/update/update_signature.h $(SRCDIR)/update/update_pubkey.h $(SRCDIR)/core/auth.h $(SRCDIR)/version.h
 $(OBJ_UPDATE_MANIFEST): $(SRCDIR)/update/update_manifest.h $(SRCDIR)/update/update.h
 $(OBJ_UPDATE_SIGNATURE): $(SRCDIR)/update/update_signature.h $(SRCDIR)/update/update_pubkey.h $(SRCDIR)/update/tweetnacl.h
@@ -326,21 +326,21 @@ $(OBJ_TWEETNACL): $(SRCDIR)/update/tweetnacl.h
 $(OBJ_TWEETNACL_RANDOM): $(SRCDIR)/core/auth.h
 $(OBJ_UPD_SIGN): $(SRCDIR)/update/tweetnacl.h $(SRCDIR)/core/auth.h $(SRCDIR)/update/update_signature.h $(SRCDIR)/update/update_pubkey.h
 $(OBJ_THEME): $(SRCDIR)/ui/theme.h
-$(OBJ_KVM): $(SRCDIR)/kvm/kvm.h $(SRCDIR)/kvm/kvm_core.h $(SRCDIR)/kvm/kvm_event_queue.h $(SRCDIR)/kvm/kvm_target.h $(SRCDIR)/core/proto.h $(SRCDIR)/core/auth.h $(SRCDIR)/transfer/drop.h $(SRCDIR)/kvm/kvm_ghost_x11.h
+$(OBJ_KVM): $(SRCDIR)/kvm/kvm.h $(SRCDIR)/kvm/kvm_core.h $(SRCDIR)/kvm/kvm_event_queue.h $(SRCDIR)/kvm/kvm_target.h $(SRCDIR)/core/proto.h $(SRCDIR)/core/auth.h $(SRCDIR)/core/statout.h $(SRCDIR)/transfer/drop.h $(SRCDIR)/kvm/kvm_ghost_x11.h
 $(OBJ_KVM_CORE): $(SRCDIR)/kvm/kvm_core.h $(SRCDIR)/kvm/kvm.h $(SRCDIR)/core/proto.h $(SRCDIR)/core/auth.h
 $(OBJ_KVM_TARGET): $(SRCDIR)/kvm/kvm_target.h $(SRCDIR)/kvm/kvm_core.h $(SRCDIR)/kvm/kvm.h $(SRCDIR)/core/auth.h $(SRCDIR)/transfer/drop.h $(SRCDIR)/core/proto.h
-$(OBJ_KVM_X11_CTL): $(SRCDIR)/kvm/kvm.h $(SRCDIR)/kvm/kvm_core.h $(SRCDIR)/kvm/kvm_event_queue.h $(SRCDIR)/core/proto.h $(SRCDIR)/core/auth.h $(SRCDIR)/transfer/drop.h $(SRCDIR)/kvm/kvm_ghost_x11.h
+$(OBJ_KVM_X11_CTL): $(SRCDIR)/kvm/kvm.h $(SRCDIR)/kvm/kvm_core.h $(SRCDIR)/kvm/kvm_event_queue.h $(SRCDIR)/core/proto.h $(SRCDIR)/core/auth.h $(SRCDIR)/core/statout.h $(SRCDIR)/transfer/drop.h $(SRCDIR)/kvm/kvm_ghost_x11.h
 $(OBJ_KVM_GHOST): $(SRCDIR)/kvm/kvm_ghost_x11.h
 $(OBJ_AUTH): $(SRCDIR)/core/auth.h
 $(OBJ_TRAY): $(SRCDIR)/ui/tray.h
-$(OBJ_DROP): $(SRCDIR)/transfer/drop.h $(SRCDIR)/core/auth.h $(SRCDIR)/transfer/dropshell.h
+$(OBJ_DROP): $(SRCDIR)/transfer/drop.h $(SRCDIR)/core/auth.h $(SRCDIR)/transfer/dropshell.h $(SRCDIR)/core/statout.h
 $(OBJ_DROPSHELL): $(SRCDIR)/transfer/drop.h $(SRCDIR)/transfer/dropshell.h
 $(OBJ_STITCHCAP): $(SRCDIR)/transfer/drop.h
 $(OBJ_FILEXFER): $(SRCDIR)/transfer/filexfer.h $(SRCDIR)/core/auth.h $(SRCDIR)/core/proto.h
-$(OBJ_CLIPBOARD): $(SRCDIR)/transfer/clipboard.h $(SRCDIR)/core/auth.h
+$(OBJ_CLIPBOARD): $(SRCDIR)/transfer/clipboard.h $(SRCDIR)/core/auth.h $(SRCDIR)/core/statout.h
 $(OBJ_CAPTURE_DDA): $(SRCDIR)/capture/capture_dda.h
-$(OBJ_SENDER): $(SRCDIR)/net/discover.h $(SRCDIR)/kvm/kvm.h $(SRCDIR)/transfer/drop.h $(SRCDIR)/transfer/clipboard.h $(SRCDIR)/net/ports.h $(SRCDIR)/capture/vdd.h $(SRCDIR)/codec/codec.h $(SRCDIR)/core/proto.h $(SRCDIR)/core/auth.h $(SRCDIR)/version.h $(SRCDIR)/capture/capture_dda.h
-$(OBJ_RECEIVER): $(SRCDIR)/net/discover.h $(SRCDIR)/kvm/kvm.h $(SRCDIR)/transfer/drop.h $(SRCDIR)/transfer/filexfer.h $(SRCDIR)/transfer/clipboard.h $(SRCDIR)/net/ports.h $(SRCDIR)/codec/codec.h $(SRCDIR)/core/proto.h $(SRCDIR)/core/auth.h $(SRCDIR)/core/config.h $(SRCDIR)/version.h
+$(OBJ_SENDER): $(SRCDIR)/net/discover.h $(SRCDIR)/kvm/kvm.h $(SRCDIR)/transfer/drop.h $(SRCDIR)/transfer/clipboard.h $(SRCDIR)/net/ports.h $(SRCDIR)/capture/vdd.h $(SRCDIR)/codec/codec.h $(SRCDIR)/core/proto.h $(SRCDIR)/core/auth.h $(SRCDIR)/core/statout.h $(SRCDIR)/version.h $(SRCDIR)/capture/capture_dda.h
+$(OBJ_RECEIVER): $(SRCDIR)/net/discover.h $(SRCDIR)/kvm/kvm.h $(SRCDIR)/transfer/drop.h $(SRCDIR)/transfer/filexfer.h $(SRCDIR)/transfer/clipboard.h $(SRCDIR)/net/ports.h $(SRCDIR)/codec/codec.h $(SRCDIR)/core/proto.h $(SRCDIR)/core/auth.h $(SRCDIR)/core/config.h $(SRCDIR)/core/statout.h $(SRCDIR)/version.h
 $(OBJ_APP): $(SRCDIR)/net/discover.h $(SRCDIR)/capture/vdd.h $(SRCDIR)/kvm/kvm.h $(SRCDIR)/core/config.h $(SRCDIR)/core/history.h $(SRCDIR)/transfer/filexfer.h $(SRCDIR)/update/update.h $(SRCDIR)/version.h $(SRCDIR)/ui/theme.h $(SRCDIR)/core/auth.h $(SRCDIR)/ui/tray.h $(SRCDIR)/ui/logo_icon.h
 
 # ============================================================================
@@ -459,7 +459,7 @@ check:
 	@echo "  Source files:"
 	@for f in app.cpp sender.cpp receiver.cpp \
                core/auth.cpp core/auth.h core/proto.h core/config.cpp core/config.h \
-               core/history.cpp core/history.h \
+               core/history.cpp core/history.h core/statout.h \
                net/discover.cpp net/discover.h \
                net/ports.cpp net/ports.h \
                capture/vdd.cpp capture/vdd.h capture/capture_dda.cpp capture/capture_dda.h \

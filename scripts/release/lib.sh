@@ -166,13 +166,29 @@ gh() { "$(gh_bin)" "$@"; }
 # api.github.com's TLS handshake; a single timeout must not look like a missing
 # release or an invalid token.
 gh_read() {
-  local n=0 delay=2
+  local n=0 delay=2 max=4
+  # With a proxy configured, give the direct route fewer attempts so the
+  # fallback is reachable without burning four 60 s timeouts first.
+  [ -n "$PROXY" ] && max=2
   until timeout_cmd 60 "$(gh_bin)" "$@"; do
     n=$((n + 1))
-    [ "$n" -ge 4 ] && return 1
+    [ "$n" -ge "$max" ] && break
     sleep "$delay"
     delay=$((delay * 2))
   done
+  if [ "$n" -lt "$max" ]; then return 0; fi
+  [ -n "$PROXY" ] || return 1
+  warn "gh 直连失败，改用代理 $PROXY 重试"
+  n=0
+  delay=2
+  until HTTPS_PROXY="$PROXY" HTTP_PROXY="$PROXY" \
+        timeout_cmd 60 "$(gh_bin)" "$@"; do
+    n=$((n + 1))
+    [ "$n" -ge 2 ] && return 1
+    sleep "$delay"
+    delay=$((delay * 2))
+  done
+  return 0
 }
 gh_auth_ok() { gh_read auth status >/dev/null 2>&1; }
 
@@ -188,10 +204,20 @@ init_gh_auth() {
   # sees an empty value and skips the GCM fallback entirely.
   GH_BIN="$(gh_bin)"
   if [ -z "${GH_TOKEN:-}" ] && [ -z "${GITHUB_TOKEN:-}" ]; then
-    if ! timeout_cmd 30 "$GH_BIN" auth status >/dev/null 2>&1; then
+    local gh_auth=0
+    if timeout_cmd 30 "$GH_BIN" auth status >/dev/null 2>&1; then
+      gh_auth=1
+    elif [ -n "$PROXY" ] && HTTPS_PROXY="$PROXY" HTTP_PROXY="$PROXY" \
+         timeout_cmd 30 "$GH_BIN" auth status >/dev/null 2>&1; then
+      gh_auth=1
+    fi
+    if [ "$gh_auth" = 0 ]; then
       # GCM can return an expired stored OAuth token; a git network call gives
       # it the 401 it needs to refresh, and the next fill returns the new value.
-      timeout_cmd 60 git ls-remote --heads "$REMOTE" >/dev/null 2>&1 || true
+      timeout_cmd 60 git ls-remote --heads "$REMOTE" >/dev/null 2>&1 \
+        || { [ -n "$PROXY" ] && timeout_cmd 60 git -c "http.proxy=$PROXY" \
+               ls-remote --heads "$REMOTE" >/dev/null 2>&1; } \
+        || true
       local gcm_token=""
       gcm_token="$(printf 'protocol=https\nhost=github.com\n\n' | git credential fill 2>/dev/null \
                      | sed -n 's/^password=//p' || true)"
@@ -200,8 +226,20 @@ init_gh_auth() {
         # curl reaches api.github.com more reliably than gh here; a failed check
         # is not proof the token is bad (it is usually a TLS timeout), so keep it
         # and let the retrying callers report a real auth error.
-        if curl -fsS -m 15 -H "Authorization: Bearer $gcm_token" \
+        # Pass the Authorization header through curl's config stdin: putting the
+        # token in -H would expose it in this process's argv (/proc/<pid>/cmdline).
+        local auth_cfg probe_ok=0
+        auth_cfg="$(printf 'header = "Authorization: Bearer %s"\n' \
+                      "$(printf '%s' "$gcm_token" | sed 's/[\\"]/\\&/g')")"
+        if printf '%s\n' "$auth_cfg" | curl -fsS -m 15 --config - \
              -H "User-Agent: Mivara-release" https://api.github.com/user >/dev/null 2>&1; then
+          probe_ok=1
+        elif [ -n "$PROXY" ] && printf '%s\n' "$auth_cfg" | \
+             curl -fsS -m 15 -x "$PROXY" --config - \
+               -H "User-Agent: Mivara-release" https://api.github.com/user >/dev/null 2>&1; then
+          probe_ok=1
+        fi
+        if [ "$probe_ok" = 1 ]; then
           ok "使用 Git Credential Manager 中的 GitHub 凭据"
         else
           warn "Git Credential Manager 凭据暂时无法验证（网络超时）；仍将尝试使用"

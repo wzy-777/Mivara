@@ -62,7 +62,10 @@ const wchar_t *kShowEventName = L"Local\\Mivara.App.Show";
 std::thread               g_thread;
 std::atomic<HWND>         g_hwnd{nullptr};
 std::atomic<bool>         g_live{false};
-HANDLE                    g_ready = nullptr;
+/* Owned by trayInit and kept until trayShutdown has joined the tray thread,
+ * so a slow thread finishing after trayInit's wait never touches a closed or
+ * reused handle. */
+std::atomic<HANDLE>       g_ready{nullptr};
 HANDLE                    g_mutex = nullptr;
 std::atomic<bool>         g_show_req{false};
 std::atomic<bool>         g_quit_req{false};
@@ -111,6 +114,7 @@ struct LaunchReq {
     int         stop = TRAY_STOP_NONE;
     std::string ip, name;
     int         port = 8081;
+    std::string dev_id;
 };
 LaunchReq g_launch;
 bool      g_launch_pending = false;
@@ -161,8 +165,12 @@ std::wstring clampLabel(std::wstring s)
     constexpr size_t kMax = 96;
     if (s.size() <= kMax) return s;
     s.resize(kMax);
-    /* Never split an escaped "&&" pair or a UTF-16 surrogate pair. */
-    if (!s.empty() && s.back() == L'&') s.pop_back();
+    /* Never split an escaped "&&" pair or a UTF-16 surrogate pair. A trailing
+     * run of '&' is even when the cut kept complete pairs and odd when it left
+     * only half of the next pair behind. */
+    size_t amps = 0;
+    while (amps < s.size() && s[s.size() - 1 - amps] == L'&') ++amps;
+    if (amps % 2 == 1) s.pop_back();
     if (!s.empty() && s.back() >= 0xD800 && s.back() <= 0xDBFF)
         s.pop_back();
     s += L'…';
@@ -189,7 +197,8 @@ bool sameMenuState(const TrayMenuState &a, const TrayMenuState &b)
     for (size_t i = 0; i < a.hosts.size(); i++) {
         const TrayHostEntry &x = a.hosts[i], &y = b.hosts[i];
         if (x.name != y.name || x.ip != y.ip || x.port != y.port ||
-            x.last_mode != y.last_mode || x.detail != y.detail)
+            x.dev_id != y.dev_id || x.last_mode != y.last_mode ||
+            x.detail != y.detail)
             return false;
     }
     return true;
@@ -336,6 +345,7 @@ void showMenu(HWND hwnd)
             g_launch.ip = h.ip;
             g_launch.name = h.name;
             g_launch.port = h.port;
+            g_launch.dev_id = h.dev_id;
             g_launch_pending = true;
         }
     }
@@ -382,6 +392,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 void threadMain()
 {
+    const auto signalReady = [] {
+        const HANDLE ready = g_ready.load();
+        if (ready) SetEvent(ready);
+    };
     HINSTANCE inst = GetModuleHandleW(nullptr);
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -393,7 +407,7 @@ void threadMain()
     HWND hwnd = CreateWindowExW(0, kClassName, L"Mivara", 0, 0, 0, 0, 0,
                                 HWND_MESSAGE, nullptr, inst, nullptr);
     if (!hwnd) {
-        if (g_ready) SetEvent(g_ready);
+        signalReady();
         return;
     }
     g_hwnd = hwnd;
@@ -409,7 +423,7 @@ void threadMain()
     }
     const bool added = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
     g_live = added;
-    if (g_ready) SetEvent(g_ready);
+    signalReady();
     /* A rejected icon is not fatal: keep the message-only window and its
      * loop alive so it still serves as the FindWindowExW wake-up fallback.
      * NIM_DELETE below is harmless for an icon that was never added. */
@@ -481,13 +495,20 @@ bool trayInit(const std::string &tooltip)
         std::lock_guard<std::mutex> lk(g_tip_mtx);
         g_tip = wide(tooltip);
     }
-    g_ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    const HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_ready.store(ready);
     g_thread = std::thread(threadMain);
-    if (g_ready) {
-        WaitForSingleObject(g_ready, 3000);
-        CloseHandle(g_ready);
-        g_ready = nullptr;
+    if (ready) {
+        /* Do not close the handle here: a slow tray thread may still call
+         * SetEvent() after this wait returns. trayShutdown closes it after
+         * joining that thread. */
+        WaitForSingleObject(ready, 3000);
     }
+    return g_live.load();
+}
+
+bool trayLive()
+{
     return g_live.load();
 }
 
@@ -533,6 +554,7 @@ TrayRequests trayTakeRequests()
             r.ip = g_launch.ip;
             r.name = g_launch.name;
             r.port = g_launch.port;
+            r.dev_id = g_launch.dev_id;
             g_launch = LaunchReq();
             g_launch_pending = false;
         }
@@ -546,10 +568,16 @@ void trayShutdown()
      * back, and a still-joinable std::thread must never be destructed. */
     stopWake();
     if (g_thread.joinable()) {
+        /* Wait for the thread's startup handshake so a slow CreateWindow is
+         * already visible in g_hwnd before we look for it; otherwise a null
+         * check here could skip WM_CLOSE and join forever. */
+        const HANDLE ready = g_ready.load();
+        if (ready) WaitForSingleObject(ready, INFINITE);
         HWND hwnd = g_hwnd.load();
         if (hwnd) PostMessageW(hwnd, WM_CLOSE, 0, 0);
         g_thread.join();
     }
+    if (const HANDLE ready = g_ready.exchange(nullptr)) CloseHandle(ready);
     g_hwnd = nullptr;
     g_live = false;
     {
@@ -568,6 +596,7 @@ void trayShutdown()
 bool traySingleInstance() { return true; }
 void traySingleInstanceRelease() {}
 bool trayInit(const std::string &) { return false; }
+bool trayLive() { return false; }
 void traySetTooltip(const std::string &) {}
 void trayNotify(const std::string &, const std::string &) {}
 void traySetMenuState(const TrayMenuState &) {}

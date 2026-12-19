@@ -9,7 +9,7 @@
 #
 # Usage:
 #   bash scripts/release/package.sh                       # build + package
-#   bash scripts/release/package.sh --skip-build          # package bin/ as-is
+#   bash scripts/release/package.sh --skip-build          # package bin/ as-is (installer is rebuilt)
 #   bash scripts/release/package.sh --notes dist/RELEASE_NOTES_v0.11.5.md
 #
 # Requires Git Bash + MSYS2 + Inno Setup. Close any app started from bin/.
@@ -39,11 +39,10 @@ package_installer() {
   iscc="$(iscc_bin)"
   [ -x "$iscc" ] || die "找不到 Inno Setup 编译器: ${iscc:-<未找到>}（设置 ISCC=/path/ISCC.exe）"
 
-  if [ "$skip_build" = 1 ] && [ -f "dist/Mivara-Setup-$ver.exe" ]; then
-    warn "复用已存在的 dist/Mivara-Setup-$ver.exe"
-  else
-    "$iscc" installer/Mivara.iss >/dev/null || die "ISCC 失败"
-  fi
+  # --skip-build only skips the C++ build. Always run ISCC: reusing an
+  # existing dist/Mivara-Setup-<ver>.exe would silently publish stale bytes
+  # left by a --dry-run or an interrupted release.
+  "$iscc" installer/Mivara.iss >/dev/null || die "ISCC 失败"
 
   SETUP="dist/Mivara-Setup-$ver.exe"
   [ -f "$SETUP" ] || die "ISCC 没有产出 $SETUP"

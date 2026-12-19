@@ -10,7 +10,7 @@ This page lists common problems by symptom and how to fix them. Driver errors ar
 |---------|-------|-----|
 | No receivers found | UDP 1900 multicast and broadcast both blocked | Use direct connect `sender <IP>` |
 | Exits instantly / no logs from receiver | `receiver`/`app` use the GUI subsystem (-mwindows), stdout discarded | sender logs to console natively; relink receiver/app with `-mconsole` to see output (see [Building](building.md)) |
-| Missing *.dll | Incomplete runtime DLL closure | Resolve with `ldd bin/app.exe` and copy missing DLLs into `bin/` (next to the exe); see [Building](building.md) |
+| Missing *.dll | Incomplete runtime DLL closure | Run `make copy-dlls` to complete the closure (it resolves imports recursively with `objdump -p`; do not use `ldd`, which silently reports nothing for the `requireAdministrator` sender/app; `SDL3.dll` needed by sdl2-compat is copied automatically); DLLs must sit next to the exe (`bin/`); see [Building](building.md) |
 | Connection refused | Receiver not running | Check port 8081, restart the receiver |
 | "Virtual display driver is not installed on the sender" | MttVDD is missing on the sender (older installers only copied files) | Reinstall with the virtual-display task selected, or use [Manual Installation and Repair](virtual-display.md) |
 | "MttVDD is installed, but no virtual monitor was exposed" | The device exists but cannot be enabled or exposes no monitor | Check Root\MttVDD in Device Manager and `vdd\install_log.txt`; see [Windows Virtual Display Driver](virtual-display.md) |

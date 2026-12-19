@@ -33,6 +33,7 @@
 #include <X11/keysym.h>
 #include <dlfcn.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstring>
@@ -49,6 +50,29 @@ namespace {
 Display *g_dpy = nullptr;
 KvmGhostX11 g_ghost;
 
+/* Drag-ghost frame protocol bounds (shared with the controller): a name is at
+ * most four 12-byte DRAG_TEXT frames; an icon/image is at most 12288 frames
+ * and 36864 pixels (2048 per side). Enforce them before growing an
+ * accumulator so a hostile peer cannot allocate without bound. */
+constexpr int      kMaxDragTextFrames  = 4;
+constexpr size_t   kMaxDragTextBytes   = 48u;
+constexpr uint32_t kMaxDragDim         = 2048u;
+constexpr uint64_t kMaxDragPixels      = 36864u;
+constexpr uint32_t kMaxDragImageFrames = 12288u;
+
+/* Xlib's default error handler exits the process. The reverse-drop strip
+ * queries and sends events to windows owned by other clients (the drag
+ * source), which may disappear at any moment, and the receiver process links
+ * only this backend (kvm_x11.cpp), not the controller's handler. Ignore
+ * asynchronous X errors so a stale Xdnd source cannot terminate the receiver;
+ * callers validate the source window before using it. */
+int kvmX11ErrorHandler(Display *display, XErrorEvent *e)
+{
+    (void)display;
+    (void)e;
+    return 0;
+}
+
 typedef int (*XTestFakeMotionEventFn)(Display *, int, int, int, unsigned long);
 typedef int (*XTestFakeButtonEventFn)(Display *, unsigned int, Bool,
                                       unsigned long);
@@ -63,6 +87,7 @@ XTestFakeKeyEventFn     g_fakeKey = nullptr;
 Display *display()
 {
     if (!g_dpy) {
+        XSetErrorHandler(kvmX11ErrorHandler);
         g_dpy = XOpenDisplay(nullptr);
         if (g_dpy) g_ghost.attach(g_dpy);
     }
@@ -75,6 +100,7 @@ bool initX11()
      * covers a standalone receiver where our listener/session threads are the
      * first Xlib users. It is idempotent and must precede XOpenDisplay. */
     XInitThreads();
+    XSetErrorHandler(kvmX11ErrorHandler);
     Display *d = XOpenDisplay(nullptr);
     if (!d) return false;
 
@@ -238,8 +264,8 @@ int keycodeFor(uint32_t vk, uint32_t scan, bool ext)
 struct X11Held {
     bool key[256] = {};
     bool btn[16] = {};
-    int  wheel_v = 0;
-    int  wheel_h = 0;
+    int64_t wheel_v = 0;
+    int64_t wheel_h = 0;
 };
 X11Held g_held;
 
@@ -284,11 +310,20 @@ void injectWheelX11(int delta, bool horizontal)
 {
     Display *d = display();
     if (!d || !g_fakeButton || delta == 0) return;
-    int &acc = horizontal ? g_held.wheel_h : g_held.wheel_v;
+    /* A wire delta is an arbitrary 32-bit value: without a bound a single
+     * event could inject millions of XTest clicks and stall the session and
+     * X server. Real mice/touchpads send a few 120-unit notches per event. */
+    const int kMaxWheelDelta = 1200;   /* 10 standard notches per event */
+    const int kMaxWheelClicks = 20;    /* hard cap on injected clicks */
+    if (delta > kMaxWheelDelta) delta = kMaxWheelDelta;
+    if (delta < -kMaxWheelDelta) delta = -kMaxWheelDelta;
+    int64_t &acc = horizontal ? g_held.wheel_h : g_held.wheel_v;
     acc += delta;
-    int clicks = acc / 120;
-    acc -= clicks * 120;
+    int clicks = (int)(acc / 120);
+    acc -= (int64_t)clicks * 120;
     if (!clicks) return;
+    if (clicks > kMaxWheelClicks) clicks = kMaxWheelClicks;
+    if (clicks < -kMaxWheelClicks) clicks = -kMaxWheelClicks;
     const unsigned button = horizontal ? (clicks > 0 ? 7u : 6u)
                                        : (clicks > 0 ? 4u : 5u);
     const int n = clicks > 0 ? clicks : -clicks;
@@ -338,13 +373,30 @@ void unpackDimOff(uint32_t v, int &dim, int &off)
     off = (int)(int16_t)(v >> 16);
 }
 
-void appendGhostPixels(const KvmEvent &e, std::vector<uint8_t> &out)
+bool dragFrameHeaderOk(uint32_t w, uint32_t h, uint32_t frames,
+                       size_t &bytes)
 {
+    if (w < 1 || h < 1 || w > kMaxDragDim || h > kMaxDragDim ||
+        (uint64_t)w * (uint64_t)h > kMaxDragPixels)
+        return false;
+    bytes = (size_t)w * (size_t)h * 4u;
+    const uint64_t max_frames = ((uint64_t)bytes + 11u) / 12u;
+    if (frames < 1 || frames > kMaxDragImageFrames ||
+        (uint64_t)frames > max_frames)
+        return false;
+    return true;
+}
+
+void appendGhostPixels(const KvmEvent &e, std::vector<uint8_t> &out,
+                       size_t limit)
+{
+    if (out.size() >= limit) return;
     char chunk[12];
     std::memcpy(chunk, &e.a, 4);
     std::memcpy(chunk + 4, &e.b, 4);
     std::memcpy(chunk + 8, &e.c, 4);
-    out.insert(out.end(), chunk, chunk + 12);
+    const size_t take = std::min(sizeof(chunk), limit - out.size());
+    out.insert(out.end(), chunk, chunk + take);
 }
 
 void dragEventX11(const KvmEvent &e)
@@ -355,7 +407,8 @@ void dragEventX11(const KvmEvent &e)
         if (e.a) {
             dragGhostReset();
             g_drag.count = (int)e.b;
-            g_drag.text_left = (int)e.c;
+            g_drag.text_left = e.c > (uint32_t)kMaxDragTextFrames
+                                   ? kMaxDragTextFrames : (int)e.c;
             g_ghost.begin(g_drag.count);
             if (g_drag.text_left <= 0) g_ghost.setText(std::string());
         } else {
@@ -364,12 +417,15 @@ void dragEventX11(const KvmEvent &e)
         }
         break;
     case KVM_EV_DRAG_TEXT:
-        if (g_drag.text_left > 0) {
+        if (g_drag.text_left > 0 &&
+            g_drag.name.size() < kMaxDragTextBytes) {
             char chunk[12];
             std::memcpy(chunk, &e.a, 4);
             std::memcpy(chunk + 4, &e.b, 4);
             std::memcpy(chunk + 8, &e.c, 4);
-            g_drag.name.append(chunk, 12);
+            const size_t take = std::min(
+                sizeof(chunk), kMaxDragTextBytes - g_drag.name.size());
+            g_drag.name.append(chunk, take);
             if (--g_drag.text_left == 0) {
                 while (!g_drag.name.empty() && g_drag.name.back() == '\0')
                     g_drag.name.pop_back();
@@ -378,22 +434,23 @@ void dragEventX11(const KvmEvent &e)
         }
         break;
     case KVM_EV_DRAG_ICON_INFO: {
-        const int w = (int)e.a, h = (int)e.b;
-        g_drag.icon_w = w;
-        g_drag.icon_h = h;
-        g_drag.icon_left = (int)e.c;
+        g_drag.icon_w = g_drag.icon_h = 0;
+        g_drag.icon_left = 0;
         g_drag.icon.clear();
-        if (w > 0 && h > 0 && w <= 2048 && h <= 2048 &&
-            (uint64_t)w * (uint64_t)h <= 36864u)
-            g_drag.icon.reserve((size_t)w * (size_t)h * 4);
-        if (g_drag.icon_left == 0 &&
-            g_drag.icon.size() == (size_t)w * (size_t)h * 4)
-            g_ghost.setIcon(w, h, g_drag.icon);
+        size_t bytes = 0;
+        if (dragFrameHeaderOk(e.a, e.b, e.c, bytes)) {
+            g_drag.icon_w = (int)e.a;
+            g_drag.icon_h = (int)e.b;
+            g_drag.icon_left = (int)e.c;
+            g_drag.icon.reserve(bytes);
+        }
         break;
     }
     case KVM_EV_DRAG_ICON_DATA:
         if (g_drag.icon_left > 0) {
-            appendGhostPixels(e, g_drag.icon);
+            const size_t limit = (size_t)g_drag.icon_w *
+                                 (size_t)g_drag.icon_h * 4u;
+            appendGhostPixels(e, g_drag.icon, limit);
             if (--g_drag.icon_left == 0)
                 g_ghost.setIcon(g_drag.icon_w, g_drag.icon_h, g_drag.icon);
         }
@@ -402,24 +459,26 @@ void dragEventX11(const KvmEvent &e)
         int w = 0, h = 0, ox = 0, oy = 0;
         unpackDimOff(e.a, w, ox);
         unpackDimOff(e.b, h, oy);
-        g_drag.img_w = w;
-        g_drag.img_h = h;
-        g_drag.img_ox = ox;
-        g_drag.img_oy = oy;
-        g_drag.img_left = (int)e.c;
+        g_drag.img_w = g_drag.img_h = g_drag.img_ox = g_drag.img_oy = 0;
+        g_drag.img_left = 0;
         g_drag.img_premult = true;
         g_drag.image.clear();
-        if (w > 0 && h > 0 && w <= 2048 && h <= 2048 &&
-            (uint64_t)w * (uint64_t)h <= 36864u)
-            g_drag.image.reserve((size_t)w * (size_t)h * 4);
-        if (g_drag.img_left == 0 &&
-            g_drag.image.size() == (size_t)w * (size_t)h * 4)
-            g_ghost.setImage(w, h, ox, oy, g_drag.image, true);
+        size_t bytes = 0;
+        if (dragFrameHeaderOk((uint32_t)w, (uint32_t)h, e.c, bytes)) {
+            g_drag.img_w = w;
+            g_drag.img_h = h;
+            g_drag.img_ox = ox;
+            g_drag.img_oy = oy;
+            g_drag.img_left = (int)e.c;
+            g_drag.image.reserve(bytes);
+        }
         break;
     }
     case KVM_EV_DRAG_IMAGE_DATA:
         if (g_drag.img_left > 0) {
-            appendGhostPixels(e, g_drag.image);
+            const size_t limit = (size_t)g_drag.img_w *
+                                 (size_t)g_drag.img_h * 4u;
+            appendGhostPixels(e, g_drag.image, limit);
             if (--g_drag.img_left == 0)
                 g_ghost.setImage(g_drag.img_w, g_drag.img_h, g_drag.img_ox,
                                  g_drag.img_oy, g_drag.image,
@@ -539,9 +598,17 @@ bool revSend(ReverseX11 *st, uint32_t type, uint32_t a, uint32_t b,
 
 bool revSendBytes(ReverseX11 *st, uint32_t type, const unsigned char *p)
 {
-    uint32_t w[3] = {};
-    std::memcpy(w, p, 12);
-    return revSend(st, type, w[0], w[1], w[2]);
+    /* The reverse direction writes DRAG_TEXT payload bytes untouched (both
+     * controllers append the raw a/b/c bytes); revSend() hex-converts scalar
+     * fields, so build the event here with only the type byte-swapped. */
+    if (!st->tx || st->client == KVM_INVALID_SOCK) return false;
+    KvmEvent e = {};
+    e.type = htonl(type);
+    std::memcpy(&e.a, p, 4);
+    std::memcpy(&e.b, p + 4, 4);
+    std::memcpy(&e.c, p + 8, 4);
+    std::lock_guard<std::mutex> lk(*st->tx);
+    return kvmSendAll(st->client, &e, sizeof(e));
 }
 
 void revRdrag(ReverseX11 *st, bool on)
@@ -582,10 +649,17 @@ void revReset(ReverseX11 *st)
     st->paths.clear();
 }
 
-void revStartTransfer(ReverseX11 *st)
+bool revStartTransfer(ReverseX11 *st)
 {
-    if (st->paths.empty()) return;
-    if (st->worker_busy.exchange(true)) return;
+    if (st->paths.empty()) return false;
+    if (st->worker_busy.exchange(true)) {
+        /* A second drop while the previous copy is still running: report
+         * failure to the caller so the drag source gets XdndFinished(0)
+         * instead of an acknowledgement for a transfer that never starts. */
+        std::cout << "[kvm] reverse drop rejected: another transfer is "
+                     "still running\n" << std::flush;
+        return false;
+    }
     if (st->worker.joinable()) st->worker.join();
     std::vector<std::string> paths = st->paths;
     st->worker = std::thread([st, paths] {
@@ -603,11 +677,23 @@ void revStartTransfer(ReverseX11 *st)
                   << "\n" << std::flush;
         st->worker_busy.store(false);
     });
+    return true;
+}
+
+bool revWindowValid(ReverseX11 *st, Window w)
+{
+    if (!st->dpy || !w) return false;
+    XWindowAttributes attr;
+    return XGetWindowAttributes(st->dpy, w, &attr) != 0;
 }
 
 void revSendXdnd(ReverseX11 *st, Window dst, Atom type, long l0, long l1,
                  long l2, long l3, long l4)
 {
+    /* The drag source is another client's window and may be gone; never send
+     * to a stale/forged Window. The installed error handler also keeps any
+     * race-induced BadWindow from terminating the receiver. */
+    if (!st->dpy || !revWindowValid(st, dst)) return;
     XEvent ev = {};
     ev.xclient.type = ClientMessage;
     ev.xclient.display = st->dpy;
@@ -669,10 +755,13 @@ void revSelectionNotify(ReverseX11 *st, XSelectionEvent &e)
     st->paths = paths;
     revAnnounce(st);
     if (st->waiting) {
-        if (st->source) revSendXdnd(st, st->source, st->A_finished,
-                                    (long)st->win, 1,
-                                    (long)st->A_action, 0, 0);
-        revStartTransfer(st);
+        const bool src_ok = st->source && revWindowValid(st, st->source);
+        if (src_ok) {
+            const bool started = revStartTransfer(st);
+            revSendXdnd(st, st->source, st->A_finished, (long)st->win,
+                        started ? 1 : 0,
+                        started ? (long)st->A_action : 0, 0, 0);
+        }
         revRdrag(st, false);
         revReset(st);
     }
@@ -682,7 +771,19 @@ void revClientMessage(ReverseX11 *st, XClientMessageEvent &c)
 {
     if (!st->win || c.window != st->win) return;
     if (c.message_type == st->A_enter) {
-        st->source = (Window)c.data.l[0];
+        const Window src = (Window)c.data.l[0];
+        if (!revWindowValid(st, src)) {
+            /* A destroyed drag source (or a forged XdndEnter) must never be
+             * stored as st->source; later property queries and XdndFinished
+             * replies would target a dead window. */
+            st->source = 0;
+            st->uri_ok = false;
+            st->waiting = false;
+            revRdrag(st, false);
+            revReset(st);
+            return;
+        }
+        st->source = src;
         st->paths.clear();
         st->count = 0;
         st->name.clear();
@@ -719,6 +820,11 @@ void revClientMessage(ReverseX11 *st, XClientMessageEvent &c)
     }
     if (c.message_type == st->A_pos) {
         if ((Window)c.data.l[0] != st->source) return;
+        if (!revWindowValid(st, st->source)) {
+            revRdrag(st, false);
+            revReset(st);
+            return;
+        }
         revSendXdnd(st, st->source, st->A_status, (long)st->win,
                     st->uri_ok ? 1 : 0, 0, 0,
                     st->uri_ok ? (long)st->A_action : 0);
@@ -732,8 +838,9 @@ void revClientMessage(ReverseX11 *st, XClientMessageEvent &c)
         return;
     }
     if (c.message_type == st->A_drop) {
-        if (!st->uri_ok || !st->source) {
-            if (st->source)
+        const bool src_ok = st->source && revWindowValid(st, st->source);
+        if (!st->uri_ok || !src_ok) {
+            if (src_ok)
                 revSendXdnd(st, st->source, st->A_finished, (long)st->win, 0,
                             0, 0, 0);
             revRdrag(st, false);
@@ -742,9 +849,10 @@ void revClientMessage(ReverseX11 *st, XClientMessageEvent &c)
         }
         st->waiting = true;
         if (!st->paths.empty()) {
-            revSendXdnd(st, st->source, st->A_finished, (long)st->win, 1,
-                        (long)st->A_action, 0, 0);
-            revStartTransfer(st);
+            const bool started = revStartTransfer(st);
+            revSendXdnd(st, st->source, st->A_finished, (long)st->win,
+                        started ? 1 : 0,
+                        started ? (long)st->A_action : 0, 0, 0);
             revRdrag(st, false);
             revReset(st);
         } else {
@@ -756,6 +864,7 @@ void revClientMessage(ReverseX11 *st, XClientMessageEvent &c)
 
 void reverseStripThread(ReverseX11 *st)
 {
+    XSetErrorHandler(kvmX11ErrorHandler);
     Display *d = XOpenDisplay(nullptr);
     if (!d) return;
     st->dpy = d;

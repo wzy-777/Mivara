@@ -89,7 +89,7 @@ make                 # 构建 bin/app、bin/sender、bin/receiver
 |------|------|
 | [官网](https://mivara.link) | 产品介绍、下载镜像、对比与教程 |
 | [使用指南](docs/zh/usage.md) | 显示模式、界面流程、快捷键、设置与连接历史 |
-| [架构与协议](docs/zh/architecture.md) | 目录结构、工作流程、协议 v3 与连接授权、编解码与附加服务 |
+| [架构与协议](docs/zh/architecture.md) | 目录结构、工作流程、协议 v4 与连接授权、编解码与附加服务 |
 | [构建与打包](docs/zh/building.md) | 环境要求、依赖安装、编译、Windows 与 Linux 安装包 |
 | [虚拟显示器驱动](docs/zh/virtual-display.md) | MttVDD 驱动安装与分辨率配置 |
 | [网络与防火墙](docs/zh/network.md) | 端口、防火墙规则、网络要求 |

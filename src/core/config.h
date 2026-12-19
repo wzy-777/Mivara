@@ -7,6 +7,7 @@
 #ifndef MIVARA_CONFIG_H
 #define MIVARA_CONFIG_H
 
+#include <cstdint>
 #include <string>
 
 struct AppConfig
@@ -44,8 +45,11 @@ struct AppConfig
                                            may Mivara add the receiver's
                                            resolution to vdd_settings.xml? */
     std::string stitch_side = "right";  /* 拼接: left|right|top|bottom –
-                                           which edge the peer sits on (the
-                                           GUI preselects it in the dialog) */
+                                           default edge for a device with no
+                                           remembered side. Per-device choices
+                                           live in stitch_side.ini keyed by the
+                                           receiver's dev_id (see
+                                           stitchSideGet/stitchSideSet) */
     int file_drop_send = 1;             /* stitch: 1 = edge drag copies files
                                            to the peer (default on) */
     int file_drop_accept = 1;           /* stitch: 1 = accept incoming files
@@ -86,6 +90,9 @@ struct AppConfig
 
 /** Directory holding config.ini / history.ini (created on demand). */
 std::string configDir();
+/** Recursively create configDir() (including missing parents). Returns true
+ *  when the directory exists afterwards. */
+bool configEnsureDir();
 /** Full path of config.ini. */
 std::string configPath();
 
@@ -94,5 +101,27 @@ std::string configPath();
 bool configLoad(AppConfig &out);
 /** Atomic write: tmp file + rename. */
 bool configSave(const AppConfig &cfg);
+
+/** Load this user's persistent random 16-byte device id from device.id in
+ *  configDir(); create and persist a fresh random id on first use or when the
+ *  file is missing/invalid. It is intentionally per-installation (not a
+ *  hardware id): it survives IP changes and app upgrades, and changes only if
+ *  the file is lost. An existing file that cannot be opened or read
+ *  (permissions, transient sharing lock) is never replaced: the function
+ *  returns false with out zeroed instead. Also returns false when the CSPRNG
+ *  is unavailable. `persisted`, when given, reports whether the id is on disk;
+ *  an unwritable directory still returns the in-memory id with false. */
+bool deviceIdLoadOrCreate(uint8_t out[16], bool *persisted = nullptr);
+
+/** Remembered stitch direction per controlled peer (stitch_side.ini in
+ *  configDir(), separate from history.ini so pruning/deleting history keeps
+ *  the preference). Entries are keyed by the receiver's persistent dev_id
+ *  when known, with ip:port fallback for peers that never sent one or before
+ *  the first handshake. Side strings are "left"|"right"|"top"|"bottom";
+ *  stitchSideGet returns empty when nothing is remembered. */
+std::string stitchSideGet(const std::string &dev_id, const std::string &ip,
+                          int port);
+void stitchSideSet(const std::string &dev_id, const std::string &ip, int port,
+                   const std::string &side);
 
 #endif

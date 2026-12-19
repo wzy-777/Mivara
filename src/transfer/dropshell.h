@@ -40,7 +40,10 @@ bool dropPlaceIcons(const std::wstring &dest_folder, int screen_x, int screen_y,
 
 /** %LOCALAPPDATA%\\Mivara\\Drop (created on demand). */
 std::wstring dropStagingBase();
-/** %LOCALAPPDATA%\\Mivara\\Drop\\<transfer>-<tick>-<seq> (created). */
+/** %LOCALAPPDATA%\\Mivara\\Drop\\<pid>\\<transfer>-<tick>-<seq> (created).
+ *  Startup cleanup removes only this process's subtree, dead owners' pid
+ *  directories, and aged legacy-layout directories; another live Mivara
+ *  process's transfer is left untouched. */
 std::wstring dropStagingRoot(uint32_t transfer_id);
 
 #endif /* MIVARA_DROPSHELL_H */

@@ -356,12 +356,18 @@ void KvmGhostX11::paintCard(XImage *xi)
     if (have_icon_) {
         const uint8_t *p = icon_.data();
         for (int y = 0; y < icon_h_; y++) {
+            const int dy = icon_y + y;
             for (int x = 0; x < icon_w_; x++) {
                 const uint8_t b = p[0], g = p[1], r = p[2], a = p[3];
                 p += 4;
+                const int dx = 10 + x;
+                /* The card clamps its size (width <= 420, height <= 180)
+                 * while the icon may be up to 2048x2048; XPutPixel has no
+                 * bounds check, so clip to the XImage buffer. */
+                if (dx < 0 || dx >= w_ || dy < 0 || dy >= h_) continue;
                 const uint32_t rgb = blendOpaque(b, g, r, a, false, kCardBg);
                 const uint32_t px = argb_ ? (0xff000000u | rgb) : rgb;
-                XPutPixel(xi, 10 + x, icon_y + y, px);
+                XPutPixel(xi, dx, dy, px);
             }
         }
     }

@@ -30,7 +30,7 @@
 
 > `SDL2_ttf` 为必需依赖（GUI 中文界面）。
 >
-> **注意**：Windows 部署时运行时 DLL 需与 exe 同目录（`bin/` 已包含完整闭包）。新增依赖后可用 `ldd bin/app.exe` 解析闭包补齐。
+> **注意**：Windows 部署时运行时 DLL 需与 exe 同目录（`bin/` 已包含完整闭包）。新增依赖后运行 `make copy-dlls` 补齐闭包（它用 `objdump -p` 递归解析导入表；不要用 `ldd`——MSYS2 的 `ldd` 会调试加载目标，对带 `requireAdministrator` 的 sender/app 静默无输出）。若 `SDL2.dll` 为 sdl2-compat，还需 `SDL3.dll`，`make copy-dlls` 会自动补入。
 
 ## 安装依赖
 

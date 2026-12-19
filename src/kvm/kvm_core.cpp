@@ -258,9 +258,14 @@ kvm_sock_t kvmConnectTimeout(const char *ip, int port,
         fd_set wr;
         FD_ZERO(&wr);
         FD_SET(s, &wr);
+#ifdef _WIN32
+        fd_set ex;
+        FD_ZERO(&ex);
+        FD_SET(s, &ex);
+#endif
         struct timeval tv = {0, 100000};
 #ifdef _WIN32
-        const int sel = select(0, nullptr, &wr, nullptr, &tv);
+        const int sel = select(0, nullptr, &wr, &ex, &tv);
 #else
         const int sel = select((int)s + 1, nullptr, &wr, nullptr, &tv);
 #endif
@@ -269,11 +274,13 @@ kvm_sock_t kvmConnectTimeout(const char *ip, int port,
 #ifdef _WIN32
             int len = sizeof(err);
             getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&err, &len);
+            const bool failed = err != 0 || FD_ISSET(s, &ex);
 #else
             socklen_t len = sizeof(err);
             getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &len);
+            const bool failed = err != 0;
 #endif
-            if (err != 0) {
+            if (failed) {
                 kvmClose(s);
                 return KVM_INVALID_SOCK;
             }

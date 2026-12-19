@@ -628,6 +628,15 @@ static bool vddWriteFile(const std::string &path, const std::string &data)
     return ok && written == data.size();
 }
 
+/* Per-writer temp path next to the target so concurrent Mivara instances (or
+ * threads) never truncate each other's staging file. */
+static std::string vddTempPath(const std::string &path)
+{
+    return path + ".mivara." +
+           std::to_string((unsigned long)GetCurrentProcessId()) + "." +
+           std::to_string((unsigned long)GetCurrentThreadId()) + ".tmp";
+}
+
 static std::string vddLower(std::string s)
 {
     for (char &c : s) c = (char)tolower((unsigned char)c);
@@ -669,9 +678,9 @@ static bool vddXmlHasMode(const std::string &xml, size_t open, size_t close,
     return false;
 }
 
-/* Serialise writers of the driver settings file (two Mivara instances may
- * start an extend session at the same time). Session-local name: both
- * processes run in the interactive session. */
+/* Serialise writers of the driver settings and placement files (two Mivara
+ * instances may start an extend session at the same time). Session-local
+ * name: both processes run in the interactive session. */
 struct VddSettingsLock
 {
     HANDLE h = nullptr;
@@ -963,15 +972,42 @@ enum VddSide {
     VDD_SIDE_BOTTOM
 };
 
+/* Anchor edge for side/gap: union is the legacy real-desktop bounding box;
+ * primary is the primary monitor's own edge, used for a spot inside the
+ * union bbox that would otherwise need a negative union gap. */
+enum VddAnchor {
+    VDD_ANCHOR_UNION = 0,
+    VDD_ANCHOR_PRIMARY
+};
+
 struct VddPlacement {
     int side = VDD_SIDE_RIGHT;
-    int gap = 0;       /* distance between the VDD and the real desktop edge */
+    int gap = 0;       /* distance from the anchor edge; legacy union
+                        * records may still be negative */
     int offset = 0;    /* perpendicular offset from the primary monitor */
+    int anchor = VDD_ANCHOR_UNION;
 };
+
+/* Peer identity for the per-receiver placement map. vddSetPeer() is called by
+ * the sender before vddStartup() with the GUI-known device id (possibly
+ * empty) and target address; vddPeerResolved() attaches the id learned from
+ * the 8081 grant. The start placement is kept so teardown can tell whether
+ * the user moved the monitor this session (and must not overwrite another
+ * device's stored spot with a fallback when the id only arrived mid-session). */
+static std::string g_vdd_peer_dev_id;
+static std::string g_vdd_peer_ip;
+static int g_vdd_peer_port = 0;
+static VddPlacement g_vdd_start_placement;
+static bool g_vdd_have_start_placement = false;
+/* Set when the peer row we loaded was rejected by layout validation and
+ * replaced by the safe default; teardown must overwrite it even if the
+ * user never moved the virtual display. */
+static bool g_vdd_start_peer_stale = false;
 
 struct DeskBounds {
     int left = 0, top = 0, right = 0, bottom = 0;
     bool found = false;
+    std::vector<RECT> rects;   /* every real (non-VDD) monitor rect */
 };
 
 static BOOL CALLBACK deskBoundsProc(HMONITOR hmon, HDC, LPRECT rc, LPARAM lp)
@@ -982,6 +1018,7 @@ static BOOL CALLBACK deskBoundsProc(HMONITOR hmon, HDC, LPRECT rc, LPARAM lp)
     if (!GetMonitorInfoA(hmon, (MONITORINFO *)&mi)) return TRUE;
     /* The VDD itself must not define the "real desktop" edge. */
     if (isVddMonitorDevice(mi.szDevice)) return TRUE;
+    b->rects.push_back(*rc);
     if (!b->found) {
         b->left = rc->left; b->top = rc->top;
         b->right = rc->right; b->bottom = rc->bottom;
@@ -1025,7 +1062,7 @@ static bool primaryMonitorRect(RECT &out)
     return true;
 }
 
-static std::string vddPlacementPath()
+static std::string vddConfigDir()
 {
     std::string base;
     const char *la = getenv("LOCALAPPDATA");
@@ -1040,7 +1077,19 @@ static std::string vddPlacementPath()
     }
     const std::string dir = base + "\\Mivara";
     CreateDirectoryA(dir.c_str(), nullptr);   /* parent already exists */
-    return dir + "\\extend.pos";
+    return dir;
+}
+
+static std::string vddPlacementPath()
+{
+    const std::string dir = vddConfigDir();
+    return dir.empty() ? std::string() : dir + "\\extend.pos";
+}
+
+static std::string vddPeerPlacementPath()
+{
+    const std::string dir = vddConfigDir();
+    return dir.empty() ? std::string() : dir + "\\extend_pos.ini";
 }
 
 static std::string vddTrim(const std::string &s)
@@ -1061,6 +1110,22 @@ static bool vddParseInt(const std::string &s, int &out)
         return false;
     out = (int)v;
     return true;
+}
+
+static const char *vddAnchorName(int anchor)
+{
+    return anchor == VDD_ANCHOR_PRIMARY ? "primary" : "union";
+}
+
+/* Accepts both a bare value and an "anchor=" prefixed column. */
+static bool vddAnchorFromName(const std::string &s, int &out)
+{
+    std::string v = vddLower(vddTrim(s));
+    if (v.compare(0, 7, "anchor=") == 0)
+        v = vddLower(vddTrim(v.substr(7)));
+    if (v == "primary") { out = VDD_ANCHOR_PRIMARY; return true; }
+    if (v == "union" || v.empty()) { out = VDD_ANCHOR_UNION; return true; }
+    return false;
 }
 
 static VddPlacement vddLoadPlacement()
@@ -1087,10 +1152,15 @@ static VddPlacement vddLoadPlacement()
             else                      p.side = VDD_SIDE_RIGHT;
         } else if (key == "gap") {
             int v = 0;
-            if (vddParseInt(val, v) && v >= 0) p.gap = v;
+            /* Negative gaps are valid: they record a spot inside the union
+             * bounding box but outside every real monitor. */
+            if (vddParseInt(val, v)) p.gap = v;
         } else if (key == "offset") {
             int v = 0;
             if (vddParseInt(val, v)) p.offset = v;
+        } else if (key == "anchor") {
+            int a = VDD_ANCHOR_UNION;
+            if (vddAnchorFromName(val, a)) p.anchor = a;
         }
     }
     return p;
@@ -1100,17 +1170,259 @@ static bool vddSavePlacement(const VddPlacement &p)
 {
     const std::string path = vddPlacementPath();
     if (path.empty()) return false;
+    VddSettingsLock lock;
+    if (!lock.held) return false;
     static const char *names[] = {"right", "left", "top", "bottom"};
-    char buf[128] = {};
-    snprintf(buf, sizeof(buf), "side=%s\ngap=%d\noffset=%d\n",
-             names[p.side], p.gap, p.offset);
-    const std::string tmp = path + ".tmp";
-    if (!vddWriteFile(tmp, buf)) return false;
+    char buf[160] = {};
+    snprintf(buf, sizeof(buf), "side=%s\ngap=%d\noffset=%d\nanchor=%s\n",
+             names[p.side], p.gap, p.offset, vddAnchorName(p.anchor));
+    const std::string tmp = vddTempPath(path);
+    if (!vddWriteFile(tmp, buf)) {
+        DeleteFileA(tmp.c_str());
+        return false;
+    }
     if (!MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         DeleteFileA(tmp.c_str());
         return false;
     }
     return true;
+}
+
+/* ── Per-receiver remembered placement ───────────────────────────────────
+ * extend.pos above remains the fallback/default (and the format old builds
+ * read). extend_pos.ini stores one line per receiver:
+ *   dev_id|ip|port|side|gap|offset|anchor   (dev_id empty = peer had no id;
+ *                                            old 6-column rows default union)
+ * Newest/updated first, cap 64. Lookup prefers the receiver's persistent
+ * device id, then an address-only row, then (when no id is known) the stored
+ * address. A row is never shared between two different device ids. */
+static const size_t VDD_PEER_CAP = 64;
+
+struct VddPeerPlacement {
+    std::string dev_id;   /* 32 lowercase hex, empty = address-only peer */
+    std::string ip;
+    int port = 0;
+    VddPlacement p;
+};
+
+static std::string vddNormDevId(const std::string &s)
+{
+    std::string t = vddTrim(s);
+    if (t.size() != 32) return std::string();
+    for (size_t i = 0; i < t.size(); i++) {
+        char c = t[i];
+        if (c >= 'A' && c <= 'F') c = (char)(c - 'A' + 'a');
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+            return std::string();
+        t[i] = c;
+    }
+    return t;
+}
+
+static const char *vddSideName(int side)
+{
+    switch (side) {
+    case VDD_SIDE_LEFT:   return "left";
+    case VDD_SIDE_TOP:    return "top";
+    case VDD_SIDE_BOTTOM: return "bottom";
+    default:              return "right";
+    }
+}
+
+static bool vddSideFromName(const std::string &s, int &out)
+{
+    if (s == "left")   { out = VDD_SIDE_LEFT;   return true; }
+    if (s == "right")  { out = VDD_SIDE_RIGHT;  return true; }
+    if (s == "top")    { out = VDD_SIDE_TOP;    return true; }
+    if (s == "bottom") { out = VDD_SIDE_BOTTOM; return true; }
+    return false;
+}
+
+static std::vector<std::string> vddSplitPipe(const std::string &s)
+{
+    std::vector<std::string> out;
+    size_t start = 0;
+    while (true) {
+        const size_t p = s.find('|', start);
+        if (p == std::string::npos) {
+            out.push_back(s.substr(start));
+            break;
+        }
+        out.push_back(s.substr(start, p - start));
+        start = p + 1;
+    }
+    return out;
+}
+
+static std::vector<VddPeerPlacement> vddLoadPeerPlacements()
+{
+    std::vector<VddPeerPlacement> out;
+    const std::string path = vddPeerPlacementPath();
+    if (path.empty()) return out;
+    std::string data;
+    if (!vddReadFile(path, data)) return out;
+    size_t pos = 0;
+    while (pos < data.size() && out.size() < VDD_PEER_CAP) {
+        size_t end = data.find('\n', pos);
+        if (end == std::string::npos) end = data.size();
+        const std::string line = vddTrim(data.substr(pos, end - pos));
+        pos = end + 1;
+        if (line.empty() || line[0] == '#') continue;
+        const std::vector<std::string> parts = vddSplitPipe(line);
+        if (parts.size() < 6) continue;
+        VddPeerPlacement row;
+        const std::string raw_id = vddTrim(parts[0]);
+        row.dev_id = vddNormDevId(raw_id);
+        if (!raw_id.empty() && row.dev_id.empty()) continue;
+        row.ip = vddTrim(parts[1]);
+        int port = 0, gap = 0, off = 0, side = VDD_SIDE_RIGHT,
+            anchor = VDD_ANCHOR_UNION;
+        if (row.ip.empty() ||
+            !vddParseInt(vddTrim(parts[2]), port) || port < 1 || port > 65535)
+            continue;
+        if (!vddSideFromName(vddLower(vddTrim(parts[3])), side)) continue;
+        if (!vddParseInt(vddTrim(parts[4]), gap) ||
+            gap < -100000 || gap > 100000)
+            continue;
+        if (!vddParseInt(vddTrim(parts[5]), off) || off < -100000 || off > 100000)
+            continue;
+        if (parts.size() >= 7 && !vddTrim(parts[6]).empty() &&
+            !vddAnchorFromName(parts[6], anchor))
+            continue;
+        row.port = port;
+        row.p.side = side;
+        row.p.gap = gap;
+        row.p.offset = off;
+        row.p.anchor = anchor;
+        out.push_back(row);
+    }
+    return out;
+}
+
+static bool vddWritePeerPlacements(const std::vector<VddPeerPlacement> &rows)
+{
+    const std::string path = vddPeerPlacementPath();
+    if (path.empty()) return false;
+    std::string data = "# dev_id|ip|port|side|gap|offset|anchor\n";
+    for (const auto &r : rows) {
+        char line[768] = {};
+        snprintf(line, sizeof(line), "%s|%s|%d|%s|%d|%d|%s\n",
+                 r.dev_id.c_str(), r.ip.c_str(), r.port,
+                 vddSideName(r.p.side), r.p.gap, r.p.offset,
+                 vddAnchorName(r.p.anchor));
+        data += line;
+    }
+    const std::string tmp = vddTempPath(path);
+    if (!vddWriteFile(tmp, data)) {
+        DeleteFileA(tmp.c_str());
+        return false;
+    }
+    if (!MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileA(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+static bool vddFindPeerPlacement(const std::string &dev_id,
+                                 const std::string &ip, int port,
+                                 VddPlacement &out)
+{
+    const std::string id = vddNormDevId(dev_id);
+    if (ip.empty() || port <= 0 || port > 65535) return false;
+    const std::vector<VddPeerPlacement> rows = vddLoadPeerPlacements();
+    if (!id.empty()) {
+        for (const auto &r : rows)
+            if (r.dev_id == id) {
+                out = r.p;
+                return true;
+            }
+        for (const auto &r : rows)
+            if (r.dev_id.empty() && r.ip == ip && r.port == port) {
+                out = r.p;
+                return true;
+            }
+        return false;
+    }
+    for (const auto &r : rows)
+        if (r.ip == ip && r.port == port) {
+            out = r.p;
+            return true;
+        }
+    return false;
+}
+
+/* overwrite_existing_placement is true only when this session actually moved
+ * the virtual display. Otherwise an existing row keeps its remembered spot
+ * and only its identity/address is refreshed (so the first connection from
+ * discovery after an IP change cannot clobber the saved spot with the
+ * fallback placement). A missing row is always created. */
+static bool vddSavePeerPlacement(const std::string &dev_id,
+                                 const std::string &ip, int port,
+                                 const VddPlacement &p,
+                                 bool overwrite_existing_placement)
+{
+    const std::string id = vddNormDevId(dev_id);
+    if (ip.empty() || port <= 0 || port > 65535) return true;
+    /* Hold the cross-process lock across load-modify-write so two instances
+     * finishing at once cannot drop each other's rows. */
+    VddSettingsLock lock;
+    if (!lock.held) return false;
+    const std::vector<VddPeerPlacement> rows = vddLoadPeerPlacements();
+    bool exact_id = false;
+    if (!id.empty()) {
+        for (const auto &r : rows)
+            if (r.dev_id == id) {
+                exact_id = true;
+                break;
+            }
+    }
+    std::vector<VddPeerPlacement> next;
+    next.reserve(rows.size() + 1);
+    VddPeerPlacement fresh;
+    bool matched = false;
+    for (const auto &r : rows) {
+        bool m = false;
+        if (id.empty())
+            m = r.dev_id.empty() && r.ip == ip && r.port == port;
+        else if (exact_id)
+            m = r.dev_id == id;
+        else
+            m = r.dev_id.empty() && r.ip == ip && r.port == port;
+        if (!m) {
+            next.push_back(r);
+            continue;
+        }
+        if (!matched) {
+            fresh = r;
+            matched = true;
+        }
+    }
+    if (!matched) {
+        fresh = VddPeerPlacement{};
+        fresh.p = p;
+    } else if (overwrite_existing_placement) {
+        fresh.p = p;
+    }
+    if (!id.empty()) fresh.dev_id = id;
+    fresh.ip = ip;
+    fresh.port = port;
+    next.insert(next.begin(), fresh);
+    if (next.size() > VDD_PEER_CAP) next.resize(VDD_PEER_CAP);
+    return vddWritePeerPlacements(next);
+}
+
+void vddSetPeer(const std::string &dev_id, const std::string &ip, int port)
+{
+    g_vdd_peer_dev_id = vddNormDevId(dev_id);
+    g_vdd_peer_ip = ip;
+    g_vdd_peer_port = (port > 0 && port <= 65535) ? port : 0;
+}
+
+void vddPeerResolved(const std::string &dev_id)
+{
+    const std::string id = vddNormDevId(dev_id);
+    if (!id.empty()) g_vdd_peer_dev_id = id;
 }
 
 static int vddClampInt(int v, int lo, int hi)
@@ -1120,79 +1432,147 @@ static int vddClampInt(int v, int lo, int hi)
     return v;
 }
 
-/* Describe where the VDD currently sits. Returns false for an overlapping or
- * otherwise ambiguous arrangement; the last saved placement then stands. */
+static bool vddRectsOverlap(const RECT &a, const RECT &b)
+{
+    return a.left < b.right && a.right > b.left &&
+           a.top < b.bottom && a.bottom > b.top;
+}
+
+static bool vddRectOverlapsAny(const std::vector<RECT> &rects,
+                               int x, int y, int w, int h)
+{
+    const RECT vr = { x, y, x + w, y + h };
+    for (const RECT &r : rects)
+        if (vddRectsOverlap(vr, r)) return true;
+    return false;
+}
+
+/* Describe where the VDD currently sits. Returns false for an overlapping
+ * arrangement; the last saved placement then stands. */
 static bool vddCapturePlacement(const std::string &dev, VddPlacement &out)
 {
     int vx = 0, vy = 0, vw = 0, vh = 0;
     if (!vddFindMonitorRect(dev, vx, vy, vw, vh)) return false;
     DeskBounds b;
     if (!realDeskBounds(b)) return false;
+    /* Only a real overlap with a monitor is invalid. A VDD in the empty area
+     * between differently sized monitors is legal even though it lies inside
+     * the union bounding box. */
+    if (vddRectOverlapsAny(b.rects, vx, vy, vw, vh)) return false;
     RECT pr = {};
     if (!primaryMonitorRect(pr)) {
-        pr.left = b.left;
-        pr.top  = b.top;
+        pr.left   = b.left;
+        pr.top    = b.top;
+        pr.right  = b.right;
+        pr.bottom = b.bottom;
     }
 
-    const double vcx = vx + vw / 2.0;
-    const double vcy = vy + vh / 2.0;
-    const double dcx = (b.left + b.right) / 2.0;
-    const double dcy = (b.top + b.bottom) / 2.0;
-    int gap = 0;
-    if (std::fabs(vcx - dcx) >= std::fabs(vcy - dcy)) {
-        if (vcx < dcx) {
+    /* Classify by the primary monitor edge the VDD clears rather than by the
+     * union bounding box: on differently sized multi-monitor layouts the
+     * centre axis / bbox edges can point along the wrong side when the VDD
+     * sits in a gap inside the union. */
+    const bool leftOk   = vx + vw <= pr.left;
+    const bool rightOk  = vx >= pr.right;
+    const bool topOk    = vy + vh <= pr.top;
+    const bool bottomOk = vy >= pr.bottom;
+    if (!leftOk && !rightOk && !topOk && !bottomOk)
+        return false;       /* inside the primary monitor's bounds */
+
+    const bool hCand = leftOk || rightOk;
+    const bool vCand = topOk || bottomOk;
+    bool useH = hCand;
+    if (hCand && vCand) {
+        /* Diagonal placement: both axes clear, pick the dominant one
+         * relative to the primary monitor. */
+        const double dx = (vx + vw / 2.0) - (pr.left + pr.right) / 2.0;
+        const double dy = (vy + vh / 2.0) - (pr.top + pr.bottom) / 2.0;
+        useH = std::fabs(dx) >= std::fabs(dy);
+    }
+
+    int unionGap = 0, primaryGap = 0;
+    if (useH) {
+        if (leftOk) {
             out.side = VDD_SIDE_LEFT;
-            gap = b.left - (vx + vw);
-            out.offset = vy - pr.top;
+            unionGap   = b.left  - (vx + vw);
+            primaryGap = pr.left - (vx + vw);
         } else {
             out.side = VDD_SIDE_RIGHT;
-            gap = vx - b.right;
-            out.offset = vy - pr.top;
+            unionGap   = vx - b.right;
+            primaryGap = vx - pr.right;
         }
-    } else if (vcy < dcy) {
-        out.side = VDD_SIDE_TOP;
-        gap = b.top - (vy + vh);
-        out.offset = vx - pr.left;
+        out.offset = vy - pr.top;
     } else {
-        out.side = VDD_SIDE_BOTTOM;
-        gap = vy - b.bottom;
+        if (topOk) {
+            out.side = VDD_SIDE_TOP;
+            unionGap   = b.top  - (vy + vh);
+            primaryGap = pr.top - (vy + vh);
+        } else {
+            out.side = VDD_SIDE_BOTTOM;
+            unionGap   = vy - b.bottom;
+            primaryGap = vy - pr.bottom;
+        }
         out.offset = vx - pr.left;
     }
-    if (gap < 0) return false;       /* overlapping / diagonal: keep the old one */
-    out.gap = vddClampInt(gap, 0, 100000);
+    /* Keep the legacy union edge whenever it already gives a non-negative
+     * gap. A spot inside the union bbox (negative union gap) is anchored to
+     * the primary monitor's own edge instead: that edge does not move when
+     * other monitors are unplugged or resized, so the spot cannot drift onto
+     * the primary monitor on restore. */
+    if (unionGap >= 0) {
+        out.anchor = VDD_ANCHOR_UNION;
+        out.gap = vddClampInt(unionGap, 0, 100000);
+    } else {
+        out.anchor = VDD_ANCHOR_PRIMARY;
+        out.gap = vddClampInt(primaryGap, 0, 100000);
+    }
     out.offset = vddClampInt(out.offset, -100000, 100000);
     return true;
 }
 
 /* Rebuild the top-left corner for a VDD of w x h from the current desktop. */
-static bool vddPlacementXY(const VddPlacement &p, int w, int h, int &x, int &y)
+static bool vddPlacementXY(const VddPlacement &p, int w, int h, int &x, int &y,
+                           bool *fellBack = nullptr)
 {
+    if (fellBack) *fellBack = false;
     DeskBounds b;
     if (!realDeskBounds(b)) return false;
     RECT pr = {};
     if (!primaryMonitorRect(pr)) {
-        pr.left = b.left;
-        pr.top  = b.top;
+        pr.left   = b.left;
+        pr.top    = b.top;
+        pr.right  = b.right;
+        pr.bottom = b.bottom;
     }
-    const int gap = vddClampInt(p.gap, 0, 100000);
+    const int gap = vddClampInt(p.gap, -100000, 100000);
     const int off = vddClampInt(p.offset, -100000, 100000);
+    const bool primary = p.anchor == VDD_ANCHOR_PRIMARY;
     switch (p.side) {
     case VDD_SIDE_LEFT:
-        x = b.left - gap - w;
+        x = (primary ? pr.left : b.left) - gap - w;
         y = pr.top + off;
         break;
     case VDD_SIDE_TOP:
         x = pr.left + off;
-        y = b.top - gap - h;
+        y = (primary ? pr.top : b.top) - gap - h;
         break;
     case VDD_SIDE_BOTTOM:
         x = pr.left + off;
-        y = b.bottom + gap;
+        y = (primary ? pr.bottom : b.bottom) + gap;
         break;
     default:
-        x = b.right + gap;
+        x = (primary ? pr.right : b.right) + gap;
         y = pr.top + off;
         break;
+    }
+    /* Validate against every real monitor before the caller applies it. An
+     * old negative-gap union record or a changed layout can otherwise place
+     * the VDD on top of a physical monitor. Fall back to the safe default
+     * (right of the union, gap 0, offset 0) so the session still starts and
+     * teardown can overwrite the stale record. */
+    if (vddRectOverlapsAny(b.rects, x, y, w, h)) {
+        x = b.right;
+        y = pr.top;
+        if (fellBack) *fellBack = true;
     }
     return true;
 }
@@ -1205,6 +1585,8 @@ bool vddStartup(int w, int h, VddInfo &out, bool reloadFirst)
     if (w < 1 || w > 7680) w = 1920;
     if (h < 1 || h > 4320) h = 1080;
     g_vdd_configured = false;
+    g_vdd_have_start_placement = false;
+    g_vdd_start_peer_stale = false;
     g_vdd_base = VddDisplayState{};
     g_vdd_restore_base = false;
     if (!vddCaptureNonMtt(g_vdd_base)) {
@@ -1213,8 +1595,14 @@ bool vddStartup(int w, int h, VddInfo &out, bool reloadFirst)
     }
     g_vdd_restore_base = true;
 
-    /* The user's last placement (or right of the desktop on first use). */
-    const VddPlacement placement = vddLoadPlacement();
+    /* This receiver's remembered placement, else the legacy/default
+     * extend.pos (right of the desktop on first use). */
+    VddPlacement placement = vddLoadPlacement();
+    const bool havePeer = vddFindPeerPlacement(g_vdd_peer_dev_id,
+                                               g_vdd_peer_ip,
+                                               g_vdd_peer_port, placement);
+    g_vdd_start_placement = placement;
+    g_vdd_have_start_placement = true;
 
     /* The driver reads its mode list once at start-up. Never restart it while
      * a VDD path is active. */
@@ -1297,10 +1685,18 @@ bool vddStartup(int w, int h, VddInfo &out, bool reloadFirst)
     }
 
     int x = 0, y = 0;
-    if (!vddPlacementXY(placement, w, h, x, y)) {
+    bool fellBack = false;
+    if (!vddPlacementXY(placement, w, h, x, y, &fellBack)) {
         /* No non-VDD monitor to anchor to (unlikely); keep the old origin. */
         x = 0;
         y = 0;
+    } else if (fellBack) {
+        /* The remembered spot now overlaps a real monitor. Use the safe
+         * default for the rest of this session and as the movement baseline;
+         * a stale peer row is forced to be rewritten at teardown. */
+        placement = VddPlacement{};
+        g_vdd_start_placement = placement;
+        if (havePeer) g_vdd_start_peer_stale = true;
     }
 
     bool ok = false;
@@ -1317,9 +1713,14 @@ bool vddStartup(int w, int h, VddInfo &out, bool reloadFirst)
     if (!ok && (w != 1920 || h != 1080)) {
         std::cerr << "Requested mode " << w << "x" << h
                   << " rejected – falling back to 1920x1080\n";
-        if (!vddPlacementXY(placement, 1920, 1080, x, y)) {
+        bool rejected = false;
+        if (!vddPlacementXY(placement, 1920, 1080, x, y, &rejected)) {
             x = 0;
             y = 0;
+        } else if (rejected) {
+            placement = VddPlacement{};
+            g_vdd_start_placement = placement;
+            if (havePeer) g_vdd_start_peer_stale = true;
         }
         for (int attempt = 0; attempt < 4 && !ok; attempt++) {
             ok = vddConfigure(dev, x, y, 1920, 1080, 60);
@@ -1340,7 +1741,13 @@ bool vddStartup(int w, int h, VddInfo &out, bool reloadFirst)
     /* The actual mode may differ from the request; rebuild the expected
      * corner from it so a left/top placement uses the right width/height. */
     int ex = x, ey = y;
-    vddPlacementXY(placement, info.w, info.h, ex, ey);
+    bool actualFallback = false;
+    if (vddPlacementXY(placement, info.w, info.h, ex, ey, &actualFallback) &&
+        actualFallback) {
+        placement = VddPlacement{};
+        g_vdd_start_placement = placement;
+        if (havePeer) g_vdd_start_peer_stale = true;
+    }
     bool positioned = info.x == ex && info.y == ey;
     for (int attempt = 0; attempt < 4 && !positioned; ++attempt) {
         vddConfigure(dev, ex, ey, info.w, info.h, attempt == 3 ? 30 : 60);
@@ -1390,15 +1797,31 @@ bool vddStartup(int w, int h, VddInfo &out, bool reloadFirst)
 }
 
 /* Persist where the user left the virtual display, so the next extend
- * session can put it back there. Failure is not fatal: the old placement
- * (or the right-of-desktop default) simply stays in effect. */
-static void vddRememberCurrentPlacement()
+ * session with this receiver can put it back there. Failure is not fatal:
+ * the old placement (or the right-of-desktop default) simply stays in
+ * effect. `graceful` is false for the GUI's force-detach safety net, which
+ * has no startup baseline and must not overwrite an existing record. */
+static void vddRememberCurrentPlacement(bool graceful)
 {
     std::string dev;
     VddPlacement p;
     if (!vddFindActiveDevice(dev) || !vddCapturePlacement(dev, p)) return;
+
+    bool moved = false;
+    if (graceful && g_vdd_have_start_placement) {
+        moved = g_vdd_start_peer_stale ||
+                p.side != g_vdd_start_placement.side ||
+                p.gap != g_vdd_start_placement.gap ||
+                p.offset != g_vdd_start_placement.offset ||
+                p.anchor != g_vdd_start_placement.anchor;
+    }
+    /* extend.pos stays the default for a receiver with no record yet (and
+     * keeps older builds able to read the latest spot). */
     if (!vddSavePlacement(p))
         std::cerr << "Warning: failed to save the virtual display position\n";
+    if (!vddSavePeerPlacement(g_vdd_peer_dev_id, g_vdd_peer_ip,
+                              g_vdd_peer_port, p, moved))
+        std::cerr << "Warning: failed to save the receiver's virtual display position\n";
 }
 
 /* Tear down: detach the virtual display AND disable the Root\MttVDD device
@@ -1409,7 +1832,7 @@ void vddShutdown()
     if (!g_vdd_own.exchange(false)) return;
     /* Only a fully configured display can teach us a meaningful position. */
     if (g_vdd_configured.exchange(false))
-        vddRememberCurrentPlacement();
+        vddRememberCurrentPlacement(true);
     VddDisplayState restore;
     bool haveRestore = false;
     if (g_vdd_restore_base) {
@@ -1440,7 +1863,7 @@ bool vddForceDetach()
 {
     /* The GUI cannot see the sender's g_vdd_configured flag, so try the
      * capture here too; it is refused for overlapping/ambiguous layouts. */
-    vddRememberCurrentPlacement();
+    vddRememberCurrentPlacement(false);
     g_vdd_own = false;
     g_vdd_configured = false;
     g_vdd_base = VddDisplayState{};

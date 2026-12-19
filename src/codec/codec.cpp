@@ -14,6 +14,7 @@
 #include "codec.h"
 
 #include <algorithm>
+#include <climits>
 #include <cstring>
 #include <cstdio>
 
@@ -67,6 +68,9 @@ static int defaultQuality(CodecId c)
 {
     return c == CODEC_AV1 ? 35 : 23;
 }
+
+/* Same 0..100000 kbps bound as the sender --bitrate CLI / SETP validation. */
+static const int MAX_BITRATE_KBPS = 100000;
 
 static enum AVCodecID codecToAv(CodecId c)
 {
@@ -195,11 +199,21 @@ static void applyEncoderOptions(const AVCodec *codec, AVCodecContext *ctx,
     const int quality = (cfg.quality < 0 || cfg.quality > 51)
                             ? defaultQuality(cfg.codec) : cfg.quality;
 
-    /* Rate control */
-    if (cfg.bitrate_kbps > 0) {
-        ctx->bit_rate   = (int64_t)cfg.bitrate_kbps * 1000;
-        ctx->rc_max_rate  = ctx->bit_rate;
-        ctx->rc_buffer_size = (int)(ctx->bit_rate / 2); /* small VBV */
+    /* Rate control: clamp the configured bitrate to the sender/SETP range and
+     * compute in int64, then verify both bit_rate and the half-bitrate VBV
+     * buffer fit their destination types before assigning (rc_buffer_size is
+     * an int, so an unchecked cast could truncate or overflow). */
+    int bitrate_kbps = cfg.bitrate_kbps;
+    if (bitrate_kbps < 0) bitrate_kbps = 0;
+    if (bitrate_kbps > MAX_BITRATE_KBPS) bitrate_kbps = MAX_BITRATE_KBPS;
+    if (bitrate_kbps > 0) {
+        const int64_t bit_rate = (int64_t)bitrate_kbps * 1000;
+        const int64_t buffer_size = bit_rate / 2; /* small VBV */
+        if (bit_rate <= INT64_MAX && buffer_size <= INT_MAX) {
+            ctx->bit_rate = bit_rate;
+            ctx->rc_max_rate = bit_rate;
+            ctx->rc_buffer_size = (int)buffer_size;
+        }
     }
 
     const char *n = codec->name;
@@ -215,7 +229,7 @@ static void applyEncoderOptions(const AVCodec *codec, AVCodecContext *ctx,
         av_opt_set(priv, "preset", "veryfast", 0);
         av_opt_set(priv, "tune", "zerolatency", 0);
         if (cfg.chroma_444) av_opt_set(priv, "profile", "high444", 0);
-        if (cfg.bitrate_kbps <= 0) {
+        if (bitrate_kbps <= 0) {
             std::snprintf(num, sizeof(num), "%d", quality);
             av_opt_set(priv, "crf", num, 0);
         }
@@ -223,7 +237,7 @@ static void applyEncoderOptions(const AVCodec *codec, AVCodecContext *ctx,
         av_opt_set(priv, "preset", "veryfast", 0);
         av_opt_set(priv, "tune", "zerolatency", 0);
         if (cfg.chroma_444) av_opt_set(priv, "x265-params", "profile=main444", 0);
-        if (cfg.bitrate_kbps <= 0) {
+        if (bitrate_kbps <= 0) {
             std::snprintf(num, sizeof(num), "%d", quality);
             av_opt_set(priv, "crf", num, 0);
         }
@@ -235,7 +249,7 @@ static void applyEncoderOptions(const AVCodec *codec, AVCodecContext *ctx,
          * lookahead=0 (not "lag-in-frames"). Values are strings. */
         av_opt_set(priv, "svtav1-params",
                    "pred-struct=low-delay:lookahead=0", 0);
-        if (cfg.bitrate_kbps <= 0) {
+        if (bitrate_kbps <= 0) {
             std::snprintf(num, sizeof(num), "%d", quality);
             av_opt_set(priv, "crf", num, 0);
         }
@@ -243,7 +257,7 @@ static void applyEncoderOptions(const AVCodec *codec, AVCodecContext *ctx,
         av_opt_set(priv, "usage", "realtime", 0);
         av_opt_set(priv, "cpu-used", "8", 0);
         av_opt_set(priv, "lag-in-frames", "0", 0);
-        if (cfg.bitrate_kbps <= 0) {
+        if (bitrate_kbps <= 0) {
             std::snprintf(num, sizeof(num), "%d", quality);
             av_opt_set(priv, "crf", num, 0);
         }
@@ -251,7 +265,7 @@ static void applyEncoderOptions(const AVCodec *codec, AVCodecContext *ctx,
         av_opt_set(priv, "tune", "ull", 0);
         av_opt_set(priv, "delay", "0", 0);
         av_opt_set(priv, "zerolatency", "1", 0);   /* legacy option name */
-        if (cfg.bitrate_kbps <= 0) {
+        if (bitrate_kbps <= 0) {
             av_opt_set(priv, "rc", "vbr", 0);
             std::snprintf(num, sizeof(num), "%d", quality);
             av_opt_set(priv, "cq", num, 0);
@@ -260,7 +274,7 @@ static void applyEncoderOptions(const AVCodec *codec, AVCodecContext *ctx,
         }
     } else if (is_qsv) {
         av_opt_set(priv, "async_depth", "1", 0);
-        if (cfg.bitrate_kbps <= 0) {
+        if (bitrate_kbps <= 0) {
             /* ICQ-ish quality mode */
             ctx->global_quality = quality;
             std::snprintf(num, sizeof(num), "%d", quality);
@@ -268,7 +282,7 @@ static void applyEncoderOptions(const AVCodec *codec, AVCodecContext *ctx,
         }
     } else if (is_amf) {
         av_opt_set(priv, "usage", "ultralowlatency", 0);
-        if (cfg.bitrate_kbps <= 0) {
+        if (bitrate_kbps <= 0) {
             std::snprintf(num, sizeof(num), "%d", quality);
             av_opt_set(priv, "rc", "cqp", 0);
             av_opt_set(priv, "qp_i", num, 0);

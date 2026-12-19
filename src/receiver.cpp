@@ -51,6 +51,7 @@
 #include <condition_variable>
 #include <deque>
 #include <memory>
+#include <sstream>
 
 #include <SDL2/SDL.h>
 #ifdef _WIN32
@@ -66,6 +67,7 @@
 #include "ports.h"
 #include "proto.h"
 #include "codec.h"
+#include "statout.h"
 #include "version.h"
 
 /* ── Platform headers ───────────────────────────────────────────────────── */
@@ -216,17 +218,23 @@ static FtTargetAuth g_ft_auth = {kvmPolicyHook, ftApproveHook, 0, nullptr};
 static ClipTargetAuth g_clip_auth;
 static std::mutex g_clip_peer_mtx;
 static std::string g_clip_peer_ip;
+static uint64_t g_clip_peer_gen = 0;
 
-static void clipSetPeer(const std::string &ip)
+/* Each authorization carries a generation. An ending session may only clear
+ * the authorization it installed: a delayed cleanup from an old stitch
+ * session must not wipe a new video session from the same address. */
+static uint64_t clipSetPeer(const std::string &ip)
 {
     std::lock_guard<std::mutex> lk(g_clip_peer_mtx);
     g_clip_peer_ip = ip;
+    return ++g_clip_peer_gen;
 }
 
-static void clipClearPeer(const std::string &ip)
+static void clipClearPeer(const std::string &ip, uint64_t gen)
 {
     std::lock_guard<std::mutex> lk(g_clip_peer_mtx);
-    if (g_clip_peer_ip == ip) g_clip_peer_ip.clear();
+    if (gen && g_clip_peer_gen == gen && g_clip_peer_ip == ip)
+        g_clip_peer_ip.clear();
 }
 
 static bool clipPeerAllowedHook(const char *ip, void *ctx)
@@ -241,16 +249,30 @@ static void clipSessionNotifyHook(const char *ip, int active, void *ctx)
 {
     (void)ctx;
     if (!ip || !*ip) return;
-    if (active) clipSetPeer(ip);
-    else        clipClearPeer(ip);
+    /* serveClient() calls active=1 and active=0 on its own session thread, so
+     * the generation of this stitch session stays scoped to it. */
+    static thread_local uint64_t session_gen = 0;
+    if (active) {
+        session_gen = clipSetPeer(ip);
+    } else if (session_gen) {
+        clipClearPeer(ip, session_gen);
+        session_gen = 0;
+    }
 }
 
 static std::mutex g_policy_mtx;
 static RxPolicy g_policy;
 
 /* Serializes STAT writes: handshake workers, the session thread and the
- * service threads all print. */
-static std::mutex g_stat_mtx;
+ * service threads all print. It is the process-wide mutex shared with
+ * kvm.cpp, drop.cpp and clipboard.cpp, so never call mivaraStatWrite() (or
+ * mivaraStatErrWrite()) while holding it. */
+static std::mutex &g_stat_mtx = mivaraStatMutex();
+
+/* Persistent random per-install device id (device.id next to config.ini).
+ * Sent in the 8081 grant and the 8084 KvmReply so senders can group connection
+ * history across IP changes; all-zero means unavailable. */
+static uint8_t g_device_id[16] = {};
 
 /* Rejects handshakes beyond this many concurrent workers (fixed pool). */
 #define RX_WORKERS 4
@@ -297,7 +319,19 @@ struct SessionLeaseGuard
 static std::mutex g_sess_mtx;
 static std::condition_variable g_sess_cv;
 static std::deque<GrantedSession> g_sess_q;
-static std::deque<plat_sock_t> g_handshake_q;
+
+/* Admitted 8081 connections waiting for a handshake worker. The per-source
+ * admission is taken in the accept loop and released when handshakeOne()
+ * returns, so a stalled source cannot park several workers or queue slots.
+ * A same-source newcomer may replace a stale pre-approval admission; the
+ * admission id lets the replaced worker release only its own generation. */
+struct PendingHandshake
+{
+    plat_sock_t sock = PLAT_INVALID;
+    std::string ip;
+    uint64_t id = 0;
+};
+static std::deque<PendingHandshake> g_handshake_q;
 
 /* Disconnect request from the GUI (RX|disconnect). */
 static std::mutex g_active_mtx;
@@ -320,7 +354,6 @@ struct Approval
     bool granted = false;      /* allow consumed by one waiter */
     int64_t deadline_ms = 0;
     bool announced = false;    /* STAT pending emitted */
-    bool done_emitted = false; /* exactly one terminal STAT done per id */
 };
 
 static std::mutex g_appr_mtx;
@@ -351,6 +384,8 @@ extern "C" int mivara_service_should_stop(void)
 }
 
 /* ── Platform signal handler ─────────────────────────────────────────────── */
+static void requestSessionDisconnect();
+
 #ifdef _WIN32
 static BOOL WINAPI consoleHandler(DWORD sig)
 {
@@ -358,12 +393,19 @@ static BOOL WINAPI consoleHandler(DWORD sig)
         sig == CTRL_CLOSE_EVENT)
     {
         g_running = false;
+        /* Wake a session blocked in recv() so the main thread can clean up. */
+        requestSessionDisconnect();
         return TRUE;
     }
     return FALSE;
 }
 #else
-static void sigHandler(int) { g_running = false; }
+static void sigHandler(int)
+{
+    g_running = false;
+    /* Keep the handler async-signal-safe; dispatcherLoop() notices the stop
+     * flag and shuts down the active session socket from its own thread. */
+}
 #endif
 
 /* ── I/O helpers ─────────────────────────────────────────────────────────── */
@@ -414,18 +456,18 @@ static int send_all_p(plat_sock_t s, const void *buf, size_t len)
 /* ── Machine-readable status lines (same contract as the sender) ─────────── */
 static void emitRxStat(const char *event, const std::string &extra)
 {
-    std::lock_guard<std::mutex> lk(g_stat_mtx);
-    std::cout << "STAT|event=" << event;
-    if (!extra.empty())
-        std::cout << "|" << extra;
-    std::cout << "\n" << std::flush;
+    std::string line = std::string("STAT|event=") + event;
+    if (!extra.empty()) {
+        line += '|';
+        line += extra;
+    }
+    mivaraStatWrite(line);
 }
 
 /* The 8085 worker writes its own machine-readable lines. */
 static void dropStatSink(const char *line)
 {
-    std::lock_guard<std::mutex> lk(g_stat_mtx);
-    std::cout << "STAT|" << line << "\n" << std::flush;
+    mivaraStatWrite(std::string("STAT|") + line);
 }
 
 /* ── authorization policy ────────────────────────────────────────────────── */
@@ -782,7 +824,6 @@ static ApprovalResult waitManualApproval(const std::string &ip,
             const int64_t left = a->deadline_ms - steadyMs();
             if (left <= 0) {
                 a->decision = -2;
-                a->done_emitted = true;
                 emitTimeout = true;
                 doneId = a->id;
                 break;
@@ -792,7 +833,6 @@ static ApprovalResult waitManualApproval(const std::string &ip,
              * runs first, so "closed exactly at 30 s" is a timeout. */
             if (peerGone(client)) {
                 a->decision = -4;
-                a->done_emitted = true;
                 emitCancelled = true;
                 doneId = a->id;
                 break;
@@ -801,18 +841,12 @@ static ApprovalResult waitManualApproval(const std::string &ip,
                                        std::min<int64_t>(left, 250)));
         }
         decision = a->decision;
-        /* A late allow is a timeout, never a grant. resolveApproval may
-         * already have reported result=allow for a click that was in time;
-         * then only the local verdict changes (one done line per id). */
-        if (decision == 1 && steadyMs() >= a->deadline_ms) {
-            a->decision = -2;
-            decision = -2;
-            if (!a->done_emitted) {
-                a->done_emitted = true;
-                emitTimeout = true;
-            }
-            doneId = a->id;
-        }
+        /* resolveApproval() checks the same deadline under this lock before
+         * recording a decision, so a decision of 1 was accepted in time even
+         * if this waiter is scheduled after the deadline. Re-checking here
+         * would turn an accepted allow into a timeout after its done line
+         * was already emitted; timeouts are decided either above or by
+         * resolveApproval(), never both. */
         if (decision == 1 && !a->granted) {
             a->granted = true;
             take = true;
@@ -862,7 +896,6 @@ static void resolveApproval(uint32_t id, bool allow)
                 } else {
                     e->decision = allow ? 1 : -1;
                 }
-                e->done_emitted = true;
                 found = true;
                 break;
             }
@@ -1241,12 +1274,12 @@ static std::string ipv4Text(const struct in_addr &a)
  * ══════════════════════════════════════════════════════════════════════════ */
 static void ssdpAdvertisementThread()
 {
-    std::cout << "SSDP: starting on port " << SSDP_PORT << "\n";
+    mivaraStatWrite("SSDP: starting on port " + std::to_string(SSDP_PORT));
 
     plat_sock_t rsock = socket(AF_INET, SOCK_DGRAM, 0);
     if (!PLAT_VALID(rsock))
     {
-        std::cerr << "SSDP: socket() failed\n";
+        mivaraStatErrWrite("SSDP: socket() failed");
         return;
     }
 
@@ -1260,7 +1293,8 @@ static void ssdpAdvertisementThread()
     baddr.sin_port = htons(SSDP_PORT);
     if (bind(rsock, (struct sockaddr *)&baddr, sizeof(baddr)) < 0)
     {
-        std::cerr << "SSDP: bind failed on port " << SSDP_PORT << "\n";
+        mivaraStatErrWrite("SSDP: bind failed on port " +
+                           std::to_string(SSDP_PORT));
         PLAT_CLOSE(rsock);
         return;
     }
@@ -1273,8 +1307,9 @@ static void ssdpAdvertisementThread()
     mreq.imr_interface.s_addr = INADDR_ANY;
     if (setsockopt(rsock, IPPROTO_IP, IP_ADD_MEMBERSHIP,
                    (char *)&mreq, sizeof(mreq)) < 0)
-        std::cerr << "SSDP: multicast join failed; broadcast discovery remains available\n";
-    std::cout << "SSDP: listening\n";
+        mivaraStatErrWrite("SSDP: multicast join failed; broadcast discovery "
+                           "remains available");
+    mivaraStatWrite("SSDP: listening");
 
     /* M-SEARCH response thread */
     std::thread resp([rsock]()
@@ -1313,8 +1348,8 @@ static void ssdpAdvertisementThread()
                 "USN: uuid:screen-share-" + lip + "\r\n\r\n";
             sendto(rsock, resp_str.c_str(), (int)resp_str.size(), 0,
                    (struct sockaddr *)&from, (ACCEPT_LEN_T)flen);
-            std::cout << "SSDP: replied to " << ipv4Text(from.sin_addr)
-                      << " (as " << lip << ")\n";
+            mivaraStatWrite("SSDP: replied to " + ipv4Text(from.sin_addr) +
+                            " (as " + lip + ")");
         } });
 
     /* NOTIFY thread */
@@ -1356,7 +1391,7 @@ static void ssdpAdvertisementThread()
                    (struct sockaddr *)&dest, sizeof(dest));
             sendto(nsock, notify.c_str(), (int)notify.size(), 0,
                    (struct sockaddr *)&bdest, sizeof(bdest));
-            std::cout << "SSDP: NOTIFY #" << ++nc << "\n";
+            mivaraStatWrite("SSDP: NOTIFY #" + std::to_string(++nc));
             for (int i = 0; i < 30 && g_running; i++)
                 std::this_thread::sleep_for(std::chrono::seconds(1));
         }
@@ -1365,7 +1400,7 @@ static void ssdpAdvertisementThread()
 
     resp.join();
     PLAT_CLOSE(rsock);
-    std::cout << "SSDP: stopped\n";
+    mivaraStatWrite("SSDP: stopped");
 }
 
 /* ══════════════════════════════════════════════════════════════════════════
@@ -1380,9 +1415,15 @@ static void portServiceThread()
  * CLIENT CONNECTION HANDLER  –  screen extender + mirror
  * ══════════════════════════════════════════════════════════════════════════ */
 /* Read exactly len bytes, polling so shutdown and the handshake deadline are
- * honoured even while a peer is silent (e.g. its user is typing a password). */
-static int recvAllTimed(plat_sock_t s, void *buf, size_t len, int64_t deadline_ms)
+ * honoured even while a peer is silent (e.g. its user is typing a password).
+ * `got_out` reports partial progress and `timed_out` distinguishes a silent
+ * source that hit the deadline from a bare connect/close probe. */
+static int recvAllTimed(plat_sock_t s, void *buf, size_t len,
+                        int64_t deadline_ms, size_t *got_out = nullptr,
+                        bool *timed_out = nullptr)
 {
+    if (got_out) *got_out = 0;
+    if (timed_out) *timed_out = false;
     char *p = (char *)buf;
     size_t got = 0;
 #ifdef _WIN32
@@ -1393,10 +1434,17 @@ static int recvAllTimed(plat_sock_t s, void *buf, size_t len, int64_t deadline_m
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 #endif
     while (got < len) {
-        if (!g_running || steadyMs() > deadline_ms)
+        if (!g_running) return -1;
+        if (steadyMs() > deadline_ms) {
+            if (timed_out) *timed_out = true;
             return -1;
+        }
         const int n = (int)recv(s, p + got, (int)(len - got), 0);
-        if (n > 0) { got += (size_t)n; continue; }
+        if (n > 0) {
+            got += (size_t)n;
+            if (got_out) *got_out = got;
+            continue;
+        }
         if (n == 0) return -1;                    /* peer closed */
 #ifdef _WIN32
         const int err = WSAGetLastError();
@@ -1458,23 +1506,292 @@ static bool decodeWantHw()
     return env && std::strcmp(env, "hw") == 0;
 }
 
+/* ── 8081 handshake admission, total budget and abandon cooldown ───────────
+ * Four fixed workers serve every 8081 handshake, and a password handshake may
+ * legitimately wait for a typed password. Without admission, a single
+ * unauthenticated source can hold all workers and queue slots with silent
+ * connections. Each source has at most one active unfinished handshake and a
+ * local cooldown after repeated protocol-stage abandons; every stage is also
+ * capped by one whole-handshake budget (10 s request + 15 s identity +
+ * 150 s proof, plus margin). A same-source connection arriving while an old
+ * pre-approval handshake is still pending replaces that stale handshake:
+ * queued probes and half-open proof waits must not block a normal retry. A
+ * handshake waiting on a visible manual prompt or already authorized is
+ * protected and the newcomer is answered HS_ERR_BUSY. The shared
+ * password-failure throttle remains in auth.cpp so alternating
+ * 8081/8084/8086 does not grant extra budgets. */
+static const int RX_HS_SLOTS = 32;
+static const int RX_HS_MAX_PENDING_PER_IP = 1;
+static const size_t RX_HS_MAX_QUEUE = 16;
+static const int RX_HS_FREE_ABANDONS = 2;
+static const int64_t RX_HS_COOLDOWN_BASE_MS = 2000;
+static const int64_t RX_HS_COOLDOWN_MAX_MS = 60000;
+static const int64_t RX_HS_BUDGET_MS = 180000;
+
+enum RxHsStage
+{
+    RX_HS_STAGE_QUEUED = 0,
+    RX_HS_STAGE_RUNNING,
+    RX_HS_STAGE_APPROVAL,
+    RX_HS_STAGE_GRANTING
+};
+
+struct RxHsEntry
+{
+    std::string ip;
+    int      pending = 0;
+    uint64_t active_id = 0;       /* admission currently holding pending */
+    plat_sock_t active_sock = PLAT_INVALID;
+    RxHsStage stage = RX_HS_STAGE_QUEUED;
+    int      strikes = 0;
+    int64_t  until_ms = 0;        /* abuse-cooldown end (0 = none) */
+    int64_t  last_ms = 0;         /* last admission, for eviction */
+    int64_t  last_success_ms = 0; /* completed session; see rxHsRelease */
+};
+
+static std::mutex g_hs_mtx;
+static RxHsEntry g_hs[RX_HS_SLOTS];
+static unsigned g_hs_next = 0;
+static uint64_t g_hs_active_seq = 0;
+
+/* Caller holds g_hs_mtx. */
+static RxHsEntry *rxHsFind(const std::string &ip)
+{
+    for (auto &e : g_hs)
+        if (!e.ip.empty() && e.ip == ip) return &e;
+    return nullptr;
+}
+
+/* Caller holds g_hs_mtx. Evicts the least recently used idle entry; an entry
+ * with an unfinished handshake is never evicted. */
+static RxHsEntry *rxHsSlot(const std::string &ip)
+{
+    for (auto &e : g_hs)
+        if (!e.ip.empty() && e.ip == ip) return &e;
+    for (auto &e : g_hs)
+        if (e.ip.empty()) { e.ip = ip; return &e; }
+    RxHsEntry *victim = nullptr;
+    for (auto &e : g_hs) {
+        if (e.pending > 0) continue;
+        if (!victim || e.last_ms < victim->last_ms) victim = &e;
+    }
+    if (!victim) victim = &g_hs[g_hs_next++ % RX_HS_SLOTS];
+    *victim = RxHsEntry{};
+    victim->ip = ip;
+    return victim;
+}
+
+/* Refuse a connection from the accept loop with an explicit HS_ERR_BUSY.
+ * Drain what the peer already sent so a Windows close() does not become an RST
+ * that discards the reply, and bound the write so a zero-window peer cannot
+ * stall the dispatcher. */
+static void rejectWithBusy(plat_sock_t s)
+{
+    char buf[512];
+    for (int i = 0; i < 8; i++) {
+        fd_set rd;
+        FD_ZERO(&rd);
+        FD_SET(s, &rd);
+        struct timeval zero = {0, 0};
+#ifdef _WIN32
+        const int sel = select(0, &rd, nullptr, nullptr, &zero);
+#else
+        const int sel = select((int)s + 1, &rd, nullptr, nullptr, &zero);
+#endif
+        if (sel <= 0 || !FD_ISSET(s, &rd)) break;
+        if (recv(s, buf, (int)sizeof(buf), 0) <= 0) break;
+    }
+#ifdef _WIN32
+    DWORD to = 200;
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&to, sizeof(to));
+#else
+    struct timeval tv = {0, 200000};
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+    sendHsStatus(s, HS_ERR_BUSY, CODEC_RAW);
+#ifdef _WIN32
+    shutdown(s, SD_SEND);
+#else
+    shutdown(s, SHUT_WR);
+#endif
+}
+
+/* Admit one handshake from `ip` on `sock`. Caller holds g_sess_mtx (needed to
+ * inspect/remove queued connections). A stale pre-approval admission from the
+ * same source is replaced: a queued old socket is returned in `*close_old` for
+ * the caller to close after unlocking, while a worker-owned socket is shut
+ * down here. Its worker then sees the active id changed, skips release/abuse
+ * accounting, and closes the fd itself after this lock is dropped. Returns
+ * false on cooldown, a protected approval/grant, or a full queue. */
+static bool rxHsAdmit(const std::string &ip, plat_sock_t sock,
+                      uint64_t *id_out, plat_sock_t *close_old)
+{
+    *id_out = 0;
+    *close_old = PLAT_INVALID;
+    std::lock_guard<std::mutex> lk(g_hs_mtx);
+    RxHsEntry *e = rxHsSlot(ip);
+    const int64_t now = steadyMs();
+    if (e->until_ms) {
+        if (now < e->until_ms) return false;
+        e->until_ms = 0;
+        e->strikes = 0;
+    }
+
+    const bool replacing = (e->pending >= RX_HS_MAX_PENDING_PER_IP);
+    bool queued_old = false;
+    if (replacing) {
+        /* Never steal a request the user is deciding on or a grant in flight. */
+        if (e->stage == RX_HS_STAGE_APPROVAL ||
+            e->stage == RX_HS_STAGE_GRANTING)
+            return false;
+        if (e->active_id) {
+            for (const auto &p : g_handshake_q)
+                if (p.id == e->active_id) { queued_old = true; break; }
+        }
+    }
+    const size_t qsize = g_handshake_q.size() - (queued_old ? 1 : 0);
+    if (qsize >= RX_HS_MAX_QUEUE) return false;
+
+    if (replacing) {
+        if (queued_old) {
+            for (size_t i = 0; i < g_handshake_q.size(); i++) {
+                if (g_handshake_q[i].id == e->active_id) {
+                    *close_old = g_handshake_q[i].sock;
+                    g_handshake_q.erase(g_handshake_q.begin() + (long)i);
+                    break;
+                }
+            }
+        } else if (PLAT_VALID(e->active_sock)) {
+            /* The owning worker closes this socket only after rxHsRelease()
+             * takes g_hs_mtx, so shutting it down while holding the lock cannot
+             * hit a closed or reused descriptor. */
+#ifdef _WIN32
+            shutdown(e->active_sock, SD_BOTH);
+#else
+            shutdown(e->active_sock, SHUT_RDWR);
+#endif
+        }
+    }
+
+    uint64_t id = ++g_hs_active_seq;
+    if (!id) id = ++g_hs_active_seq;      /* never hand out id 0 */
+    e->pending = 1;
+    e->active_id = id;
+    e->active_sock = sock;
+    e->stage = RX_HS_STAGE_QUEUED;
+    e->last_ms = now;
+    *id_out = id;
+    return true;
+}
+
+/* Release an admission. `abandoned` is only for a protocol-stage timeout,
+ * partial frame or early hang-up before authorization; a refusal, a completed
+ * proof or a local shutdown must not punish the source. A release whose id is
+ * no longer active was superseded by a newer same-source admission and must
+ * not touch that newer handshake or its cooldown. */
+static void rxHsRelease(const std::string &ip, uint64_t id,
+                        bool abandoned, bool success)
+{
+    std::lock_guard<std::mutex> lk(g_hs_mtx);
+    RxHsEntry *e = rxHsFind(ip);
+    if (!e || e->pending <= 0 || e->active_id != id) return;
+    e->pending--;
+    e->active_id = 0;
+    e->active_sock = PLAT_INVALID;
+    e->stage = RX_HS_STAGE_QUEUED;
+    const int64_t now = steadyMs();
+    if (success) {
+        e->strikes = 0;
+        e->until_ms = 0;
+        e->last_success_ms = now;
+        return;
+    }
+    if (!abandoned) return;
+    /* A reconnect immediately after a completed session is more likely a
+     * flaky link than handshake abuse. */
+    if (e->last_success_ms && now - e->last_success_ms < 60000) return;
+    e->strikes++;
+    if (e->strikes > RX_HS_FREE_ABANDONS) {
+        const int step = e->strikes - RX_HS_FREE_ABANDONS - 1;
+        const int shift = step < 5 ? step : 5;
+        int64_t cd = RX_HS_COOLDOWN_BASE_MS << shift;
+        if (cd > RX_HS_COOLDOWN_MAX_MS) cd = RX_HS_COOLDOWN_MAX_MS;
+        e->until_ms = now + cd;
+    }
+}
+
+/* Caller must not hold g_hs_mtx. */
+static bool rxHsSetStage(const std::string &ip, uint64_t id, RxHsStage stage)
+{
+    std::lock_guard<std::mutex> lk(g_hs_mtx);
+    RxHsEntry *e = rxHsFind(ip);
+    if (!e || e->pending <= 0 || e->active_id != id) return false;
+    e->stage = stage;
+    return true;
+}
+
+static bool rxHsIsActive(const std::string &ip, uint64_t id)
+{
+    std::lock_guard<std::mutex> lk(g_hs_mtx);
+    RxHsEntry *e = rxHsFind(ip);
+    return e && e->pending > 0 && e->active_id == id;
+}
+
+/* Releases the source's pending slot on every handshakeOne() exit path. The
+ * admission id prevents a superseded worker from releasing a newer one. */
+struct RxHsGuard
+{
+    RxHsGuard(const std::string &ip, uint64_t id) : ip(ip), id(id) {}
+    RxHsGuard(const RxHsGuard &) = delete;
+    RxHsGuard &operator=(const RxHsGuard &) = delete;
+    ~RxHsGuard() { rxHsRelease(ip, id, abandoned, success); }
+
+    bool activate() { return rxHsSetStage(ip, id, RX_HS_STAGE_RUNNING); }
+    bool setStage(RxHsStage stage) { return rxHsSetStage(ip, id, stage); }
+    bool superseded() const { return !rxHsIsActive(ip, id); }
+    void markAbandoned() { abandoned = true; }
+    void markSuccess() { success = true; }
+
+    std::string ip;
+    uint64_t id = 0;
+    bool abandoned = false;
+    bool success = false;
+};
+
+/* Deadline for one handshake stage, capped by the whole-handshake budget. */
+static int64_t rxHsDeadline(int64_t start_ms, int64_t stage_ms)
+{
+    const int64_t stage = steadyMs() + stage_ms;
+    const int64_t budget = start_ms + RX_HS_BUDGET_MS;
+    return stage < budget ? stage : budget;
+}
+
 /* ══════════════════════════════════════════════════════════════════════════
  * HANDSHAKE WORKER  –  v3 authorization (runs off the main thread)
  * ══════════════════════════════════════════════════════════════════════════ */
-static bool handshakeOne(plat_sock_t client)
+static bool handshakeOne(plat_sock_t client, const std::string &client_ip,
+                         RxHsGuard &adm)
 {
     int sb = SOCK_BUF;
     setsockopt(client, SOL_SOCKET, SO_RCVBUF, (char *)&sb, sizeof(sb));
 
-    struct sockaddr_in cli_addr = {};
-    ACCEPT_LEN_T addr_len = sizeof(cli_addr);
-    getpeername(client, (struct sockaddr *)&cli_addr, &addr_len);
-    const std::string client_ip = ipv4Text(cli_addr.sin_addr);
+    const int64_t hs_start = steadyMs();
 
     /* ── 1. HsRequestV2 (48 B) ── */
     HsRequestV2 wire = {};
-    if (recvAllTimed(client, &wire, sizeof(wire), steadyMs() + 10000) < 0)
+    size_t got = 0;
+    bool timed_out = false;
+    if (recvAllTimed(client, &wire, sizeof(wire),
+                     rxHsDeadline(hs_start, 10000), &got, &timed_out) < 0) {
+        /* A bare TCP connect/close (port probe) is not an abandoned
+         * handshake; a partial frame, a silent source that hits the 10 s
+         * deadline, or a read error from a connected peer is. */
+        if (g_running && !adm.superseded() && (got > 0 || timed_out)) {
+            mivaraAuthThrottleNoteAbuse(client_ip);
+            adm.markAbandoned();
+        }
         return false;
+    }
     if (ntohl(wire.magic) != TVHS_MAGIC) {
         showLegacyPeerError();
         return false;
@@ -1483,9 +1800,9 @@ static bool handshakeOne(plat_sock_t client)
     hsReqFromWire(req);
 
     /* ── 2. Display-size probe: no session, no authorization ──
-     * It reveals only the display size and starts nothing. Accepted for any
-     * protocol version so an older sender can still size its virtual display;
-     * it can never reach the session path. */
+     * It reveals only the display size and starts nothing. The answer carries
+     * TVHS_VERSION, so only a same-version sender accepts it; it can never
+     * reach the session path. */
     if (req.width == 0 && req.height == 0) {
         int dw = 0, dh = 0;
         dispCacheGet(dw, dh);
@@ -1498,7 +1815,7 @@ static bool handshakeOne(plat_sock_t client)
         return false;
     }
 
-    /* A pre-v3 peer never reaches the authorization exchange. */
+    /* A version-mismatched peer never reaches the authorization exchange. */
     if (req.version != TVHS_VERSION) {
         emitRxStat("error", "msg=version_mismatch");
         sendHsStatus(client, HS_ERR_VERSION, CODEC_RAW);
@@ -1551,19 +1868,31 @@ static bool handshakeOne(plat_sock_t client)
         sendHsStatus(client, HS_ERR_AUTH_CONFIG, CODEC_RAW);
         return false;
     }
-    if (send_all_p(client, &as, sizeof(as)) < 0)
+    if (send_all_p(client, &as, sizeof(as)) < 0) {
+        if (g_running && !adm.superseded()) {
+            mivaraAuthThrottleNoteAbuse(client_ip);
+            adm.markAbandoned();
+        }
         return false;
+    }
 
     /* ── 5. Sender identity ── */
     HsRequestExtV3 ext = {};
-    if (recvAllTimed(client, &ext, sizeof(ext), steadyMs() + 15000) < 0) {
+    if (recvAllTimed(client, &ext, sizeof(ext),
+                     rxHsDeadline(hs_start, 15000)) < 0) {
         /* A peer that opens a handshake and stalls is abuse; counting it here
          * (all modes) keeps repeated slot-grabbing from being free. */
-        mivaraAuthThrottleNoteAbuse(client_ip);
+        if (g_running && !adm.superseded()) {
+            mivaraAuthThrottleNoteAbuse(client_ip);
+            adm.markAbandoned();
+        }
         return false;
     }
     if (ntohl(ext.magic) != TVHX_MAGIC || ntohl(ext.version) != TVHA_VERSION) {
-        mivaraAuthThrottleNoteAbuse(client_ip);
+        if (!adm.superseded()) {
+            mivaraAuthThrottleNoteAbuse(client_ip);
+            adm.markAbandoned();
+        }
         sendHsStatus(client, HS_ERR_AUTH, CODEC_RAW);
         return false;
     }
@@ -1579,15 +1908,22 @@ static bool handshakeOne(plat_sock_t client)
             return false;
         }
         HsAuthProof proof = {};
-        /* Must stay below the 180 s claim TTL above: the sender's password
-         * prompt allows 120 s, and the claim starts before the challenge. */
-        if (recvAllTimed(client, &proof, sizeof(proof), steadyMs() + 150000) < 0) {
-            mivaraAuthThrottleNoteAbuse(client_ip);
+        /* The sender's password prompt allows 120 s; the stage deadline is
+         * additionally capped by the whole-handshake budget. */
+        if (recvAllTimed(client, &proof, sizeof(proof),
+                         rxHsDeadline(hs_start, 150000)) < 0) {
+            if (g_running && !adm.superseded()) {
+                mivaraAuthThrottleNoteAbuse(client_ip);
+                adm.markAbandoned();
+            }
             return false;
         }
         if (ntohl(proof.magic) != TVHA_MAGIC ||
             ntohl(proof.version) != TVHA_VERSION) {
-            mivaraAuthThrottleNoteAbuse(client_ip);
+            if (!adm.superseded()) {
+                mivaraAuthThrottleNoteAbuse(client_ip);
+                adm.markAbandoned();
+            }
             sendHsStatus(client, HS_ERR_AUTH, CODEC_RAW);
             return false;
         }
@@ -1602,9 +1938,11 @@ static bool handshakeOne(plat_sock_t client)
         const bool proof_ok = mivaraConstEq(expect, proof.proof, 32);
         mivaraSecureZero(expect, sizeof(expect));
         if (!proof_ok) {
-            mivaraAuthThrottleNoteFailure(client_ip);
-            emitRxStat("error", "msg=auth_failed");
-            sendHsStatus(client, HS_ERR_AUTH, CODEC_RAW);
+            if (!adm.superseded()) {
+                mivaraAuthThrottleNoteFailure(client_ip);
+                emitRxStat("error", "msg=auth_failed");
+                sendHsStatus(client, HS_ERR_AUTH, CODEC_RAW);
+            }
             return false;
         }
         mivaraAuthThrottleNoteSuccess(client_ip);
@@ -1616,6 +1954,10 @@ static bool handshakeOne(plat_sock_t client)
             sendHsStatus(client, HS_ERR_DENIED, CODEC_RAW);
             return false;
         }
+        /* Protect the request before claiming the slot: once the prompt can
+         * become visible, a same-source newcomer is answered BUSY instead of
+         * stealing the dialog. */
+        if (!adm.setStage(RX_HS_STAGE_APPROVAL)) return false;
         /* Hold the slot across the prompt: a human decision must not be lost
          * when the other port finishes authorizing first. The 30 s dialog is
          * the only unauthenticated hold, and repeat offenders are throttled
@@ -1630,6 +1972,7 @@ static bool handshakeOne(plat_sock_t client)
         if (ar != APPROVAL_ALLOW) {
             if (ar == APPROVAL_TIMEOUT) {
                 mivaraAuthThrottleNoteAbuse(client_ip);
+                adm.markAbandoned();
                 emitRxStat("error", "msg=auth_timeout");
                 sendHsStatus(client, HS_ERR_AUTH_TIMEOUT, CODEC_RAW);
             } else if (ar == APPROVAL_DENY) {
@@ -1642,7 +1985,10 @@ static bool handshakeOne(plat_sock_t client)
             } else if (ar == APPROVAL_CANCELLED) {
                 /* The peer hung up (or we are shutting down): do not write to
                  * a socket that is already gone (SIGPIPE on POSIX). */
-                mivaraAuthThrottleNoteAbuse(client_ip);
+                if (g_running) {
+                    mivaraAuthThrottleNoteAbuse(client_ip);
+                    adm.markAbandoned();
+                }
                 emitRxStat("error", "msg=auth_cancelled");
             } else {
                 emitRxStat("error", "msg=auth_unavailable");
@@ -1654,7 +2000,9 @@ static bool handshakeOne(plat_sock_t client)
     }
 
     /* Password/open have no human decision to protect: claim now, right before
-     * the grant. Manual already claimed before its prompt. */
+     * the grant. Manual already claimed before its prompt. From here on the
+     * source is authorized; a same-source newcomer must not replace it. */
+    if (!adm.setStage(RX_HS_STAGE_GRANTING)) return false;
     if (!lease_guard.acquire(MIVARA_SESSION_VIDEO, 30000)) {
         sendHsStatus(client, HS_ERR_BUSY, CODEC_RAW);
         return false;
@@ -1721,6 +2069,7 @@ static bool handshakeOne(plat_sock_t client)
         ok.magic   = htonl(TVHR_MAGIC);
         ok.version = htonl(TVHA_VERSION);
         std::memcpy(ok.token, token, sizeof(ok.token));
+        std::memcpy(ok.device_id, g_device_id, sizeof(ok.device_id));
         sent = (send_all_p(client, &ok, sizeof(ok)) == 0);
     }
     if (!sent) {
@@ -1761,6 +2110,7 @@ static bool handshakeOne(plat_sock_t client)
     }
     mivaraSecureZero(token, sizeof(token));
     g_sess_cv.notify_all();
+    adm.markSuccess();
     return true;
 }
 
@@ -1770,7 +2120,7 @@ static bool handshakeOne(plat_sock_t client)
 static void handshakeWorkerLoop()
 {
     for (;;) {
-        plat_sock_t c = PLAT_INVALID;
+        PendingHandshake pending;
         {
             std::unique_lock<std::mutex> lk(g_sess_mtx);
             g_sess_cv.wait(lk, [] {
@@ -1780,11 +2130,20 @@ static void handshakeWorkerLoop()
                 if (!g_running) return;
                 continue;
             }
-            c = g_handshake_q.front();
+            pending = std::move(g_handshake_q.front());
             g_handshake_q.pop_front();
         }
-        if (!handshakeOne(c))
-            PLAT_CLOSE(c);
+        bool close_sock = true;
+        {
+            RxHsGuard adm(pending.ip, pending.id);
+            if (adm.activate() &&
+                handshakeOne(pending.sock, pending.ip, adm))
+                close_sock = false;   /* ownership moved to GrantedSession */
+        }
+        /* Close only after RxHsGuard released (or was superseded), so the
+         * accept loop can never shut down a reused descriptor. */
+        if (close_sock)
+            PLAT_CLOSE(pending.sock);
     }
 }
 
@@ -1879,7 +2238,7 @@ static bool runSession(GrantedSession &sess)
     /* ── SDL init ── */
     if (SDL_Init(SDL_INIT_VIDEO) < 0)
     {
-        std::cerr << "SDL_Init: " << SDL_GetError() << "\n";
+        mivaraStatErrWrite(std::string("SDL_Init: ") + SDL_GetError());
         return false;
     }
 
@@ -1931,7 +2290,7 @@ static bool runSession(GrantedSession &sess)
 
     if (!win)
     {
-        std::cerr << "Window: " << SDL_GetError() << "\n";
+        mivaraStatErrWrite(std::string("Window: ") + SDL_GetError());
         SDL_Quit();
         return false;
     }
@@ -1941,7 +2300,7 @@ static bool runSession(GrantedSession &sess)
                                  SDL_RENDERER_PRESENTVSYNC);
     if (!ren)
     {
-        std::cerr << "Renderer: " << SDL_GetError() << "\n";
+        mivaraStatErrWrite(std::string("Renderer: ") + SDL_GetError());
         SDL_DestroyWindow(win);
         SDL_Quit();
         return false;
@@ -1967,7 +2326,7 @@ static bool runSession(GrantedSession &sess)
         if (tex) { SDL_DestroyTexture(tex); tex = nullptr; }
         tex = SDL_CreateTexture(ren, fmt, SDL_TEXTUREACCESS_STREAMING, w, h);
         if (!tex) {
-            std::cerr << "Texture: " << SDL_GetError() << "\n";
+            mivaraStatErrWrite(std::string("Texture: ") + SDL_GetError());
             return false;
         }
         tex_pixfmt = fmt;
@@ -1985,11 +2344,11 @@ static bool runSession(GrantedSession &sess)
         return false;
     }
 
-    std::cout << "Display ready: "
-              << SCREEN_WIDTH << "x" << SCREEN_HEIGHT
-              << " → " << MY_DISPLAY_WIDTH << "x" << MY_DISPLAY_HEIGHT
-              << " (" << modeStr << ")\n"
-              << "ESC or Q to disconnect\n";
+    mivaraStatWrite("Display ready: " + std::to_string(SCREEN_WIDTH) + "x" +
+                    std::to_string(SCREEN_HEIGHT) + " → " +
+                    std::to_string(MY_DISPLAY_WIDTH) + "x" +
+                    std::to_string(MY_DISPLAY_HEIGHT) + " (" + modeStr + ")");
+    mivaraStatWrite("ESC or Q to disconnect");
 
     /* Draw an initial "connecting" background so the screen goes dark
        rather than showing desktop bleed-through while waiting for frames */
@@ -2020,7 +2379,7 @@ static bool runSession(GrantedSession &sess)
     auto start_time = std::chrono::steady_clock::now();
 
     setActiveClient(client);
-    clipSetPeer(client_ip);
+    const uint64_t clip_gen = clipSetPeer(client_ip);
     emitRxStat("start",
                std::string("codec=") + codecToString(sess_codec) +
                    "|mode=" + modeStr +
@@ -2074,7 +2433,7 @@ static bool runSession(GrantedSession &sess)
         int n = 0;
         if (recv_all(client, &net_sz, sizeof(net_sz)) < 0)
         {
-            std::cout << "Sender disconnected or sent an incomplete frame header\n";
+            mivaraStatWrite("Sender disconnected or sent an incomplete frame header");
             break;
         }
         uint32_t frame_sz = ntohl(net_sz);
@@ -2102,7 +2461,7 @@ static bool runSession(GrantedSession &sess)
                 int nw = (int)rs.width, nh = (int)rs.height;
                 if (nw <= 0 || nw > 7680 || nh <= 0 || nh > 4320)
                 {
-                    std::cerr << "Bad resize header\n";
+                    mivaraStatErrWrite("Bad resize header");
                     break;
                 }
                 /* CTRL_RECONFIG carries live param changes: codec and fps may
@@ -2124,11 +2483,12 @@ static bool runSession(GrantedSession &sess)
                                      want_hw);
                     if (!derr.empty())
                     {
-                        std::cerr << "Decoder rebuild failed: " << derr << "\n";
+                        mivaraStatErrWrite("Decoder rebuild failed: " + derr);
                         emitRxStat("error", "msg=decoder_rebuild_failed");
                         break;
                     }
-                    std::cout << "Decoder: " << decoder.implName() << "\n";
+                    mivaraStatWrite(std::string("Decoder: ") +
+                                    decoder.implName());
                     skip_until_key = 30;
                 }
                 else
@@ -2146,10 +2506,12 @@ static bool runSession(GrantedSession &sess)
                 full_frame = (size_t)SCREEN_WIDTH * SCREEN_HEIGHT * BYTES_PER_PIXEL;
                 frame.clear();
                 frame.reserve(full_frame);
-                std::cout << (ctype == CTRL_RECONFIG ? "Reconfigured: "
-                                                     : "Resolution changed: ")
-                          << SCREEN_WIDTH << "x" << SCREEN_HEIGHT
-                          << "  codec=" << codecToString(sess_codec) << "\n";
+                mivaraStatWrite(
+                    std::string(ctype == CTRL_RECONFIG ? "Reconfigured: "
+                                                       : "Resolution changed: ") +
+                    std::to_string(SCREEN_WIDTH) + "x" +
+                    std::to_string(SCREEN_HEIGHT) +
+                    "  codec=" + codecToString(sess_codec));
                 emitRxStat(ctype == CTRL_RECONFIG ? "reconfig" : "resize",
                            "src=" + std::to_string(SCREEN_WIDTH) +
                                "x" + std::to_string(SCREEN_HEIGHT));
@@ -2157,7 +2519,7 @@ static bool runSession(GrantedSession &sess)
             }
             if (ctype == CTRL_EOS)
             {
-                std::cout << "Sender ended the stream (EOS)\n";
+                mivaraStatWrite("Sender ended the stream (EOS)");
                 streaming = false;
                 break;
             }
@@ -2165,13 +2527,15 @@ static bool runSession(GrantedSession &sess)
             {
                 continue; /* encoder-side request – nothing to do here */
             }
-            std::cerr << "Unknown control type: " << ctype << "\n";
+            mivaraStatErrWrite("Unknown control type: " +
+                               std::to_string(ctype));
             continue;
         }
 
         if (frame_sz == 0 || frame_sz > MAX_FRAME_BYTES)
         {
-            std::cerr << "Bad frame size: " << frame_sz << "\n";
+            mivaraStatErrWrite("Bad frame size: " +
+                               std::to_string(frame_sz));
             break;
         }
 
@@ -2198,7 +2562,7 @@ static bool runSession(GrantedSession &sess)
             std::string derr = decoder.decode(frame.data(), frame.size(), dec);
             if (!derr.empty())
             {
-                std::cerr << "Decode failed: " << derr << "\n";
+                mivaraStatErrWrite("Decode failed: " + derr);
                 emitRxStat("error", "msg=decode_failed");
                 break;
             }
@@ -2249,7 +2613,7 @@ static bool runSession(GrantedSession &sess)
                     frameToRGB24(dec, rgb_scratch.data(), dec.width * 3);
                 if (!cerr_.empty())
                 {
-                    std::cerr << "RGB convert failed: " << cerr_ << "\n";
+                    mivaraStatErrWrite("RGB convert failed: " + cerr_);
                     break;
                 }
                 SDL_UpdateTexture(tex, nullptr, rgb_scratch.data(),
@@ -2270,7 +2634,8 @@ static bool runSession(GrantedSession &sess)
 
             if (frame_sz != full_frame)
             {
-                std::cerr << "Raw frame length does not match the negotiated dimensions\n";
+                mivaraStatErrWrite("Raw frame length does not match the "
+                                   "negotiated dimensions");
                 emitRxStat("error", "msg=bad_raw_frame");
                 break;
             }
@@ -2330,10 +2695,14 @@ static bool runSession(GrantedSession &sess)
                             std::chrono::steady_clock::now() - start_time)
                             .count();
             if (secs > 0)
-                std::cout << "Frames: " << frames_rx
-                          << "  FPS: " << std::fixed << std::setprecision(1)
-                          << (float)frames_rx / (float)secs
-                          << "  (" << modeStr << ")\n";
+            {
+                std::ostringstream os;
+                os << "Frames: " << frames_rx
+                   << "  FPS: " << std::fixed << std::setprecision(1)
+                   << (float)frames_rx / (float)secs
+                   << "  (" << modeStr << ")";
+                mivaraStatWrite(os.str());
+            }
         }
     }
 
@@ -2341,19 +2710,23 @@ static bool runSession(GrantedSession &sess)
     auto secs = std::chrono::duration_cast<std::chrono::seconds>(
                     std::chrono::steady_clock::now() - start_time)
                     .count();
-    std::cout << "========================================\n"
-              << "  RECEIVER SESSION\n"
-              << "========================================\n"
-              << "  Mode     : " << modeStr << "\n"
-              << "  Src res  : " << SCREEN_WIDTH << "x" << SCREEN_HEIGHT << "\n"
-              << "  My res   : " << MY_DISPLAY_WIDTH << "x" << MY_DISPLAY_HEIGHT << "\n"
-              << "  Frames   : " << frames_rx << "\n"
-              << "  Duration : " << secs << " s\n";
-    if (secs > 0)
-        std::cout << "  Avg FPS  : " << frames_rx / secs << "\n";
-    std::cout << "========================================\n";
+    {
+        std::ostringstream os;
+        os << "========================================\n"
+           << "  RECEIVER SESSION\n"
+           << "========================================\n"
+           << "  Mode     : " << modeStr << "\n"
+           << "  Src res  : " << SCREEN_WIDTH << "x" << SCREEN_HEIGHT << "\n"
+           << "  My res   : " << MY_DISPLAY_WIDTH << "x" << MY_DISPLAY_HEIGHT << "\n"
+           << "  Frames   : " << frames_rx << "\n"
+           << "  Duration : " << secs << " s";
+        if (secs > 0)
+            os << "\n  Avg FPS  : " << frames_rx / secs;
+        os << "\n========================================";
+        mivaraStatWrite(os.str());
+    }
 
-    clipClearPeer(client_ip);
+    clipClearPeer(client_ip, clip_gen);
     clearActiveClient();
     emitRxStat("stop", "frames=" + std::to_string(frames_rx) +
                            "|t=" + std::to_string(secs) +
@@ -2425,6 +2798,7 @@ static void receiverStdinLoop()
              * the CRT could not finish exiting until the app closed the pipe
              * (which it only does after its 8 s stop deadline). */
             cancelAllApprovals();
+            requestSessionDisconnect();
             g_running = false;
             g_sess_cv.notify_all();
             return;
@@ -2434,6 +2808,7 @@ static void receiverStdinLoop()
     }
     /* EOF: the GUI is gone. Never linger as an orphan with the ports open. */
     cancelAllApprovals();
+    requestSessionDisconnect();
     g_running = false;
     g_sess_cv.notify_all();
 }
@@ -2456,16 +2831,39 @@ static void dispatcherLoop(plat_sock_t srv)
         if (!PLAT_VALID(client))
             continue;
 
+        const std::string ip = ipv4Text(cli.sin_addr);
+        bool queued = false;
+        plat_sock_t close_old = PLAT_INVALID;
         {
             std::lock_guard<std::mutex> lk(g_sess_mtx);
-            if (g_handshake_q.size() >= 16) {
-                PLAT_CLOSE(client);     /* overload: drop, never queue forever */
-                continue;
+            /* Bounded queue plus per-source pending admission: an
+             * unauthenticated source cannot park several workers or queue
+             * slots. A stale same-source handshake is replaced (see
+             * rxHsAdmit), while a protected approval/grant or other refusal is
+             * answered HS_ERR_BUSY instead of a silent close. */
+            uint64_t adm_id = 0;
+            if (rxHsAdmit(ip, client, &adm_id, &close_old)) {
+                PendingHandshake pending;
+                pending.sock = client;
+                pending.ip = ip;
+                pending.id = adm_id;
+                g_handshake_q.push_back(std::move(pending));
+                queued = true;
             }
-            g_handshake_q.push_back(client);
+        }
+        if (PLAT_VALID(close_old))
+            PLAT_CLOSE(close_old);
+        if (!queued) {
+            rejectWithBusy(client);
+            PLAT_CLOSE(client);
+            continue;
         }
         g_sess_cv.notify_all();
     }
+    /* Every stop path (including POSIX SIGTERM, whose handler cannot safely
+     * touch the active-session mutex) wakes a session blocked in recv() here
+     * so the main thread can exit and clean up promptly. */
+    requestSessionDisconnect();
 }
 
 /* ── sidecar service startup report (8083/8084/8085/8086/8088) ─────────────
@@ -2565,6 +2963,24 @@ int main(int argc, char* argv[])
               << "  Modes      : extend | mirror | stitch (TCP " << KVM_PORT << ")\n"
               << "========================================\n";
 
+    /* Random per-install id (device.id next to config.ini) used by senders to
+     * group connection history across IP changes. All-zero means unavailable. */
+    {
+        bool persisted = false;
+        if (!deviceIdLoadOrCreate(g_device_id, &persisted)) {
+            std::memset(g_device_id, 0, sizeof(g_device_id));
+            std::cout << "  Device ID  : unavailable\n";
+        } else if (!persisted) {
+            std::cout << "  Device ID  : " << mivaraHexEncode(g_device_id, 16)
+                      << " (not persisted: check config directory permissions)\n";
+        } else {
+            std::cout << "  Device ID  : " << mivaraHexEncode(g_device_id, 16)
+                      << "\n";
+        }
+        std::memcpy(g_kvm_auth.device_id, g_device_id,
+                    sizeof(g_kvm_auth.device_id));
+    }
+
     /* Connection policy from config.ini (never argv: see auth.h). The
      * auth_config error is deferred until after ready (issue 8). */
     g_clip_auth.peer_allowed = clipPeerAllowedHook;
@@ -2613,7 +3029,7 @@ int main(int argc, char* argv[])
     plat_sock_t srv = socket(AF_INET, SOCK_STREAM, 0);
     if (!PLAT_VALID(srv))
     {
-        std::cerr << "Server socket failed\n";
+        mivaraStatErrWrite("Server socket failed");
         emitRxStat("error", "msg=socket_init_failed");
         g_running = false;
         g_sess_cv.notify_all();
@@ -2627,8 +3043,26 @@ int main(int argc, char* argv[])
         return 1;
     }
 
-    int reuse = 1, sb = SOCK_BUF;
+    int sb = SOCK_BUF;
+    bool sock_opt_ok = true;
+#ifdef _WIN32
+    /* SO_EXCLUSIVEADDRUSE, not SO_REUSEADDR: on Windows the latter allows a
+     * second bind on the same port (and would let another process shadow an
+     * existing listener), so a real port conflict would look like success. */
+    BOOL exclusive = TRUE;
+    if (setsockopt(srv, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                   (const char *)&exclusive, sizeof(exclusive)) != 0) {
+        mivaraStatErrWrite("SO_EXCLUSIVEADDRUSE failed on " +
+                           std::to_string(TCP_STREAM_PORT) + " (WSA error " +
+                           std::to_string((long long)WSAGetLastError()) + ")");
+        sock_opt_ok = false;
+    }
+#else
+    /* POSIX SO_REUSEADDR only skips TIME_WAIT; it does not allow two live
+     * listeners, so a real conflict still fails bind(). */
+    int reuse = 1;
     setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, (char *)&reuse, sizeof(reuse));
+#endif
     setsockopt(srv, SOL_SOCKET, SO_RCVBUF, (char *)&sb, sizeof(sb));
 
     struct sockaddr_in saddr = {};
@@ -2636,11 +3070,14 @@ int main(int argc, char* argv[])
     saddr.sin_port = htons(TCP_STREAM_PORT);
     saddr.sin_addr.s_addr = INADDR_ANY;
 
-    bool bound = (bind(srv, (struct sockaddr *)&saddr, sizeof(saddr)) >= 0);
+    bool bound = sock_opt_ok &&
+                 (bind(srv, (struct sockaddr *)&saddr, sizeof(saddr)) >= 0);
     if (bound) bound = (listen(srv, 8) >= 0);
     if (!bound)
     {
-        std::cerr << "Bind/listen failed on " << TCP_STREAM_PORT << "\n";
+        if (sock_opt_ok)
+            mivaraStatErrWrite("Bind/listen failed on " +
+                               std::to_string(TCP_STREAM_PORT));
         emitRxStat("error", "msg=bind_failed");
         PLAT_CLOSE(srv);
         g_running = false;
@@ -2690,7 +3127,8 @@ int main(int argc, char* argv[])
                           clip_st.stage, clip_st.error_code);
     }
 
-    std::cout << "Waiting for sender on TCP " << TCP_STREAM_PORT << " ...\n";
+    mivaraStatWrite("Waiting for sender on TCP " +
+                    std::to_string(TCP_STREAM_PORT) + " ...");
     {
         const RxPolicy pol = currentPolicy();
         const bool bad_record =
@@ -2784,6 +3222,6 @@ int main(int argc, char* argv[])
     clip_thread.join();
     cleanupSockets();
 
-    std::cout << "Receiver shut down\n";
+    mivaraStatWrite("Receiver shut down");
     return 0;
 }

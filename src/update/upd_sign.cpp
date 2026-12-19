@@ -30,7 +30,19 @@ extern "C" {
 #include <vector>
 
 #ifndef _WIN32
+#  include <cerrno>
+#  include <cstdlib>
+#  include <fcntl.h>
 #  include <sys/stat.h>
+#  include <unistd.h>
+#else
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
 #endif
 
 namespace {
@@ -97,21 +109,191 @@ bool readFile(const std::string &path, std::string &out, size_t max)
     return (bool)f && out.size() <= max;
 }
 
+#if !defined(_WIN32)
+static bool writeFdAll(int fd, const std::string &data)
+{
+    const char *p = data.data();
+    size_t left = data.size();
+    while (left > 0) {
+        const ssize_t n = ::write(fd, p, left);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        p += n;
+        left -= (size_t)n;
+    }
+    return true;
+}
+
+static mode_t usualCreateMode()
+{
+    const mode_t mask = ::umask(0);
+    ::umask(mask);
+    return (mode_t)(0666 & ~mask);
+}
+#else
+static std::wstring widenPath(const std::string &s)
+{
+    if (s.empty()) return std::wstring();
+    UINT cp = CP_UTF8;
+    DWORD flags = MB_ERR_INVALID_CHARS;
+    int n = MultiByteToWideChar(cp, flags, s.data(), (int)s.size(), nullptr, 0);
+    if (n <= 0) {
+        cp = CP_ACP;
+        flags = 0;
+        n = MultiByteToWideChar(cp, flags, s.data(), (int)s.size(), nullptr, 0);
+    }
+    if (n <= 0) return std::wstring();
+    std::wstring out((size_t)n, L'\0');
+    if (MultiByteToWideChar(cp, flags, s.data(), (int)s.size(), &out[0], n) <= 0)
+        return std::wstring();
+    return out;
+}
+
+static bool writeHandleAll(HANDLE h, const std::string &data)
+{
+    const char *p = data.data();
+    size_t left = data.size();
+    while (left > 0) {
+        const DWORD want = (DWORD)(left > 0x10000 ? 0x10000 : left);
+        DWORD wrote = 0;
+        if (!WriteFile(h, p, want, &wrote, nullptr) || wrote == 0)
+            return false;
+        p += wrote;
+        left -= wrote;
+    }
+    return true;
+}
+
+/* Restrictive DACL granting only the current user full control. Used for the
+ * exclusive secret-key creation so inherited/umask permissions never expose
+ * the key. */
+static bool ownerOnlySecurity(SECURITY_ATTRIBUTES &sa,
+                              std::vector<unsigned char> &acl,
+                              std::vector<unsigned char> &sd)
+{
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok))
+        return false;
+    DWORD need = 0;
+    GetTokenInformation(tok, TokenUser, nullptr, 0, &need);
+    if (need == 0) {
+        CloseHandle(tok);
+        return false;
+    }
+    std::vector<unsigned char> tbuf(need);
+    const BOOL got =
+        GetTokenInformation(tok, TokenUser, tbuf.data(), need, &need);
+    CloseHandle(tok);
+    if (!got) return false;
+    const TOKEN_USER *tu = reinterpret_cast<const TOKEN_USER *>(tbuf.data());
+    const DWORD sidLen = GetLengthSid(tu->User.Sid);
+    const DWORD aclSize = (DWORD)(sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) -
+                                  sizeof(DWORD) + sidLen);
+    acl.assign(aclSize, 0);
+    if (!InitializeAcl(reinterpret_cast<PACL>(acl.data()), aclSize,
+                       ACL_REVISION))
+        return false;
+    if (!AddAccessAllowedAce(reinterpret_cast<PACL>(acl.data()), ACL_REVISION,
+                             FILE_ALL_ACCESS, tu->User.Sid))
+        return false;
+    sd.assign(sizeof(SECURITY_DESCRIPTOR), 0);
+    PSECURITY_DESCRIPTOR psd =
+        reinterpret_cast<PSECURITY_DESCRIPTOR>(sd.data());
+    if (!InitializeSecurityDescriptor(psd, SECURITY_DESCRIPTOR_REVISION))
+        return false;
+    if (!SetSecurityDescriptorDacl(psd, TRUE,
+                                   reinterpret_cast<PACL>(acl.data()), FALSE))
+        return false;
+    sa.nLength = sizeof(SECURITY_ATTRIBUTES);
+    sa.lpSecurityDescriptor = psd;
+    sa.bInheritHandle = FALSE;
+    return true;
+}
+#endif
+
 bool writeFile(const std::string &path, const std::string &data, bool exclusive)
 {
+#if defined(_WIN32)
+    const std::wstring wpath = widenPath(path);
+    if (wpath.empty()) return false;
     if (exclusive) {
-        std::ifstream probe(path);
-        if (probe.good()) return false;
+        SECURITY_ATTRIBUTES sa;
+        std::vector<unsigned char> acl, sd;
+        if (!ownerOnlySecurity(sa, acl, sd)) return false;
+        HANDLE h = CreateFileW(
+            wpath.c_str(), GENERIC_WRITE, 0, &sa, CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        bool ok = writeHandleAll(h, data);
+        if (!CloseHandle(h)) ok = false;
+        if (!ok) {
+            DeleteFileW(wpath.c_str());
+            return false;
+        }
+        return true;
     }
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    if (!f) return false;
-    f.write(data.data(), (std::streamsize)data.size());
-    f.close();
-    if (!f) return false;
-#ifndef _WIN32
-    if (exclusive) chmod(path.c_str(), 0600);
-#endif
+    // Non-secret outputs replace the destination atomically via a temp file.
+    HANDLE h = INVALID_HANDLE_VALUE;
+    std::wstring tmp;
+    for (unsigned attempt = 0; attempt < 32; attempt++) {
+        tmp = wpath + L".tmp." +
+              std::to_wstring((unsigned long)GetCurrentProcessId()) + L"." +
+              std::to_wstring(attempt);
+        h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                        FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) break;
+    }
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool ok = writeHandleAll(h, data);
+    if (!CloseHandle(h)) ok = false;
+    if (!ok || !MoveFileExW(tmp.c_str(), wpath.c_str(),
+                            MOVEFILE_REPLACE_EXISTING |
+                                MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
     return true;
+#else
+    if (exclusive) {
+        // Atomic exclusive creation with 0600 from the start: no probe/create
+        // race, no symlink following, and no window where the key is readable.
+        int flags = O_WRONLY | O_CREAT | O_EXCL;
+#ifdef O_NOFOLLOW
+        flags |= O_NOFOLLOW;
+#endif
+#ifdef O_CLOEXEC
+        flags |= O_CLOEXEC;
+#endif
+        const int fd = ::open(path.c_str(), flags, 0600);
+        if (fd < 0) return false;
+        bool ok = writeFdAll(fd, data);
+        if (::close(fd) != 0) ok = false;
+        if (!ok) {
+            ::unlink(path.c_str());
+            return false;
+        }
+        return true;
+    }
+    // Non-secret outputs replace the destination atomically via a same-dir
+    // temp file; rename replaces a symlink itself instead of following it.
+    std::string tmpl = path + ".tmp.XXXXXX";
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    const int fd = ::mkstemp(buf.data());
+    if (fd < 0) return false;
+    const std::string tmpPath(buf.data());
+    bool ok = writeFdAll(fd, data);
+    if (ok && ::fchmod(fd, usualCreateMode()) != 0) ok = false;
+    if (::close(fd) != 0) ok = false;
+    if (!ok || ::rename(tmpPath.c_str(), path.c_str()) != 0) {
+        ::unlink(tmpPath.c_str());
+        return false;
+    }
+    return true;
+#endif
 }
 
 bool readSecret(const std::string &path, unsigned char sk[64])

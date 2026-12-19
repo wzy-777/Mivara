@@ -212,6 +212,58 @@ IoResult waitSock(Sock s, bool read, const std::atomic<bool> &running,
     }
 }
 
+/* Wait for a non-blocking connect() to settle.  Winsock reports a refused or
+ * otherwise failed connection only through exceptfds, not the write set, so a
+ * write-only select would sit until the deadline.  This helper is separate
+ * from waitSock() because ordinary reads/writes must not treat OOB readiness
+ * as a fatal error. */
+IoResult waitConnect(Sock s, const std::atomic<bool> &running,
+                     Clock::time_point deadline)
+{
+    for (;;) {
+        if (!running.load(std::memory_order_acquire)) return IoResult::Stopped;
+        const auto now = Clock::now();
+        if (now >= deadline) return IoResult::Timeout;
+        auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - now);
+        long slice = (long)std::min<int64_t>(1000, std::max<int64_t>(1, left.count()));
+        fd_set wr, ex;
+        FD_ZERO(&wr);
+        FD_ZERO(&ex);
+        FD_SET(s, &wr);
+        FD_SET(s, &ex);
+        timeval tv{};
+        tv.tv_sec = slice / 1000;
+        tv.tv_usec = (slice % 1000) * 1000;
+#ifdef _WIN32
+        int rc = select(0, nullptr, &wr, &ex, &tv);
+#else
+        int rc = select(s + 1, nullptr, &wr, &ex, &tv);
+#endif
+        if (rc > 0) {
+            if (FD_ISSET(s, &ex)) {
+                int error = 0;
+#ifdef _WIN32
+                int error_len = sizeof(error);
+#else
+                socklen_t error_len = sizeof(error);
+#endif
+                /* A failed connect must fail immediately even if a stack
+                 * leaves SO_ERROR indeterminate; readiness in exceptfds for a
+                 * connecting socket is itself the error indication. */
+                (void)getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&error,
+                                 &error_len);
+                return IoResult::Error;
+            }
+            if (FD_ISSET(s, &wr)) return IoResult::Ok;
+            continue;
+        }
+        if (rc == 0) continue;
+        if (wouldBlock(sockError())) continue;
+        return IoResult::Error;
+    }
+}
+
 IoResult recvAll(Sock s, void *buf, size_t len,
                  const std::atomic<bool> &running, int timeout_ms)
 {
@@ -340,7 +392,7 @@ Sock connectSock(const std::string &ip, uint16_t port,
 #endif
         }
         while (rc != 0) {
-            IoResult wr = waitSock(s, false, running, deadline);
+            IoResult wr = waitConnect(s, running, deadline);
             if (wr != IoResult::Ok) {
                 closeSock(s);
                 s = kInvalidSock;
@@ -2483,6 +2535,306 @@ public:
     uint8_t hash[32] = {};
 };
 
+/* 8086 has a single local session slot, not the 8081/8084 cross-mode lease.
+ * The proof window matches the sender's 120 s password prompt plus KDF and
+ * network margin.  The total handshake budget covers the 10 s identity stage
+ * plus the proof/approval window (140 s >= 10 s + 120 s).  An abandoned stage
+ * is charged enough for the shared throttle to apply its first cooldown at
+ * once instead of handing out two free slot-holding windows. */
+constexpr int kServiceHelloMs = 5000;
+constexpr int kServiceIdentityMs = 10000;
+constexpr int kServiceProofMs = 125000;
+constexpr int kServiceHandshakeMs =
+    kServiceIdentityMs + kServiceProofMs + 5000;
+/* A legitimate client sends hello immediately after connect; a short drain is
+ * enough to keep a Windows close from RSTing away the BUSY reply. */
+constexpr int kServiceBusyHelloMs = 300;
+
+void noteHandshakeAbandon(const std::string &peer)
+{
+    /* The shared throttle starts its first cooldown at four strikes; a
+     * stalled/timed-out handshake counts as two abuse notes (+4) so even the
+     * first stall is followed by a cooldown rather than a free retry. */
+    mivaraAuthThrottleNoteAbuse(peer);
+    mivaraAuthThrottleNoteAbuse(peer);
+}
+
+/* Owns the single active-session slot once authorization has succeeded.  The
+ * slot is claimed with compare_exchange so concurrent authorized handshakes
+ * cannot both enter the request loop; it is released on every early return or
+ * exception after the claim. */
+class ActiveGuard {
+public:
+    explicit ActiveGuard(std::atomic<bool> &active) : _active(active) {}
+    ActiveGuard(const ActiveGuard &) = delete;
+    ActiveGuard &operator=(const ActiveGuard &) = delete;
+    ~ActiveGuard()
+    {
+        if (_held) _active.store(false, std::memory_order_release);
+    }
+
+    bool claim()
+    {
+        if (_held) return true;
+        bool expected = false;
+        if (!_active.compare_exchange_strong(expected, true,
+                                             std::memory_order_acq_rel,
+                                             std::memory_order_acquire))
+            return false;
+        _held = true;
+        return true;
+    }
+
+    /* Read-only check for callers that must not claim the slot before their
+     * credentials are verified. */
+    bool observed() const
+    {
+        return _active.load(std::memory_order_acquire);
+    }
+
+private:
+    std::atomic<bool> &_active;
+    bool _held = false;
+};
+
+/* Bounded pre-authorization handshakes: at most four in total and one per
+ * source address.  The accept loop never waits on them, and a stalled source
+ * cannot cover every pending place or block different sources from proving
+ * their credentials while the single active slot stays free. */
+class PendingAdmission {
+public:
+    static constexpr int kMax = 4;
+
+    bool acquire(const std::string &ip)
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        for (int i = 0; i < _count; ++i)
+            if (_ips[i] == ip) return false;
+        if (_count >= kMax) return false;
+        _ips[_count] = ip;
+        ++_count;
+        return true;
+    }
+
+    void release(const std::string &ip)
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        for (int i = 0; i < _count; ++i) {
+            if (_ips[i] != ip) continue;
+            --_count;
+            if (i != _count) _ips[i] = std::move(_ips[_count]);
+            _ips[_count].clear();
+            return;
+        }
+    }
+
+private:
+    std::mutex _mutex;
+    std::string _ips[kMax];
+    int _count = 0;
+};
+
+class PendingLease {
+public:
+    PendingLease(PendingAdmission &admission, const std::string &ip)
+        : _admission(admission), _ip(ip), _held(admission.acquire(ip)) {}
+    PendingLease(const PendingLease &) = delete;
+    PendingLease &operator=(const PendingLease &) = delete;
+    ~PendingLease() { release(); }
+
+    bool held() const { return _held; }
+
+    void release()
+    {
+        if (!_held) return;
+        _held = false;
+        _admission.release(_ip);
+    }
+
+private:
+    PendingAdmission &_admission;
+    std::string _ip;
+    bool _held;
+};
+
+/* Bounds how many connections one source address can occupy at once: at most
+ * two in queue/worker (one pending handshake plus one BUSY reply) and at most
+ * one BUSY hello read.  A single source therefore cannot fill the six worker
+ * threads or the accept queue with duplicate refused connections; extras are
+ * rejected on accept instead of each parking a worker on a hello read. */
+class SourceAdmission {
+public:
+    static constexpr int kMaxPerSource = 2;
+    static constexpr int kMaxBusyPerSource = 1;
+    static constexpr int kSlots = 64;
+
+    bool acquire(const std::string &ip)
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        Entry *entry = find(ip);
+        if (!entry) {
+            entry = freeSlot();
+            if (!entry) return false;
+            entry->ip = ip;
+            entry->count = 0;
+            entry->busy = 0;
+            entry->used = true;
+        }
+        if (entry->count >= kMaxPerSource) return false;
+        ++entry->count;
+        return true;
+    }
+
+    void release(const std::string &ip)
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        Entry *entry = find(ip);
+        if (!entry) return;
+        if (entry->count > 0) --entry->count;
+        if (entry->count == 0 && entry->busy == 0) entry->clear();
+    }
+
+    bool acquireBusy(const std::string &ip)
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        Entry *entry = find(ip);
+        if (!entry || entry->busy >= kMaxBusyPerSource) return false;
+        ++entry->busy;
+        return true;
+    }
+
+    void releaseBusy(const std::string &ip)
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        Entry *entry = find(ip);
+        if (!entry) return;
+        if (entry->busy > 0) --entry->busy;
+        if (entry->count == 0 && entry->busy == 0) entry->clear();
+    }
+
+private:
+    struct Entry {
+        std::string ip;
+        int count = 0;
+        int busy = 0;
+        bool used = false;
+        void clear()
+        {
+            ip.clear();
+            count = 0;
+            busy = 0;
+            used = false;
+        }
+    };
+
+    Entry *find(const std::string &ip)
+    {
+        for (Entry &e : _entries)
+            if (e.used && e.ip == ip) return &e;
+        return nullptr;
+    }
+
+    Entry *freeSlot()
+    {
+        for (Entry &e : _entries)
+            if (!e.used) return &e;
+        return nullptr;
+    }
+
+    std::mutex _mutex;
+    Entry _entries[kSlots];
+};
+
+/* Tracks one accepted connection against its source's in-flight budget. */
+class SourceLease {
+public:
+    SourceLease() = default;
+    SourceLease(SourceAdmission &admission, const std::string &ip)
+        : _admission(&admission), _ip(ip), _held(admission.acquire(ip)) {}
+    ~SourceLease() { release(); }
+    SourceLease(const SourceLease &) = delete;
+    SourceLease &operator=(const SourceLease &) = delete;
+    SourceLease(SourceLease &&other) noexcept
+        : _admission(other._admission), _ip(std::move(other._ip)),
+          _held(other._held)
+    {
+        other._admission = nullptr;
+        other._held = false;
+    }
+    SourceLease &operator=(SourceLease &&other) noexcept
+    {
+        if (this != &other) {
+            release();
+            _admission = other._admission;
+            _ip = std::move(other._ip);
+            _held = other._held;
+            other._admission = nullptr;
+            other._held = false;
+        }
+        return *this;
+    }
+
+    bool held() const { return _held; }
+
+    void release()
+    {
+        if (_held && _admission) _admission->release(_ip);
+        _held = false;
+        _admission = nullptr;
+        _ip.clear();
+    }
+
+private:
+    SourceAdmission *_admission = nullptr;
+    std::string _ip;
+    bool _held = false;
+};
+
+/* Allows one synchronous BUSY hello read per source at a time. */
+class SourceBusyLease {
+public:
+    SourceBusyLease(SourceAdmission &admission, const std::string &ip)
+        : _admission(&admission), _ip(ip), _held(admission.acquireBusy(ip)) {}
+    ~SourceBusyLease()
+    {
+        if (_held) _admission->releaseBusy(_ip);
+    }
+    SourceBusyLease(const SourceBusyLease &) = delete;
+    SourceBusyLease &operator=(const SourceBusyLease &) = delete;
+
+    bool held() const { return _held; }
+
+private:
+    SourceAdmission *_admission;
+    std::string _ip;
+    bool _held;
+};
+
+struct ServicePolicySnapshot {
+    MivaraAuthMode mode = MIVARA_AUTH_MANUAL;
+    uint32_t iterations = 0;
+    bool record_ok = false;
+    AuthMaterialGuard material;
+};
+
+void loadServicePolicy(const FtTargetAuth *auth, ServicePolicySnapshot &out)
+{
+    MivaraAuthMode mode = MIVARA_AUTH_MANUAL;
+    uint32_t iterations = 0;
+    bool record_ok = false;
+    bool ok = false;
+    if (auth && auth->policy) {
+        ok = auth->policy(&mode, out.material.salt, out.material.hash,
+                          &iterations, &record_ok, auth->ctx);
+    }
+    if (!ok || (mode != MIVARA_AUTH_OPEN && mode != MIVARA_AUTH_PASSWORD &&
+                mode != MIVARA_AUTH_MANUAL))
+        mode = MIVARA_AUTH_MANUAL;
+    out.mode = mode;
+    out.iterations = iterations;
+    out.record_ok = ok && record_ok;
+}
+
 int remainingBudget(Clock::time_point start, int total_ms)
 {
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -2495,7 +2847,7 @@ IoResult recvHandshake(Sock s, void *data, size_t size,
                        const std::atomic<bool> &running,
                        Clock::time_point start, int stage_ms)
 {
-    int left = remainingBudget(start, 140000);
+    int left = remainingBudget(start, kServiceHandshakeMs);
     if (!left) return IoResult::Timeout;
     return recvAll(s, data, size, running, std::min(stage_ms, left));
 }
@@ -2505,7 +2857,9 @@ IoResult recvHandshake(Sock s, void *data, size_t size,
 bool authorizeServiceClient(Sock s, const std::string &peer,
                             const FilexferHello &hello,
                             const FtTargetAuth *auth,
-                            const std::atomic<bool> &running)
+                            const ServicePolicySnapshot &policy,
+                            const std::atomic<bool> &running,
+                            ActiveGuard &active_guard)
 {
     if (!serviceEnabled(auth)) {
         sendFileReply(s, running, FT_ERR_DISABLED);
@@ -2514,23 +2868,15 @@ bool authorizeServiceClient(Sock s, const std::string &peer,
     }
     if (!running.load(std::memory_order_acquire)) return false;
 
-    MivaraAuthMode mode = MIVARA_AUTH_MANUAL;
-    uint32_t iterations = 0;
-    bool record_ok = false;
-    AuthMaterialGuard material;
-    if (auth && auth->policy) {
-        if (!auth->policy(&mode, material.salt, material.hash, &iterations,
-                          &record_ok, auth->ctx))
-            mode = MIVARA_AUTH_MANUAL;
-    }
-    if (mode != MIVARA_AUTH_OPEN && mode != MIVARA_AUTH_PASSWORD &&
-        mode != MIVARA_AUTH_MANUAL)
-        mode = MIVARA_AUTH_MANUAL;
+    const MivaraAuthMode mode = policy.mode;
+    const uint32_t iterations = policy.iterations;
+    const bool record_ok = policy.record_ok;
+    const uint8_t *const salt = policy.material.salt;
+    const uint8_t *const hash = policy.material.hash;
 
     if (mode == MIVARA_AUTH_PASSWORD &&
         (!record_ok ||
-         !mivaraAuthRecordUsable(material.hash, material.salt, iterations,
-                                 nullptr))) {
+         !mivaraAuthRecordUsable(hash, salt, iterations, nullptr))) {
         sendHsResponse(s, running, HS_ERR_AUTH_CONFIG);
         fileStat("state=denied|reason=auth_config");
         return false;
@@ -2541,9 +2887,35 @@ bool authorizeServiceClient(Sock s, const std::string &peer,
             sendFileReply(s, running, FT_ERR_DISABLED);
             return false;
         }
+        if (!active_guard.claim()) {
+            sendFileReply(s, running, FT_ERR_BUSY);
+            fileStat("state=busy");
+            return false;
+        }
         if (sendFileReply(s, running, FT_OK) != IoResult::Ok) return false;
         fileStat("state=authorized|mode=open");
         return true;
+    }
+
+    /* The shared per-source throttle covers 8081/8084/8086.  A throttled
+     * source is already refused before hello, but keep this check as defence
+     * in depth in case the policy changed after the pre-hello snapshot. */
+    if (mivaraAuthThrottleRetryAfter(peer) > 0) {
+        sendHsResponse(s, running,
+                       mode == MIVARA_AUTH_PASSWORD ? HS_ERR_AUTH
+                                                    : HS_ERR_DENIED);
+        fileStat("state=denied|reason=throttled");
+        return false;
+    }
+
+    /* serveServiceClient checked before hello; re-check because another
+     * connection may have claimed the active slot while this hello arrived.
+     * A read-only check avoids handing out a password challenge or prompt
+     * that is certain to fail with BUSY, without pre-claiming the slot. */
+    if (active_guard.observed()) {
+        sendHsResponse(s, running, HS_ERR_BUSY);
+        fileStat("state=busy");
+        return false;
     }
 
     const auto handshake_start = Clock::now();
@@ -2554,7 +2926,7 @@ bool authorizeServiceClient(Sock s, const std::string &peer,
                                                         : AUTH_MODE_MANUAL);
     challenge.kdf_iter = htonl(iterations);
     if (mode == MIVARA_AUTH_PASSWORD)
-        std::memcpy(challenge.salt, material.salt, sizeof(challenge.salt));
+        std::memcpy(challenge.salt, salt, sizeof(challenge.salt));
     if (!mivaraRandomBytes(challenge.nonce, sizeof(challenge.nonce))) {
         sendHsResponse(s, running, HS_ERR_AUTH_CONFIG);
         return false;
@@ -2563,11 +2935,15 @@ bool authorizeServiceClient(Sock s, const std::string &peer,
         return false;
 
     HsRequestExtV3 ext{};
-    if (recvHandshake(s, &ext, sizeof(ext), running, handshake_start, 10000) !=
-        IoResult::Ok)
+    if (recvHandshake(s, &ext, sizeof(ext), running, handshake_start,
+                      kServiceIdentityMs) != IoResult::Ok) {
+        if (running.load(std::memory_order_acquire)) noteHandshakeAbandon(peer);
         return false;
+    }
     if (ntohl(ext.magic) != TVHX_MAGIC || ntohl(ext.version) != TVHA_VERSION ||
         ntohl(ext.flags) != 0 || ntohl(ext.reserved) != 0) {
+        if (running.load(std::memory_order_acquire))
+            mivaraAuthThrottleNoteAbuse(peer);
         sendHsResponse(s, running, HS_ERR_VERSION);
         return false;
     }
@@ -2579,13 +2955,29 @@ bool authorizeServiceClient(Sock s, const std::string &peer,
             fileStat("state=denied|reason=throttled");
             return false;
         }
-        HsAuthProof proof{};
-        if (recvHandshake(s, &proof, sizeof(proof), running, handshake_start,
-                          125000) != IoResult::Ok)
+        if (active_guard.observed()) {
+            sendHsResponse(s, running, HS_ERR_BUSY);
+            fileStat("state=busy");
             return false;
+        }
+        HsAuthProof proof{};
+        const IoResult proof_rc =
+            recvHandshake(s, &proof, sizeof(proof), running, handshake_start,
+                          kServiceProofMs);
+        if (proof_rc != IoResult::Ok) {
+            if (running.load(std::memory_order_acquire)) {
+                noteHandshakeAbandon(peer);
+                if (proof_rc == IoResult::Timeout) {
+                    sendHsResponse(s, running, HS_ERR_AUTH_TIMEOUT);
+                    fileStat("state=denied|reason=timeout");
+                }
+            }
+            return false;
+        }
         if (ntohl(proof.magic) != TVHA_MAGIC ||
             ntohl(proof.version) != TVHA_VERSION) {
-            mivaraAuthThrottleNoteAbuse(peer);
+            if (running.load(std::memory_order_acquire))
+                mivaraAuthThrottleNoteAbuse(peer);
             sendHsResponse(s, running, HS_ERR_AUTH);
             return false;
         }
@@ -2593,18 +2985,29 @@ bool authorizeServiceClient(Sock s, const std::string &peer,
         std::memcpy(bound, &hello, sizeof(hello));
         std::memcpy(bound + sizeof(hello), &ext, sizeof(ext));
         uint8_t expected[32] = {};
-        mivaraAuthProof(material.hash, MIVARA_AUTH_PURPOSE_FILES,
+        mivaraAuthProof(hash, MIVARA_AUTH_PURPOSE_FILES,
                         challenge.nonce, bound, sizeof(bound), expected);
         const bool match = mivaraConstEq(expected, proof.proof, sizeof(expected));
         mivaraSecureZero(expected, sizeof(expected));
         if (!match) {
-            mivaraAuthThrottleNoteFailure(peer);
+            if (running.load(std::memory_order_acquire))
+                mivaraAuthThrottleNoteFailure(peer);
             sendHsResponse(s, running, HS_ERR_AUTH);
             fileStat("state=denied|reason=password");
             return false;
         }
         mivaraAuthThrottleNoteSuccess(peer);
     } else {
+        if (mivaraAuthThrottleRetryAfter(peer) > 0) {
+            sendHsResponse(s, running, HS_ERR_DENIED);
+            fileStat("state=denied|reason=throttled");
+            return false;
+        }
+        if (active_guard.observed()) {
+            sendHsResponse(s, running, HS_ERR_BUSY);
+            fileStat("state=busy");
+            return false;
+        }
         /* Missing approval machinery is not a native/open fallback. */
         FtApprovalResult verdict = FT_APPROVAL_FAILED;
         if (auth && auth->approve)
@@ -2612,23 +3015,35 @@ bool authorizeServiceClient(Sock s, const std::string &peer,
                                     auth->ctx);
         switch (verdict) {
         case FT_APPROVAL_ALLOW:
+            mivaraAuthThrottleNoteSuccess(peer);
             break;
         case FT_APPROVAL_DENY:
+            if (running.load(std::memory_order_acquire))
+                mivaraAuthThrottleNoteFailure(peer);
             sendHsResponse(s, running, HS_ERR_DENIED);
             fileStat("state=denied|reason=manual");
             return false;
         case FT_APPROVAL_TIMEOUT:
+            if (running.load(std::memory_order_acquire))
+                noteHandshakeAbandon(peer);
             sendHsResponse(s, running, HS_ERR_AUTH_TIMEOUT);
             fileStat("state=denied|reason=timeout");
             return false;
         case FT_APPROVAL_CANCELLED:
+            if (running.load(std::memory_order_acquire))
+                noteHandshakeAbandon(peer);
             return false;
         case FT_APPROVAL_BUSY:
+            /* Another prompt is already open locally; not the peer's abuse. */
             sendHsResponse(s, running, HS_ERR_BUSY);
             fileStat("state=denied|reason=approval_busy");
             return false;
         case FT_APPROVAL_FAILED:
         default:
+            /* No human was reached (prompt failed/unavailable); still count
+             * it so a peer cannot loop on prompts that never complete. */
+            if (running.load(std::memory_order_acquire))
+                mivaraAuthThrottleNoteFailure(peer);
             sendHsResponse(s, running, HS_ERR_DENIED);
             fileStat("state=denied|reason=approval_failed");
             return false;
@@ -2637,6 +3052,12 @@ bool authorizeServiceClient(Sock s, const std::string &peer,
 
     if (!serviceEnabled(auth)) {
         sendHsResponse(s, running, HS_ERR_DENIED);
+        return false;
+    }
+    /* Claim the single active slot only after authorization succeeded. */
+    if (!active_guard.claim()) {
+        sendHsResponse(s, running, HS_ERR_BUSY);
+        fileStat("state=busy");
         return false;
     }
     /* The file reply is a separate frame even after HS_OK. */
@@ -2913,20 +3334,110 @@ bool serviceGet(Sock s, const FtTargetAuth *auth,
     return true;
 }
 
+void replyServiceBusy(Sock s, const std::atomic<bool> &running)
+{
+    /* Read the hello first so a Windows close cannot RST away the BUSY reply.
+     * The client sends hello immediately, so the short drain covers it without
+     * letting a stalled duplicate pin a worker thread. */
+    FilexferHello ignored{};
+    recvAll(s, &ignored, sizeof(ignored), running, kServiceBusyHelloMs);
+    sendFileReply(s, running, FT_ERR_BUSY);
+    shutdownSock(s, kShutdownSend);
+    fileStat("state=busy");
+}
+
+void serviceBusyReply(Sock s, const std::atomic<bool> &running,
+                      const std::string &peer, SourceAdmission &sources)
+{
+    SourceBusyLease busy(sources, peer);
+    if (!busy.held()) {
+        /* This source already has a BUSY hello read in flight; drop the
+         * excess duplicate at once instead of occupying a second worker. */
+        fileStat("state=busy");
+        return;
+    }
+    replyServiceBusy(s, running);
+}
+
 void serveServiceClient(Sock s, const std::string &peer,
                         const FtTargetAuth *auth,
-                        const std::atomic<bool> &running)
+                        const std::atomic<bool> &running,
+                        std::atomic<bool> &active,
+                        PendingAdmission &pending,
+                        SourceAdmission &sources)
 {
     tuneSock(s);
+    {
+        ServicePolicySnapshot pre_policy;
+        loadServicePolicy(auth, pre_policy);
+
+        /* Decide on the shared throttle before hello is read: a cooled-down
+         * source must not be able to park a pending place behind a 5 s hello
+         * timeout.  Send the refusal first, then drain the hello the client
+         * already sent so a Windows reset cannot overtake it. */
+        if (serviceEnabled(auth) && pre_policy.mode != MIVARA_AUTH_OPEN &&
+            mivaraAuthThrottleRetryAfter(peer) > 0) {
+            sendHsResponse(s, running,
+                           pre_policy.mode == MIVARA_AUTH_PASSWORD
+                               ? HS_ERR_AUTH : HS_ERR_DENIED);
+            shutdownSock(s, kShutdownSend);
+            FilexferHello ignored{};
+            recvAll(s, &ignored, sizeof(ignored), running, 500);
+            fileStat("state=denied|reason=throttled");
+            return;
+        }
+    }
+
+    if (active.load(std::memory_order_acquire)) {
+        serviceBusyReply(s, running, peer, sources);
+        return;
+    }
+    PendingLease pending_lease(pending, peer);
+    if (!pending_lease.held()) {
+        serviceBusyReply(s, running, peer, sources);
+        return;
+    }
+
     FilexferHello hello{};
-    if (recvAll(s, &hello, sizeof(hello), running, 5000) != IoResult::Ok) return;
+    const IoResult hello_rc =
+        recvAll(s, &hello, sizeof(hello), running, kServiceHelloMs);
+    if (hello_rc != IoResult::Ok) {
+        if (running.load(std::memory_order_acquire)) {
+            if (hello_rc == IoResult::Closed)
+                mivaraAuthThrottleNoteFailure(peer);
+            else
+                noteHandshakeAbandon(peer);
+        }
+        return;
+    }
     if (ntohl(hello.magic) != FILEXFER_MAGIC ||
         ntohl(hello.version) != FILEXFER_VERSION) {
+        if (running.load(std::memory_order_acquire)) {
+            if (ntohl(hello.magic) == FILEXFER_MAGIC)
+                mivaraAuthThrottleNoteFailure(peer);
+            else
+                mivaraAuthThrottleNoteAbuse(peer);
+        }
         sendFileReply(s, running, FT_ERR_VERSION);
+        shutdownSock(s, kShutdownSend);
         fileStat("state=denied|reason=version");
         return;
     }
-    if (!authorizeServiceClient(s, peer, hello, auth, running)) return;
+
+    /* Snapshot again after hello so a policy change from open to password or
+     * manual while this connection was waiting is honoured. */
+    ServicePolicySnapshot policy;
+    loadServicePolicy(auth, policy);
+    ActiveGuard active_guard(active);
+    if (!authorizeServiceClient(s, peer, hello, auth, policy, running,
+                                active_guard))
+        return;
+    pending_lease.release();
+
+    struct SessionEnd {
+        ~SessionEnd() { fileStat("state=disconnected"); }
+    } session_end;
+
     /* Announce the service's device name once, before any request reply. The
      * client reads this frame as part of its handshake (protocol v2). */
     if (sendFrame(s, FTF_INFO, encodeInfo(localDeviceName()), running) !=
@@ -4001,7 +4512,65 @@ void serviceRunImpl(std::atomic<bool> &running, const FtTargetAuth *auth)
     fileStat("state=listening|port=" + std::to_string(FILEXFER_PORT));
 
     std::atomic<bool> active{false};
-    std::thread worker;
+    PendingAdmission pending;
+    SourceAdmission sources;
+
+    struct ServiceJob {
+        Sock sock = kInvalidSock;
+        std::string ip;
+        SourceLease source_lease;
+        bool busy_only = false;
+    };
+    constexpr size_t kMaxQueuedJobs = 16;
+    constexpr size_t kMaxBusyQueuedJobs = 8;
+    constexpr unsigned kServiceWorkers = 6;
+    std::mutex queue_mutex;
+    std::condition_variable queue_cv;
+    std::deque<ServiceJob> queue;
+    std::vector<std::thread> workers;
+    bool stop_workers = false;
+    for (unsigned i = 0; i < kServiceWorkers; ++i) {
+        try {
+            workers.emplace_back([&, auth] {
+                for (;;) {
+                    ServiceJob job;
+                    {
+                        std::unique_lock<std::mutex> lock(queue_mutex);
+                        queue_cv.wait(lock, [&] {
+                            return stop_workers ||
+                                   !running.load(std::memory_order_acquire) ||
+                                   !queue.empty();
+                        });
+                        if (stop_workers ||
+                            !running.load(std::memory_order_acquire))
+                            break;
+                        job = std::move(queue.front());
+                        queue.pop_front();
+                    }
+                    try {
+                        if (job.busy_only)
+                            serviceBusyReply(job.sock, running, job.ip,
+                                             sources);
+                        else
+                            serveServiceClient(job.sock, job.ip, auth, running,
+                                               active, pending, sources);
+                    } catch (...) {
+                        fileStat("state=error|reason=internal");
+                    }
+                    closeSock(job.sock);
+                }
+            });
+        } catch (...) {
+            fileStat("state=error|reason=thread");
+            break;
+        }
+    }
+    if (workers.empty()) {
+        listener_guard.reset();
+        fileStat("state=stopped");
+        return;
+    }
+
     while (running.load(std::memory_order_acquire)) {
         fd_set rd;
         FD_ZERO(&rd);
@@ -4033,38 +4602,52 @@ void serviceRunImpl(std::atomic<bool> &running, const FtTargetAuth *auth)
         if (!inet_ntop(AF_INET, &peer_address.sin_addr, ip, sizeof(ip)))
             std::strncpy(ip, "unknown", sizeof(ip) - 1);
 
-        if (active.load(std::memory_order_acquire)) {
-            /* Read the hello first so a Windows close cannot RST away BUSY. */
-            SockHolder busy(client);
-            FilexferHello hello{};
-            recvAll(client, &hello, sizeof(hello), running, 1000);
-            sendFileReply(client, running, FT_ERR_BUSY);
-            shutdownSock(client, kShutdownSend);
-            fileStat("state=busy");
-            continue;
-        }
-        if (worker.joinable()) worker.join();
-        active.store(true, std::memory_order_release);
+        bool queued = false;
         try {
-            worker = std::thread([client, peer = std::string(ip), &running,
-                                  &active, auth] {
-                try {
-                    serveServiceClient(client, peer, auth, running);
-                } catch (...) {
-                    fileStat("state=error|reason=internal");
+            const std::string peer_ip(ip);
+            SourceLease source_lease(sources, peer_ip);
+            if (source_lease.held()) {
+                std::lock_guard<std::mutex> lock(queue_mutex);
+                if (queue.size() < kMaxQueuedJobs) {
+                    queue.push_back(ServiceJob{client, peer_ip,
+                                               std::move(source_lease), false});
+                    queued = true;
+                } else if (queue.size() <
+                           kMaxQueuedJobs + kMaxBusyQueuedJobs) {
+                    /* Queue is saturated: still give this source a
+                     * best-effort BUSY reply once a worker frees, while the
+                     * per-source cap above preserves other sources' share. */
+                    queue.push_back(ServiceJob{client, peer_ip,
+                                               std::move(source_lease), true});
+                    queued = true;
                 }
-                closeSock(client);
-                active.store(false, std::memory_order_release);
-                fileStat("state=disconnected");
-            });
+            }
         } catch (...) {
-            active.store(false, std::memory_order_release);
+            queued = false;
+        }
+        if (queued) {
+            queue_cv.notify_one();
+        } else {
             closeSock(client);
-            fileStat("state=error|reason=thread");
+            fileStat("state=busy");
         }
     }
     listener_guard.reset();
-    if (worker.joinable()) worker.join();
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex);
+        stop_workers = true;
+    }
+    queue_cv.notify_all();
+    for (auto &worker : workers) {
+        if (worker.joinable()) worker.join();
+    }
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex);
+        while (!queue.empty()) {
+            closeSock(queue.front().sock);
+            queue.pop_front();
+        }
+    }
     fileStat("state=stopped");
 }
 

@@ -2,7 +2,7 @@
 
 > [Docs index](../README.md) · [Back to README](../../README_EN.md) · [中文](../zh/architecture.md)
 
-This page covers Mivara's directory layout, executables, network ports, the full lifecycle of a session from discovery to teardown, and the protocol v3 and connection-authorization constants and codec options. See [Building & Packaging](building.md) for installation and build steps, [User Guide](usage.md) for day-to-day use, and [Troubleshooting](troubleshooting.md) for common issues.
+This page covers Mivara's directory layout, executables, network ports, the full lifecycle of a session from discovery to teardown, and the protocol v4 and connection-authorization constants and codec options. See [Building & Packaging](building.md) for installation and build steps, [User Guide](usage.md) for day-to-day use, and [Troubleshooting](troubleshooting.md) for common issues.
 
 ## Directory Layout
 
@@ -15,10 +15,10 @@ Mivara/
 │   ├── receiver.cpp          # Fullscreen render, SSDP broadcast, compute/port services, stitch target entry point
 │   ├── version.h             # Single version source (shared by C++ and Inno Setup)
 │   ├── core/                 # Shared foundations
-│   │   ├── proto.h           # Protocol v3 (handshake + authorization + control packets / codec enum)
+│   │   ├── proto.h           # Protocol v4 (handshake + authorization + control packets / codec enum)
 │   │   ├── auth.cpp/.h       # SHA-256/HMAC/PBKDF2, password record, session token, failure throttle
-│   │   ├── config.cpp/.h     # GUI settings persistence (config.ini)
-│   │   └── history.cpp/.h    # Connection history (history.ini)
+│   │   ├── config.cpp/.h     # GUI settings + device-id persistence (config.ini / device.id)
+│   │   └── history.cpp/.h    # Connection history (history.ini, grouped by receiver device id)
 │   ├── net/                  # Discovery and sidecar network services
 │   │   ├── discover.cpp/.h   # SSDP discovery engine
 │   │   └── ports.cpp/.h      # Remote port inspection service (8083)
@@ -119,12 +119,12 @@ For more on multicast, subnets and firewalls, see [Network & Firewall](network.m
 
 After the receiver and display mode are chosen, **extend mode** first sends an `HsRequestV2` probe with `width = height = 0`: the receiver answers with its current display resolution in `HsResponseV2.recv_width / recv_height` and `status = 3` (bad dimensions), then closes the connection before creating a SDL window or opening a decoder — so nothing flashes on screen. The sender uses this to size the virtual display before starting it. This is a valid request under the existing protocol; the protocol version does not change.
 
-The sender then connects over TCP 8081 and exchanges the real handshake (protocol v3, all fields network byte order):
+The sender then connects over TCP 8081 and exchanges the real handshake (protocol v4, all fields network byte order):
 
 ```
 Sender → Receiver   HsRequestV2 (48 bytes, 12 x uint32)
   magic          0x54564853 ('TVHS')
-  version        3
+  version        4
   width, height  capture size (downscaling happens inside the encoder)
   fps            target frame rate
   mode           0=mirror  1=extend
@@ -158,9 +158,11 @@ Receiver → Sender   HsResponseV2 (36 bytes)
   codec          accepted codec
   codec_flags, reserved[2]
 
-Receiver → Sender   HsResponseExtV3 (44 bytes; status=OK only)
-  magic 0x54564852 ('TVHR')  version 2  token[32]  flags
+Receiver → Sender   HsResponseExtV3 (60 bytes; status=OK only)
+  magic 0x54564852 ('TVHR')  version 2  token[32]  flags  device_id[16]
 ```
+
+`device_id` is a random 16-byte per-install id the receiver keeps in `device.id` in its config directory (all-zero means unavailable), stored separately from `config.ini`. Connection history groups rows by it and updates the stored IP/port on each connection, so a Wi-Fi or DHCP address change does not add a new row. It is not an authentication credential; besides history grouping it also keys per-receiver preferences: the stitch side in `stitch_side.ini` and the extend placement in `extend_pos.ini`. It reads no hardware serial numbers.
 
 Authorization is enforced **on the receiver**: only a local PBKDF2 record exists there, and the proof is purpose-separated:
 
@@ -174,7 +176,7 @@ proof       = HMAC-SHA256(purpose_key, "Mivara/v1/auth-proof" ‖ purpose
 
 > Purpose separation and the higher iteration count reduce cross-port replay and raw-record reuse, but they do **not** remove offline guessing or the credential-equivalence of a leaked `config.ini` — see [SECURITY.md](../../SECURITY.md).
 
-Both ends must run the same version. A v2 sender (the old 48/36-byte handshake) receives `status=1` **before** the authorization exchange, so an old client cannot bypass the policy; a legacy peer (old 16-byte handshake) is detected and reported explicitly — no silent black screen.
+Both ends must run the same version. A v2 sender (the old 48/36-byte handshake) receives `status=1` **before** the authorization exchange, so an old client cannot bypass the policy. The receiver reads the full 48-byte `HsRequestV2` before checking its magic: only a complete frame whose magic is not `TVHS` triggers the explicit legacy-peer error (no black screen); a peer that sends just the old 16-byte handshake and waits hits the read-timeout/partial-frame path and is not reported as a legacy peer. The sender reads the receiver's first 4-byte magic to tell a `TVHS` response from a `TVHA` challenge.
 
 ### 3 — Virtual Display Lifecycle (Extend Mode)
 
@@ -189,14 +191,15 @@ Extend mode selected
         verified) and the device is restarted once when needed
       → remove automatic MTT clone paths and restore the saved layout
       → select an unused source from actual CCD paths with its own clone group
-      → positioned at the remembered spot (default: right of the existing
-        desktop; side / gap / offset are remembered), at the receiver's
-        resolution when available, otherwise the closest aspect ratio
+      → positioned at this receiver's remembered spot (default: right of the
+        existing desktop; side / gap / offset are stored per receiver device id,
+        with extend.pos as the fallback for one with no record yet), at the
+        receiver's resolution when available, otherwise the closest aspect ratio
       → read back the independent topology, actual GDI name and original
         layout before locking the capture source
   → handshake, stream (windows/mouse can cross into the virtual screen)
   → session end / Ctrl+C / peer disconnect / console window closed
-  → vddShutdown(): remember the placement + detach only MTT paths + DISABLE
+  → vddShutdown(): remember the placement for this receiver + detach only MTT paths + DISABLE
     the Root\MttVDD device + restore the original layout → the virtual screen vanishes from
     Settings > Display entirely (not merely detached from the desktop)
 ```
@@ -271,18 +274,18 @@ Stitch is **not a display mode**: both ends keep their own physical monitor and 
 **Handshake (all network-byte-order `uint32`)**
 
 ```
-controller → target   KvmHello (16 bytes: magic 'MVK1', version 2, reserved; reserved[0] = peer side)
+controller → target   KvmHello (16 bytes: magic 'MVK1', version 3, reserved; reserved[0] = peer side)
 
 then, depending on the receiver's Receiving & Security policy:
 
-  open     target → controller   KvmReply (32 bytes: magic, version, status, target virtual-desktop x/y/w/h, reserved)
+  open     target → controller   KvmReply (48 bytes: magic, version, status, target virtual-desktop x/y/w/h, reserved, device_id[16])
 
   password / manual
            target → controller   HsAuthStart (64 bytes, shared with 8081)
            controller → target   HsRequestExtV3 (48 bytes, sender hostname)
            controller → target   HsAuthProof (40 bytes, password mode only)
            target → controller   HsResponseV2 (36 bytes, status below)
-           target → controller   KvmReply (32 bytes, HS_OK only, followed by events)
+           target → controller   KvmReply (48 bytes, HS_OK only, followed by events)
 
 controller → target   KvmEvent (16 bytes: type, a, b, c) × N
 ```
@@ -296,7 +299,7 @@ The proof binds this connection with the stitch purpose (`purpose=2`): `HMAC-SHA
 - `WH_MOUSE_LL` / `WH_KEYBOARD_LL` capture local input. The hook callbacks **never do network I/O** (overrunning the system's `LowLevelHooksTimeout` silently removes the hook); they only append to a lock-free SPSC ring drained by a dedicated thread.
 - Once Windows clamps the cursor at the virtual-desktop edge, the hook's coordinates stop changing; `RIDEV_INPUTSINK` Raw Input deltas are used instead to detect "still pushing toward the chosen side" and to drive the remote cursor. Three pixels of overshoot enter the remote state and local input is swallowed; motion in any other direction resets the accumulator.
 - While remote, moving the peer's cursor back out of **the edge it entered from**, or `Ctrl+Alt+Shift+Q`, hands control back. Enter/leave re-syncs physically held modifiers and mouse buttons so the peer never holds a stuck key. The four layouts: right → leave the local right edge, enter/leave at the peer's left edge; left → local left edge, the peer's right edge; top → local top edge, the peer's bottom edge; bottom → local bottom edge, the peer's top edge.
-- The side is set by `--stitch-side left|right|top|bottom` (default `right`); the GUI launches directly with `stitch_side` from `config.ini`, with no launch dialog. A live switch travels over the GUI→sender stdin channel as `STITCH|side=…`: the stdin thread calls `kvmSetControllerSide()`, which queues the request, and the message loop applies it on its 50 ms timer — handing control back and releasing held keys first if the peer currently has it.
+- The side is set by `--stitch-side left|right|top|bottom` (default `right`); the GUI launches with the receiver's remembered side (`stitch_side.ini`, matched by device id first and then the stored address; `stitch_side` in `config.ini` is only the fallback for a peer with no record), with no launch dialog. A live switch travels over the GUI→sender stdin channel as `STITCH|side=…`: the stdin thread calls `kvmSetControllerSide()`, which queues the request, and the message loop applies it on its 50 ms timer — handing control back and releasing held keys first if the peer currently has it; the chosen side is written back to that receiver's record by device id. `event=start` also reports the device id and current side, so when a receiver already has a remembered side that differs from the launch side (e.g. the first connection from discovery after its IP changed), the GUI sends one more `STITCH|side=…` to correct it.
 - Connection/handshake failure and refusal emit their own `STAT|event=error`; state changes emit `STAT|event=stitch|state=local|remote|waiting|…|side=…`, which the home session card renders and turns into the four-way switch (cast, extend and stitch all stay on Home — there is no separate session screen). An **established** session lost to a NIC switch, peer restart or Wi-Fi roam no longer ends the session: `kvmRunControllerResilient` reconnects with 1/2/4/8/16/30 s backoff and emits `state=reconnecting|reason=…|err=…|retry=…|delay_ms=…`, so the GUI keeps that card and its Stop stitch button; a `STITCH|side=…` switch made during the outage is applied to the next hello. A first-connection failure (refused, busy, denied) still reports an error and is not retried.
 - Linux/X11 controller (`kvm_x11_ctl.cpp`): XInput2 raw events supply relative motion; entering Remote installs an `XGrabKeyboard` and uses its KeyPress/KeyRelease events for forwarding (the active grab suppresses raw key events), while mouse buttons use passive `XGrabButton` grabs (an active `XGrabPointer` would also suppress raw motion, so it is not used). Before entering it releases keys/buttons the local desktop already saw as down (via XTest) and re-arms that physical state on the peer; leaving sends `RELEASE_ALL` and warps the local pointer back to the edge. XFixes hides the local cursor and Ctrl+Alt+Shift+Q works as on Windows. Native Wayland sessions are not supported.
 
@@ -312,9 +315,9 @@ The proof binds this connection with the stitch purpose (`purpose=2`): `HMAC-SHA
 
 ### 7 — Stitch File Drop (8085, optional)
 
-File drop is a companion channel of a stitch session — **not a display mode and not a new session**: it does not claim the 8081/8084 active-session slot, adds no second approval prompt and is on by default on both ends (either end can turn it off). Windows captures and resolves the drop through `stitchcap.exe` + OLE; Linux/X11 implements the same semantics with an edge XDND window and a temporary XDND source (below). When a Windows controller enables `--file-drop 1` and the Medium-integrity `stitchcap.exe` helper is ready, it sets `KVM_FEATURE_FILE_DROP` in `KvmHello.reserved[1]`; the target echoes it only when `file_drop_accept=1`, the 8085 listener is up and authorization succeeded, then sends one marker plus eight fixed `KvmEvent` frames carrying a 32-byte one-shot token after `KvmReply`. The controller reads this fixed sequence before starting `drainLoop()`, so the 16-byte event stream never desynchronises. 8085 is a separate TCP service: `DropHello` carries the token, transfer id, release point and item/byte limits; manifest, chunks, per-file SHA-256 and a result frame follow. The Windows target stages under `%LOCALAPPDATA%\Mivara\Drop\<transfer>`, verifies every file, then copies the top-level items into the Explorer/Desktop folder under the release point; copy-only, never overwrite, move or delete the source. Source-side edge capture is done by `stitchcap.exe`: an asInvoker process launched with the shell token (Medium integrity) that owns a 3-pixel topmost strip on the shared edge, reads `CF_HDROP` in `DragEnter`, reports the paths over a pair of one-way named pipes, advertises `DROPEFFECT_COPY` from `DragEnter`/`DragOver` and returns `DROPEFFECT_NONE` from `Drop`, so nothing is copied locally. COPY is mandatory: with a NONE effect OLE never calls `Drop` on release and calls `DragLeave` instead, which clears the capture. The DragEnter report races the edge crossing: when the paths have not arrived yet, the controller leaves the held left button un-armed on the peer and keeps polling the helper for a 200 ms grace window; if the paths arrive it treats the gesture as a file drag. A release inside the window is never decided on arrival: it waits out the 200 ms window and, when the helper has announced a drag but the path list is still being produced (a slow CF_HDROP render, e.g. a cloud/virtual file), up to a 2 s hard cap. A capture that arrives then starts the transfer at the release point; only a gesture with no drag announcement is completed as an ordinary click, and a drag cancelled with Esc/DragLeave is never turned into a copy. Medium is mandatory: a High window cannot receive a Medium Explorer's OLE drop (UIPI).
+File drop is a companion channel of a stitch session — **not a display mode and not a new session**: it does not claim the 8081/8084 active-session slot, adds no second approval prompt and is on by default on both ends (either end can turn it off). Windows captures and resolves the drop through `stitchcap.exe` + OLE; Linux/X11 implements the same semantics with an edge XDND window and a temporary XDND source (below). When a Windows controller enables `--file-drop 1` and the Medium-integrity `stitchcap.exe` helper is ready, it sets `KVM_FEATURE_FILE_DROP` in `KvmHello.reserved[1]`; the target echoes it only when `file_drop_accept=1`, the 8085 listener is up and authorization succeeded, then sends one marker plus eight fixed `KvmEvent` frames carrying a 32-byte one-shot token after `KvmReply`. The controller reads this fixed sequence before starting `drainLoop()`, so the 16-byte event stream never desynchronises. 8085 is a separate TCP service: `DropHello` carries the token, transfer id, release point and item/byte limits; manifest, chunks, per-file SHA-256 and a result frame follow. The Windows target stages under `%LOCALAPPDATA%\Mivara\Drop\<pid>\<transfer>-<tick>-<seq>`, verifies every file, then copies the top-level items into the Explorer/Desktop folder under the release point; copy-only, never overwrite, move or delete the source. When the 8085/8087 listener starts, cleanup removes only the current process's own leftovers and subtrees whose owner PID is no longer alive, preserving another live Mivara process's staging (e.g. receiver and controller); legacy pre-pid entries are cleaned only when provably stale (Windows: older than 24 h; POSIX: trailing owner PID dead). Source-side edge capture is done by `stitchcap.exe`: an asInvoker process launched with the shell token (Medium integrity) that owns a 3-pixel topmost strip on the shared edge, reads `CF_HDROP` in `DragEnter`, reports the paths over a pair of one-way named pipes, advertises `DROPEFFECT_COPY` from `DragEnter`/`DragOver` and returns `DROPEFFECT_NONE` from `Drop`, so nothing is copied locally. COPY is mandatory: with a NONE effect OLE never calls `Drop` on release and calls `DragLeave` instead, which clears the capture. The DragEnter report races the edge crossing: when the paths have not arrived yet, the controller leaves the held left button un-armed on the peer and keeps polling the helper for a 200 ms grace window; if the paths arrive it treats the gesture as a file drag. A release inside the window is never decided on arrival: it waits out the 200 ms window and, when the helper has announced a drag but the path list is still being produced (a slow CF_HDROP render, e.g. a cloud/virtual file), up to a 2 s hard cap. A capture that arrives then starts the transfer at the release point; only a gesture with no drag announcement is completed as an ordinary click, and a drag cancelled with Esc/DragLeave is never turned into a copy. Medium is mandatory: a High window cannot receive a Medium Explorer's OLE drop (UIPI).
 
-**Linux/X11**: the controller does not use `stitchcap.exe`. `kvm_x11_ctl.cpp` creates a 3-pixel, override-redirect InputOnly window on the shared edge, advertises `XdndAware` version 5 and takes the local drag's `text/uri-list`; the file name/count is sent as `KVM_EV_DRAG_INFO`/`KVM_EV_DRAG_TEXT`, and the peer draws a `KvmGhostX11` card next to the cursor; when the source sends the Windows Explorer drag image (`DRAG_IMAGE_*`) it is preferred, rendered in ARGB with a compositor and composited opaquely otherwise. On release the controller sends over 8085; `DropHello.x/y` is the most recent remote-cursor position, so the intended workflow is to move the peer cursor over the destination folder first and then drag a local file to the edge. The Linux target's 8085 implementation (the POSIX branch of `drop.cpp`) stages under `$XDG_CACHE_HOME/mivara/drop/<transfer>-<pid>`, verifies SHA-256, and then, if the release point is not (0,0) and lands on an `XdndAware` known file-manager window (matched by `WM_CLASS`: Nautilus, Dolphin, Thunar, PCManFM, Nemo, Caja, ... plus the KDE Plasma/Xfce desktops; terminals and editors are ignored), acts as a temporary XDND source and offers the staged top-level items as `text/uri-list`; only a successful `XdndFinished` counts as delivered (`fallback=0`). With no accepting window, or a forward controller that has never moved the remote cursor (0,0), it copies to `$XDG_DOWNLOAD_DIR/Mivara` (`~/Downloads/Mivara` when unset; override with `MIVARA_DROP_DIR`) and reports `fallback=1`. A reverse transfer is resolved by the receiving controller from its own cursor at release time with the same rules. Cross-OS works the same way: a valid release point from a Windows controller takes the XDND path, and files dragged from a Linux controller are handled by a Windows target through OLE. **Reverse (target → controller)**: a controller with "Allow the peer to send files" advertises `KVM_FEATURE_REVERSE_DROP` in `KvmHello.reserved[1]` and carries the 8087 port in the high 16 bits; after the target echoes it, the controller starts a second `dropServiceRun` on 8087 with its session token. A Linux target with "Drag to the edge to send files" has `sessionBegin` place a 3 px `XdndAware` strip on the edge **facing the controller** (the reverse of `grant.side`); a local drag entering it sends `KVM_EV_RDRAG` plus name/count frames, and a drop sends the local files with `dropSendFiles(DROP_FLAG_REVERSE)` to the controller's 8087. On `KVM_EV_RDRAG` the controller carries the drag back: pushing the remote cursor past the edge calls `leaveRemote(keepHeldInput=true)`, which keeps the target's injected button down, returns to the local desktop and shows the `KvmGhostX11` card/real image; the local release is caught by an active pointer grab or a button poll, forwards the UP to complete the target's drop, and the controller resolves the 8087 destination from its own cursor (XDND/default directory). A Windows target keeps using stitchcap/OLE with the same 8087 protocol; a Linux target works with both Windows and Linux controllers. Wayland has no generic screen-edge drag and is explicitly unsupported.
+**Linux/X11**: the controller does not use `stitchcap.exe`. `kvm_x11_ctl.cpp` creates a 3-pixel, override-redirect InputOnly window on the shared edge, advertises `XdndAware` version 5 and takes the local drag's `text/uri-list`; the file name/count is sent as `KVM_EV_DRAG_INFO`/`KVM_EV_DRAG_TEXT`, and the peer draws a `KvmGhostX11` card next to the cursor; when the source sends the Windows Explorer drag image (`DRAG_IMAGE_*`) it is preferred, rendered in ARGB with a compositor and composited opaquely otherwise. On release the controller sends over 8085; `DropHello.x/y` is the most recent remote-cursor position, so the intended workflow is to move the peer cursor over the destination folder first and then drag a local file to the edge. The Linux target's 8085 implementation (the POSIX branch of `drop.cpp`) stages under `$XDG_CACHE_HOME/mivara/drop/<pid>/<8hex-transfer>-<pid>` (cleanup at listener start follows the rules above), verifies SHA-256, and then, if the release point is not (0,0) and lands on an `XdndAware` known file-manager window (matched by `WM_CLASS`: Nautilus, Dolphin, Thunar, PCManFM, Nemo, Caja, ... plus the KDE Plasma/Xfce desktops; terminals and editors are ignored), acts as a temporary XDND source and offers the staged top-level items as `text/uri-list`; only a successful `XdndFinished` counts as delivered (`fallback=0`). With no accepting window, or a forward controller that has never moved the remote cursor (0,0), it copies to `$XDG_DOWNLOAD_DIR/Mivara` (`~/Downloads/Mivara` when unset; override with `MIVARA_DROP_DIR`) and reports `fallback=1`. A reverse transfer is resolved by the receiving controller from its own cursor at release time with the same rules. Cross-OS works the same way: a valid release point from a Windows controller takes the XDND path, and files dragged from a Linux controller are handled by a Windows target through OLE. **Reverse (target → controller)**: a controller with "Allow the peer to send files" advertises `KVM_FEATURE_REVERSE_DROP` in `KvmHello.reserved[1]` and carries the 8087 port in the high 16 bits; after the target echoes it, the controller starts a second `dropServiceRun` on 8087 with its session token. A Linux target with "Drag to the edge to send files" has `sessionBegin` place a 3 px `XdndAware` strip on the edge **facing the controller** (the reverse of `grant.side`); a local drag entering it sends `KVM_EV_RDRAG` plus name/count frames, and a drop sends the local files with `dropSendFiles(DROP_FLAG_REVERSE)` to the controller's 8087. On `KVM_EV_RDRAG` the controller carries the drag back: pushing the remote cursor past the edge calls `leaveRemote(keepHeldInput=true)`, which keeps the target's injected button down, returns to the local desktop and shows the `KvmGhostX11` card/real image; the local release is caught by an active pointer grab or a button poll, forwards the UP to complete the target's drop, and the controller resolves the 8087 destination from its own cursor (XDND/default directory). A Windows target keeps using stitchcap/OLE with the same 8087 protocol; a Linux target works with both Windows and Linux controllers. Wayland has no generic screen-edge drag and is explicitly unsupported.
 
 ### 8 — Independent Two-way File Transfer (8086, optional)
 
@@ -331,13 +334,13 @@ Clipboard sync is a companion channel of an active sender session; it **creates 
 | Item | Value |
 |------|-------|
 | Handshake magic | `0x54564853` (`'TVHS'`) |
-| Protocol version | `3` |
+| Protocol version | `4` |
 | Handshake request `HsRequestV2` | 48 bytes (12 × `uint32`) |
 | Authorization challenge `HsAuthStart` | 64 bytes (mode, KDF params, salt, nonce) |
 | Identity extension `HsRequestExtV3` | 48 bytes (sender hostname) |
 | Password proof `HsAuthProof` | 40 bytes (HMAC-SHA256) |
 | Handshake response `HsResponseV2` | 36 bytes |
-| Session token `HsResponseExtV3` | 44 bytes (32-byte token, OK only) |
+| Session token `HsResponseExtV3` | 60 bytes (32-byte token + 16-byte device id, OK only) |
 | Byte order | Network byte order (all `uint32`) |
 | Frame packet | `[uint32 frame length][frame data]` |
 | Control packet | `uint32 0xFFFFFFFF` + `uint32 ctrl_type` + body |

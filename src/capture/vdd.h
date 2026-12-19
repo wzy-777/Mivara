@@ -58,6 +58,15 @@ void vddShutdown();
  * GUI as a last-resort clean-up when the sender had to be hard-killed. */
 bool vddForceDetach();
 
+/* Remembered placement is per receiver device id (extend_pos.ini in the
+ * config dir; ip:port fallback while the id is unknown). vddSetPeer() selects
+ * the peer before vddStartup() (sender) or vddForceDetach() (GUI); the id may
+ * be empty if only the address is known yet. vddPeerResolved() attaches the
+ * id learned from the 8081 grant so teardown saves under it. Empty/invalid
+ * ids are ignored. */
+void vddSetPeer(const std::string &dev_id, const std::string &ip, int port);
+void vddPeerResolved(const std::string &dev_id);
+
 /* Refresh the virtual-desktop rect of an active monitor by GDI device name.
  * Used to follow live resolution/position changes mid-stream. */
 bool vddFindMonitorRect(const std::string &dev, int &x, int &y, int &w, int &h);

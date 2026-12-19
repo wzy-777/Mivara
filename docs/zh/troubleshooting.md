@@ -10,7 +10,7 @@
 |------|------|------|
 | No receivers found | UDP 1900 多播/广播均被拦 | 用直连模式 `sender <IP>` |
 | 程序秒退 / 接收端无日志 | `receiver`/`app` 是 GUI 子系统（-mwindows），stdout 丢弃 | sender 自带控制台日志；receiver/app 需手动用 `-mconsole` 重新链接看输出（见[编译](building.md)） |
-| 找不到 *.dll | 运行时 DLL 闭包不全 | 用 `ldd bin/app.exe` 解析闭包，把缺失 DLL 拷到 `bin/`（与 exe 同目录）；详见[编译](building.md) |
+| 找不到 *.dll | 运行时 DLL 闭包不全 | 运行 `make copy-dlls` 补齐闭包（用 `objdump -p` 递归解析导入表；不要用 `ldd`，它对 `requireAdministrator` 的 sender/app 静默无输出；sdl2-compat 所需的 `SDL3.dll` 会自动补入）；DLL 需与 exe 同目录（`bin/`）；详见[编译](building.md) |
 | Connection refused | 接收端未运行 | 检查 8081 端口，重启接收端 |
 | "Virtual display driver is not installed on the sender" | 发送端未安装 MttVDD（旧安装器只复制了文件） | 重新安装并保留虚拟显示驱动任务，或按[手动安装与修复](virtual-display.md)运行脚本 |
 | "MttVDD is installed, but no virtual monitor was exposed" | 驱动存在但无法启用或没有暴露显示器 | 检查设备管理器中的 Root\MttVDD 状态和 `vdd\install_log.txt`；详见[虚拟显示器驱动](virtual-display.md) |

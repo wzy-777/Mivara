@@ -25,6 +25,7 @@
 #include "drop.h"
 #include "kvm_ghost_x11.h"
 #include "proto.h"
+#include "statout.h"
 
 #ifdef __linux__
 
@@ -134,6 +135,15 @@ uint64_t g_rev_applied = ~0ull;
 int g_rev_last_count = -1;
 KvmGhostX11 g_rev_ghost;
 
+/* Protocol bounds shared with the other backends: a name is at most four
+ * 12-byte DRAG_TEXT frames; an icon/image is at most 12288 frames and 36864
+ * pixels (2048 per side). Checked before growing a receiver accumulator. */
+constexpr int      kMaxDragTextFrames  = 4;
+constexpr size_t   kMaxDragTextBytes   = 48u;
+constexpr uint32_t kMaxDragDim         = 2048u;
+constexpr uint64_t kMaxDragPixels      = 36864u;
+constexpr uint32_t kMaxDragImageFrames = 12288u;
+
 struct ReverseDragState {
     std::mutex m;
     bool active = false;
@@ -178,13 +188,16 @@ void revReset()
     revResetLocked();
 }
 
-void revAppendLocked(const KvmEvent &e, std::vector<uint8_t> &out)
+void revAppendLocked(const KvmEvent &e, std::vector<uint8_t> &out,
+                     size_t limit)
 {
+    if (out.size() >= limit) return;
     char chunk[12];
     std::memcpy(chunk, &e.a, 4);
     std::memcpy(chunk + 4, &e.b, 4);
     std::memcpy(chunk + 8, &e.c, 4);
-    out.insert(out.end(), chunk, chunk + 12);
+    const size_t take = std::min(sizeof(chunk), limit - out.size());
+    out.insert(out.end(), chunk, chunk + take);
 }
 
 void revDimOff(uint32_t v, int &dim, int &off)
@@ -193,13 +206,30 @@ void revDimOff(uint32_t v, int &dim, int &off)
     off = (int)(int16_t)(v >> 16);
 }
 
+bool revDragImageOk(int w, int h, uint32_t frames, size_t &bytes)
+{
+    if (w < 1 || h < 1 || (uint32_t)w > kMaxDragDim ||
+        (uint32_t)h > kMaxDragDim ||
+        (uint64_t)w * (uint64_t)h > kMaxDragPixels)
+        return false;
+    bytes = (size_t)w * (size_t)h * 4u;
+    const uint64_t need = ((uint64_t)bytes + 11u) / 12u;
+    if (frames < 1 || frames > kMaxDragImageFrames ||
+        (uint64_t)frames > need)
+        return false;
+    return true;
+}
+
 void revAppendNameLocked(const KvmEvent &e)
 {
+    if (g_rev.name.size() >= kMaxDragTextBytes) return;
     char chunk[12];
     std::memcpy(chunk, &e.a, 4);
     std::memcpy(chunk + 4, &e.b, 4);
     std::memcpy(chunk + 8, &e.c, 4);
-    g_rev.name.append(chunk, 12);
+    const size_t take = std::min(sizeof(chunk),
+                                 kMaxDragTextBytes - g_rev.name.size());
+    g_rev.name.append(chunk, take);
 }
 
 int g_wake[2] = {-1, -1};
@@ -270,9 +300,11 @@ int kvmXErrorHandler(Display *display, XErrorEvent *e)
     (void)display;
     g_x_error = true;
     if (g_trace)
-        std::cerr << "[kvm-trace] X error code=" << (int)e->error_code
-                  << " request=" << (int)e->request_code
-                  << " resource=" << (unsigned long)e->resourceid << "\n";
+        mivaraStatErrWrite(
+            "[kvm-trace] X error code=" +
+            std::to_string((int)e->error_code) + " request=" +
+            std::to_string((int)e->request_code) + " resource=" +
+            std::to_string((unsigned long)e->resourceid));
     return 0;
 }
 
@@ -318,12 +350,18 @@ XTestFakeButtonEventFn g_xtest_button = nullptr;
 
 /* ── stdout / STAT ───────────────────────────────────────────────────────── */
 
-std::mutex g_stat_mtx;
-
 void emitStat(const std::string &line)
 {
-    std::lock_guard<std::mutex> lk(g_stat_mtx);
-    std::cout << "STAT|" << line << "\n" << std::flush;
+    mivaraStatWrite("STAT|" + line);
+}
+
+/* Empty when the target sent no id (all zero), otherwise 32 lowercase hex. */
+static std::string replyDeviceIdHex(const KvmReply &reply)
+{
+    static const uint8_t zero[16] = {};
+    if (std::memcmp(reply.device_id, zero, sizeof(zero)) == 0)
+        return std::string();
+    return mivaraHexEncode(reply.device_id, sizeof(reply.device_id));
 }
 
 void emitStatError(const std::string &msg)
@@ -333,8 +371,7 @@ void emitStatError(const std::string &msg)
 
 void emitLog(const std::string &line)
 {
-    std::lock_guard<std::mutex> lk(g_stat_mtx);
-    std::cout << "[kvm] " << line << "\n" << std::flush;
+    mivaraStatWrite("[kvm] " + line);
 }
 
 /* state=…|side=… — the GUI renders the local/remote hint and the active
@@ -518,16 +555,17 @@ void injectLocalReleases()
         Window f = 0;
         int rev = 0;
         XGetInputFocus(g_dpy, &f, &rev);
-        std::cerr << "[kvm-trace] local-release focus=" << (unsigned long)f
-                  << " revert=" << rev << "\n";
+        mivaraStatErrWrite("[kvm-trace] local-release focus=" +
+                           std::to_string((unsigned long)f) + " revert=" +
+                           std::to_string(rev));
     }
     bool did = false;
     if (g_xtest_key) {
         for (int kc = 0; kc < 256; kc++) {
             if (!g_key_local[kc]) continue;
             if (g_trace)
-                std::cerr << "[kvm-trace] local release key kc=" << kc
-                          << "\n";
+                mivaraStatErrWrite("[kvm-trace] local release key kc=" +
+                                   std::to_string(kc));
             g_xtest_key(g_dpy, (unsigned)kc, False, CurrentTime);
             g_key_local[kc] = false;
             did = true;
@@ -539,8 +577,8 @@ void injectLocalReleases()
             const int xb = xButtonFor((uint32_t)b);
             if (xb) {
                 if (g_trace)
-                    std::cerr << "[kvm-trace] local release button pb=" << b
-                              << "\n";
+                    mivaraStatErrWrite("[kvm-trace] local release button pb=" +
+                                       std::to_string(b));
                 g_xtest_button(g_dpy, (unsigned)xb, False, CurrentTime);
                 did = true;
             }
@@ -621,8 +659,8 @@ void grabReversePointer()
         None, None, CurrentTime);
     g_rev_pointer_grab = (r == GrabSuccess);
     if (!g_rev_pointer_grab && g_trace)
-        std::cerr << "[kvm-trace] reverse pointer grab failed " << r
-                  << "\n";
+        mivaraStatErrWrite("[kvm-trace] reverse pointer grab failed " +
+                           std::to_string(r));
     XFlush(g_dpy);
 }
 
@@ -677,12 +715,34 @@ void hideReverseGhost()
 
 void cancelReverseDrag(bool sendReleaseAll)
 {
+    const bool carried = g_rev_held;
     g_rev_held = false;
     g_reverse_drag.store(false);
     g_rev_cancel_req.store(false);
     revReset();
     hideReverseGhost();
     ungrabReversePointer();
+    /* A carried drag owns the active pointer grab, so its physical release
+     * may still be queued behind this cancel. Check the real button state
+     * after ungrabbing: clear the stale left button if it is already up, but
+     * keep it when still held so the next Remote entry replays it. */
+    if (carried) {
+        bool still_down = false;
+        if (g_dpy) {
+            Window root_ret = None, child = None;
+            int rx = 0, ry = 0, wx = 0, wy = 0;
+            unsigned mask = 0;
+            still_down =
+                XQueryPointer(g_dpy, DefaultRootWindow(g_dpy), &root_ret,
+                              &child, &rx, &ry, &wx, &wy, &mask) &&
+                (mask & Button1Mask);
+        }
+        if (!still_down) {
+            g_btn_down[1] = false;
+            g_btn_local[1] = false;
+            stopMotionPoll();
+        }
+    }
     if (sendReleaseAll) queueReleaseAll();
 }
 
@@ -694,12 +754,17 @@ void finishReverseDrag()
     revReset();
     hideReverseGhost();
     ungrabReversePointer();
+    /* The physical release was consumed by the carry; clear both views of the
+     * left button so the next enterRemote() does not replay a phantom press. */
+    g_btn_down[1] = false;
     g_btn_local[1] = false;
+    stopMotionPoll();
 }
 
 void handleRevCancel()
 {
     if (!g_rev_cancel_req.exchange(false)) return;
+    const bool carried = g_rev_held;
     if (g_rev_held) {
         queueReleaseAll();
         g_rev_held = false;
@@ -707,6 +772,16 @@ void handleRevCancel()
     g_reverse_drag.store(false);
     revReset();
     hideReverseGhost();
+    /* A carried drag owns the active pointer grab; release it so the physical
+     * button release reaches the normal path instead of being swallowed. The
+     * stale left-button flag would otherwise be replayed on the next Remote
+     * entry. */
+    ungrabReversePointer();
+    if (carried) {
+        g_btn_down[1] = false;
+        g_btn_local[1] = false;
+        stopMotionPoll();
+    }
 }
 
 /* Keeps the reverse-drag ghost on the local cursor after control has been
@@ -822,8 +897,10 @@ void enterRemote(int local_x, int local_y)
     g_remote_y = clampInt(g_remote_y, 0, (int)g_tgt_h - 1);
 
     if (g_trace)
-        std::cerr << "[kvm-trace] enterRemote remote=" << g_remote_x << ","
-                  << g_remote_y << " side=" << g_side << "\n";
+        mivaraStatErrWrite("[kvm-trace] enterRemote remote=" +
+                           std::to_string(g_remote_x) + "," +
+                           std::to_string(g_remote_y) + " side=" +
+                           std::to_string((int)g_side));
     g_state = ControlState::Remote;
     setCursorVisible(false);
     pushMove((uint32_t)g_remote_x, (uint32_t)g_remote_y);
@@ -837,8 +914,10 @@ void leaveRemote(bool warpCursor, bool keepHeldInput = false)
 {
     if (g_state != ControlState::Remote) return;
     if (g_trace)
-        std::cerr << "[kvm-trace] leaveRemote warp=" << warpCursor
-                  << " remote=" << g_remote_x << "," << g_remote_y << "\n";
+        mivaraStatErrWrite("[kvm-trace] leaveRemote warp=" +
+                           std::to_string((int)warpCursor) + " remote=" +
+                           std::to_string(g_remote_x) + "," +
+                           std::to_string(g_remote_y));
 
     /* Mark Local before any XTest release so those synthetic events are not
      * forwarded back to the peer. */
@@ -1341,8 +1420,9 @@ void onMotion(int dx, int dy)
 
     if (g_state == ControlState::Remote) {
         if (g_trace)
-            std::cerr << "[kvm-trace] remote motion dx=" << dx << " dy=" << dy
-                      << "\n";
+            mivaraStatErrWrite("[kvm-trace] remote motion dx=" +
+                               std::to_string(dx) + " dy=" +
+                               std::to_string(dy));
         moveRemote(dx, dy);
         return;
     }
@@ -1386,9 +1466,11 @@ void onMotion(int dx, int dy)
     if (kvmNowMs() - g_leave_tick < 250) return;
     g_edge_overshoot += (d > 0 ? d : -d);
     if (g_trace)
-        std::cerr << "[kvm-trace] local motion dx=" << dx << " dy=" << dy
-                  << " side=" << g_side << " ptr=" << px << "," << py
-                  << " over=" << g_edge_overshoot << "\n";
+        mivaraStatErrWrite("[kvm-trace] local motion dx=" +
+                           std::to_string(dx) + " dy=" + std::to_string(dy) +
+                           " side=" + std::to_string((int)g_side) + " ptr=" +
+                           std::to_string(px) + "," + std::to_string(py) +
+                           " over=" + std::to_string(g_edge_overshoot));
     if (g_edge_overshoot >= 3) enterRemote(px, py);
 }
 
@@ -1398,9 +1480,11 @@ void onMotion(int dx, int dy)
 void onButton(int button, bool down, bool grabbed)
 {
     if (g_trace)
-        std::cerr << "[kvm-trace] button " << (grabbed ? "grab" : "raw")
-                  << " b=" << button << " down=" << down
-                  << " state=" << (int)g_state << "\n";
+        mivaraStatErrWrite(std::string("[kvm-trace] button ") +
+                           (grabbed ? "grab" : "raw") + " b=" +
+                           std::to_string(button) + " down=" +
+                           std::to_string((int)down) + " state=" +
+                           std::to_string((int)g_state));
     /* X11 wheel buttons: 4/5 vertical, 6/7 horizontal. */
     if (button >= 4 && button <= 7) {
         if (!grabbed || !down || g_state != ControlState::Remote) return;
@@ -1450,8 +1534,9 @@ void onButton(int button, bool down, bool grabbed)
     }
     if (g_state != ControlState::Remote) return;
     if (g_trace)
-        std::cerr << "[kvm-trace] forward button pb=" << pb
-                  << " down=" << down << "\n";
+        mivaraStatErrWrite("[kvm-trace] forward button pb=" +
+                           std::to_string(pb) + " down=" +
+                           std::to_string((int)down));
     queueButton((uint32_t)pb, down);
     bool any_down = false;
     for (int b = 1; b < 6; b++) any_down = any_down || g_btn_down[b];
@@ -1469,9 +1554,11 @@ void onKey(int keycode, bool down, bool grabbed)
 {
     if (keycode < 8 || keycode > 255) return;
     if (g_trace)
-        std::cerr << "[kvm-trace] key " << (grabbed ? "grab" : "raw")
-                  << " kc=" << keycode << " down=" << down
-                  << " state=" << (int)g_state << "\n";
+        mivaraStatErrWrite(std::string("[kvm-trace] key ") +
+                           (grabbed ? "grab" : "raw") + " kc=" +
+                           std::to_string(keycode) + " down=" +
+                           std::to_string((int)down) + " state=" +
+                           std::to_string((int)g_state));
     g_key_down[keycode] = down;
     updateModifiers();
 
@@ -1509,14 +1596,17 @@ void onKey(int keycode, bool down, bool grabbed)
     bool ext = false;
     if (!translateKey(keycode, vk, scan, ext)) {
         if (g_trace)
-            std::cerr << "[kvm-trace] key kc=" << keycode
-                      << " down=" << down << " unmapped\n";
+            mivaraStatErrWrite("[kvm-trace] key kc=" +
+                               std::to_string(keycode) + " down=" +
+                               std::to_string((int)down) + " unmapped");
         return;
     }
     if (g_trace)
-        std::cerr << "[kvm-trace] forward key kc=" << keycode
-                  << " down=" << down << " scan=" << scan
-                  << " ext=" << ext << "\n";
+        mivaraStatErrWrite("[kvm-trace] forward key kc=" +
+                           std::to_string(keycode) + " down=" +
+                           std::to_string((int)down) + " scan=" +
+                           std::to_string(scan) + " ext=" +
+                           std::to_string((int)ext));
     queueKey(down, vk, scan, ext);
 }
 
@@ -1643,16 +1733,21 @@ bool initX11(std::string &why)
         return false;
     }
     g_rev_ghost.attach(g_dpy);
+    const auto fail = [&](const char *msg) {
+        why = msg;
+        g_rev_ghost.detach();
+        XCloseDisplay(g_dpy);
+        g_dpy = nullptr;
+        return false;
+    };
     int event_base = 0, error_base = 0;
     if (!XQueryExtension(g_dpy, "XInputExtension", &g_xi_op, &event_base,
                          &error_base)) {
-        why = "X 服务器不支持 XInput2";
-        return false;
+        return fail("X 服务器不支持 XInput2");
     }
     int major = 2, minor = 2;
     if (XIQueryVersion(g_dpy, &major, &minor) != Success) {
-        why = "XInput2 版本过低";
-        return false;
+        return fail("XInput2 版本过低");
     }
 
     int xf_event = 0, xf_error = 0;
@@ -1840,7 +1935,9 @@ void drainLoop(kvm_sock_t sock, bool heartbeat,
             if (begin) {
                 g_rev.active = true;
                 g_rev.count = (int)ntohl(incoming.b);
-                g_rev.text_left = (int)ntohl(incoming.c);
+                const uint32_t nf = ntohl(incoming.c);
+                g_rev.text_left = nf > (uint32_t)kMaxDragTextFrames
+                                      ? kMaxDragTextFrames : (int)nf;
                 g_rev.name_ready = g_rev.text_left <= 0;
             }
         } else if (type == KVM_EV_DRAG_TEXT && g_reverse_ok) {
@@ -1860,31 +1957,27 @@ void drainLoop(kvm_sock_t sock, bool heartbeat,
             std::lock_guard<std::mutex> lk(g_rev.m);
             const int w = (int)ntohl(incoming.a);
             const int h = (int)ntohl(incoming.b);
-            const int frames = (int)ntohl(incoming.c);
+            const uint32_t frames = ntohl(incoming.c);
             g_rev.have_icon = false;
             g_rev.icon.clear();
             g_rev.icon_acc.clear();
             g_rev.icon_w = w;
             g_rev.icon_h = h;
             g_rev.icon_left = 0;
-            if (w > 0 && h > 0 && w <= 2048 && h <= 2048 &&
-                (uint64_t)w * (uint64_t)h <= 36864u &&
-                frames >= 0 && frames <= 12288) {
-                g_rev.icon_acc.reserve((size_t)w * (size_t)h * 4);
-                g_rev.icon_left = frames;
-                if (frames == 0) {
-                    g_rev.have_icon = true;
-                    ++g_rev.version;
-                }
+            size_t bytes = 0;
+            if (revDragImageOk(w, h, frames, bytes)) {
+                g_rev.icon_acc.reserve(bytes);
+                g_rev.icon_left = (int)frames;
             }
         } else if (type == KVM_EV_DRAG_ICON_DATA && g_reverse_ok &&
                    g_drag_icon_ok) {
             std::lock_guard<std::mutex> lk(g_rev.m);
             if (g_rev.icon_left > 0) {
-                revAppendLocked(incoming, g_rev.icon_acc);
+                const size_t need = (size_t)g_rev.icon_w *
+                                    (size_t)g_rev.icon_h * 4u;
+                revAppendLocked(incoming, g_rev.icon_acc, need);
                 if (--g_rev.icon_left == 0 &&
-                    g_rev.icon_acc.size() ==
-                        (size_t)g_rev.icon_w * (size_t)g_rev.icon_h * 4) {
+                    g_rev.icon_acc.size() == need) {
                     g_rev.icon = g_rev.icon_acc;
                     g_rev.have_icon = true;
                     ++g_rev.version;
@@ -1896,7 +1989,7 @@ void drainLoop(kvm_sock_t sock, bool heartbeat,
             int w = 0, h = 0, ox = 0, oy = 0;
             revDimOff(ntohl(incoming.a), w, ox);
             revDimOff(ntohl(incoming.b), h, oy);
-            const int frames = (int)ntohl(incoming.c);
+            const uint32_t frames = ntohl(incoming.c);
             g_rev.have_image = false;
             g_rev.image.clear();
             g_rev.image_acc.clear();
@@ -1905,24 +1998,20 @@ void drainLoop(kvm_sock_t sock, bool heartbeat,
             g_rev.img_ox = ox;
             g_rev.img_oy = oy;
             g_rev.image_left = 0;
-            if (w > 0 && h > 0 && w <= 2048 && h <= 2048 &&
-                (uint64_t)w * (uint64_t)h <= 36864u &&
-                frames >= 0 && frames <= 12288) {
-                g_rev.image_acc.reserve((size_t)w * (size_t)h * 4);
-                g_rev.image_left = frames;
-                if (frames == 0) {
-                    g_rev.have_image = true;
-                    ++g_rev.version;
-                }
+            size_t bytes = 0;
+            if (revDragImageOk(w, h, frames, bytes)) {
+                g_rev.image_acc.reserve(bytes);
+                g_rev.image_left = (int)frames;
             }
         } else if (type == KVM_EV_DRAG_IMAGE_DATA && g_reverse_ok &&
                    g_drag_image_ok) {
             std::lock_guard<std::mutex> lk(g_rev.m);
             if (g_rev.image_left > 0) {
-                revAppendLocked(incoming, g_rev.image_acc);
+                const size_t need = (size_t)g_rev.img_w *
+                                    (size_t)g_rev.img_h * 4u;
+                revAppendLocked(incoming, g_rev.image_acc, need);
                 if (--g_rev.image_left == 0 &&
-                    g_rev.image_acc.size() ==
-                        (size_t)g_rev.img_w * (size_t)g_rev.img_h * 4) {
+                    g_rev.image_acc.size() == need) {
                     g_rev.image = g_rev.image_acc;
                     g_rev.have_image = true;
                     ++g_rev.version;
@@ -2037,9 +2126,12 @@ int connectHandshake(const char *peer_ip, int peer_port, int side,
         if (first == KVM_MAGIC) {
             reply = KvmReply{};
             reply.magic = first_raw;
+            /* Read the version before the rest of the struct: an older target
+             * sends its shorter KvmReply and closes, so reading the current
+             * full size would report "incomplete reply" instead of the real
+             * version mismatch. */
             rv = kvmRecvAllPoll(sock, (char *)&reply + sizeof(uint32_t),
-                                sizeof(reply) - sizeof(uint32_t), running,
-                                35000);
+                                sizeof(uint32_t), running, 35000);
             if (rv <= 0) {
                 if (running.load())
                     emitStatError("拼接握手失败（对方应答不完整）");
@@ -2050,6 +2142,15 @@ int connectHandshake(const char *peer_ip, int peer_port, int side,
                 emitStatError("拼接协议版本不一致，请将两端更新到同一版本");
                 kvmClose(sock);
                 return KVM_RUN_PROTOCOL;
+            }
+            rv = kvmRecvAllPoll(sock, (char *)&reply + 2 * sizeof(uint32_t),
+                                sizeof(reply) - 2 * sizeof(uint32_t), running,
+                                35000);
+            if (rv <= 0) {
+                if (running.load())
+                    emitStatError("拼接握手失败（对方应答不完整）");
+                kvmClose(sock);
+                return KVM_RUN_TRANSPORT;
             }
             status = ntohl(reply.status);
             if (status == KVM_ERR_BUSY && attempt == 0) {
@@ -2147,7 +2248,8 @@ int connectHandshake(const char *peer_ip, int peer_port, int side,
         }
 
         reply = KvmReply{};
-        rv = kvmRecvAllPoll(sock, &reply, sizeof(reply), running, 35000);
+        rv = kvmRecvAllPoll(sock, &reply, 2 * sizeof(uint32_t), running,
+                            35000);
         if (rv <= 0) {
             if (running.load())
                 emitStatError("拼接授权后未收到会话参数");
@@ -2163,6 +2265,15 @@ int connectHandshake(const char *peer_ip, int peer_port, int side,
             emitStatError("拼接协议版本不一致，请将两端更新到同一版本");
             kvmClose(sock);
             return KVM_RUN_PROTOCOL;
+        }
+        rv = kvmRecvAllPoll(sock, (char *)&reply + 2 * sizeof(uint32_t),
+                            sizeof(reply) - 2 * sizeof(uint32_t), running,
+                            35000);
+        if (rv <= 0) {
+            if (running.load())
+                emitStatError("拼接授权后未收到会话参数");
+            kvmClose(sock);
+            return KVM_RUN_TRANSPORT;
         }
         status = ntohl(reply.status);
         if (status != KVM_OK) {
@@ -2210,7 +2321,14 @@ void resetSessionState(int side)
     g_loss_code = LOSS_NONE;
     g_loss_err = 0;
     g_ctrl_session_start = 0;
-    g_side_req.store(-1);
+    /* A side requested while waiting for consent or during a reconnect
+     * backoff is consumed here, before the hello goes out (the Windows
+     * controller does the same); later requests stay queued for the event
+     * loop. Storing -1 here used to drop the request permanently. */
+    const int queued_side = g_side_req.exchange(-1);
+    if (queued_side >= (int)KVM_SIDE_LEFT &&
+        queued_side <= (int)KVM_SIDE_BOTTOM)
+        side = queued_side;
     g_side = (side >= (int)KVM_SIDE_LEFT && side <= (int)KVM_SIDE_BOTTOM)
                  ? side : (int)KVM_SIDE_RIGHT;
     g_state = ControlState::Local;
@@ -2338,14 +2456,20 @@ int kvmRunController(const char *peer_ip, int peer_port, int side,
     std::thread drain(drainLoop, sock, heartbeat, std::cref(running));
 
     g_ctrl_session_start = kvmNowMs();
-    emitStat("event=start|mode=stitch|dst=" + std::string(peer_ip));
+    {
+        const std::string dev_id = replyDeviceIdHex(reply);
+        emitStat("event=start|mode=stitch|dst=" + std::string(peer_ip) +
+                 "|side=" + kvmSideKey(g_side) +
+                 (dev_id.empty() ? "" : "|dev_id=" + dev_id));
+    }
     emitStitchState("local");
-    std::cout << "Stitch controller active – peer desktop " << g_tgt_w << "x"
-              << g_tgt_h << " at (" << g_tgt_x0 << "," << g_tgt_y0 << ").\n"
-              << "Peer is on the " << kvmSideKey(g_side)
-              << ": push the cursor past that edge to control it "
-                 "(Ctrl+Alt+Shift+Q releases).\n"
-              << std::flush;
+    mivaraStatWrite("Stitch controller active – peer desktop " +
+                    std::to_string(g_tgt_w) + "x" + std::to_string(g_tgt_h) +
+                    " at (" + std::to_string(g_tgt_x0) + "," +
+                    std::to_string(g_tgt_y0) + ").");
+    mivaraStatWrite(std::string("Peer is on the ") + kvmSideKey(g_side) +
+                    ": push the cursor past that edge to control it "
+                    "(Ctrl+Alt+Shift+Q releases).");
 
     const int xfd = ConnectionNumber(g_dpy);
     while (running.load()) {

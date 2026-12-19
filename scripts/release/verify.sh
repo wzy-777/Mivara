@@ -36,6 +36,237 @@ asset_field() {
     | awk -F'\t' -v n="$1" -v f="$2" '$1 == n { print $f; exit }'
 }
 
+# Print "<version>\t<tag>" for a signed update manifest, or return non-zero
+# when the file is not a valid JSON object with string version/tag fields.
+# jq is not a required release-host tool, so a small awk JSON validator reads
+# the fields regardless of pretty-printing, whitespace, newlines or key order.
+manifest_identity() {
+  local f="$1" out ver tag extra raw_bytes clean_bytes
+  [ -f "$f" ] || return 1
+  # RFC 8259 requires UTF-8 and forbids raw U+0000 bytes. Check them before
+  # awk: command substitution below would silently drop NUL bytes (making a
+  # corrupt version look valid), and awk locale/byte handling varies.
+  raw_bytes="$(LC_ALL=C wc -c < "$f" 2>/dev/null)" || return 1
+  clean_bytes="$(LC_ALL=C tr -d '\000' < "$f" 2>/dev/null | LC_ALL=C wc -c)" \
+    || return 1
+  [ "$raw_bytes" -eq "$clean_bytes" ] || return 1
+  if command -v iconv >/dev/null 2>&1; then
+    LC_ALL=C iconv -f UTF-8 -t UTF-8 < "$f" >/dev/null 2>&1 || return 1
+  fi
+  out="$(LC_ALL=C awk '
+    BEGIN {
+      for (i = 1; i < 32; i++) ctrl[sprintf("%c", i)] = 1
+      for (i = 1; i < 256; i++) ord[sprintf("%c", i)] = i
+      pos = 1
+    }
+    { text = text $0 "\n" }
+    function fail(msg) {
+      exit 1
+    }
+    function valid_utf8(   i, c, b, need, lo, hi, k, c2) {
+      for (i = 1; i <= n; i++) {
+        c = substr(text, i, 1)
+        b = (c in ord) ? ord[c] : 0
+        if (b < 128) continue
+        if (b >= 194 && b <= 223) { need = 1; lo = 128; hi = 191 }
+        else if (b == 224) { need = 2; lo = 160; hi = 191 }
+        else if (b >= 225 && b <= 236) { need = 2; lo = 128; hi = 191 }
+        else if (b == 237) { need = 2; lo = 128; hi = 159 }
+        else if (b >= 238 && b <= 239) { need = 2; lo = 128; hi = 191 }
+        else if (b == 240) { need = 3; lo = 144; hi = 191 }
+        else if (b >= 241 && b <= 243) { need = 3; lo = 128; hi = 191 }
+        else if (b == 244) { need = 3; lo = 128; hi = 143 }
+        else return 0
+        if (i + need > n) return 0
+        c2 = substr(text, i + 1, 1)
+        b = (c2 in ord) ? ord[c2] : 0
+        if (b < lo || b > hi) return 0
+        for (k = 2; k <= need; k++) {
+          c2 = substr(text, i + k, 1)
+          b = (c2 in ord) ? ord[c2] : 0
+          if (b < 128 || b > 191) return 0
+        }
+        i += need
+      }
+      return 1
+    }
+    function skipws(   c) {
+      while (pos <= n) {
+        c = substr(text, pos, 1)
+        if (c == " " || c == "\t" || c == "\r" || c == "\n") pos++
+        else break
+      }
+    }
+    function hexval(h,   k, d, v) {
+      v = 0
+      for (k = 1; k <= 4; k++) {
+        d = index("0123456789abcdef", tolower(substr(h, k, 1))) - 1
+        if (d < 0) return -1
+        v = v * 16 + d
+      }
+      return v
+    }
+    function parse_string(   c, e, cp, lo, out) {
+      pos++
+      out = ""
+      while (pos <= n) {
+        c = substr(text, pos, 1)
+        if (c == "\"") { pos++; return out }
+        if (ctrl[c]) fail("raw control character in string")
+        if (c == "\\") {
+          pos++
+          if (pos > n) fail("dangling escape")
+          e = substr(text, pos, 1)
+          if (e == "\"" || e == "\\" || e == "/") { out = out e; pos++ }
+          else if (e == "b" || e == "f" || e == "n" || e == "r" || e == "t") {
+            out = out "?"
+            pos++
+          } else if (e == "u") {
+            if (pos + 4 > n) fail("truncated unicode escape")
+            cp = hexval(substr(text, pos + 1, 4))
+            if (cp < 0) fail("invalid unicode escape")
+            pos += 5
+            if (cp >= 55296 && cp <= 56319) {
+              if (pos + 5 > n || substr(text, pos, 2) != "\\u")
+                fail("unpaired high surrogate")
+              lo = hexval(substr(text, pos + 2, 4))
+              if (lo < 56320 || lo > 57343) fail("invalid low surrogate")
+              pos += 6
+              out = out "?"
+            } else if (cp >= 56320 && cp <= 57343) {
+              fail("unpaired low surrogate")
+            } else if (cp >= 32 && cp <= 126) {
+              out = out sprintf("%c", cp)
+            } else {
+              out = out "?"
+            }
+          } else {
+            fail("invalid escape")
+          }
+          continue
+        }
+        out = out c
+        pos++
+      }
+      fail("unterminated string")
+    }
+    function isdigit(c) {
+      if (length(c) != 1) return 0
+      return index("0123456789", c) > 0
+    }
+    function parse_literal(lit) {
+      if (substr(text, pos, length(lit)) != lit) fail("invalid literal")
+      pos += length(lit)
+    }
+    function parse_number(   c) {
+      if (substr(text, pos, 1) == "-") pos++
+      c = substr(text, pos, 1)
+      if (c == "0") {
+        pos++
+      } else if (c != "" && index("123456789", c) > 0) {
+        pos++
+        while (isdigit(substr(text, pos, 1))) pos++
+      } else {
+        fail("invalid number")
+      }
+      if (substr(text, pos, 1) == ".") {
+        pos++
+        if (!isdigit(substr(text, pos, 1))) fail("invalid fraction")
+        while (isdigit(substr(text, pos, 1))) pos++
+      }
+      c = substr(text, pos, 1)
+      if (c == "e" || c == "E") {
+        pos++
+        c = substr(text, pos, 1)
+        if (c == "+" || c == "-") pos++
+        if (!isdigit(substr(text, pos, 1))) fail("invalid exponent")
+        while (isdigit(substr(text, pos, 1))) pos++
+      }
+    }
+    function parse_value(depth,   c) {
+      skipws()
+      if (pos > n) fail("unexpected end of JSON")
+      c = substr(text, pos, 1)
+      if (c == "{") { parse_object(depth + 1); return }
+      if (c == "[") { parse_array(depth + 1); return }
+      if (c == "\"") { parse_string(); return }
+      if (c == "t") { parse_literal("true"); return }
+      if (c == "f") { parse_literal("false"); return }
+      if (c == "n") { parse_literal("null"); return }
+      if (c == "-" || isdigit(c)) { parse_number(); return }
+      fail("unexpected character")
+    }
+    function parse_object(depth,   k, c, v) {
+      pos++
+      skipws()
+      if (pos <= n && substr(text, pos, 1) == "}") { pos++; return }
+      for (;;) {
+        skipws()
+        if (pos > n || substr(text, pos, 1) != "\"") fail("expected object key")
+        k = parse_string()
+        skipws()
+        if (pos > n || substr(text, pos, 1) != ":") fail("expected colon")
+        pos++
+        skipws()
+        if (depth == 1 && (k == "version" || k == "tag")) {
+          if (k == "version") top_version = ""
+          else top_tag = ""
+          if (pos <= n && substr(text, pos, 1) == "\"") {
+            v = parse_string()
+            if (k == "version") top_version = v
+            else top_tag = v
+          } else {
+            parse_value(depth)
+          }
+        } else {
+          parse_value(depth)
+        }
+        skipws()
+        if (pos > n) fail("unclosed object")
+        c = substr(text, pos, 1)
+        if (c == ",") { pos++; continue }
+        if (c == "}") { pos++; return }
+        fail("expected comma or closing brace")
+      }
+    }
+    function parse_array(depth,   c) {
+      pos++
+      skipws()
+      if (pos <= n && substr(text, pos, 1) == "]") { pos++; return }
+      for (;;) {
+        parse_value(depth)
+        skipws()
+        if (pos > n) fail("unclosed array")
+        c = substr(text, pos, 1)
+        if (c == ",") { pos++; continue }
+        if (c == "]") { pos++; return }
+        fail("expected comma or closing bracket")
+      }
+    }
+    END {
+      n = length(text)
+      if (!valid_utf8()) fail("invalid UTF-8")
+      skipws()
+      if (pos > n) fail("empty JSON")
+      if (substr(text, pos, 1) != "{") fail("top-level JSON value is not an object")
+      parse_object(1)
+      skipws()
+      if (pos <= n) fail("trailing data after JSON")
+      if (top_version == "" || top_tag == "") exit 1
+      printf "%s\t%s\n", top_version, top_tag
+    }
+  ' "$f" 2>/dev/null)" || return 1
+  case "$out" in
+    ''|*$'\n'*|*$'\r'*) return 1 ;;
+  esac
+  IFS=$'\t' read -r ver tag extra <<< "$out"
+  [ -n "$ver" ] && [ -n "$tag" ] && [ -z "$extra" ] || return 1
+  case "$ver$tag" in
+    *[!A-Za-z0-9._+-]*) return 1 ;;
+  esac
+  printf '%s\t%s\n' "$ver" "$tag"
+}
+
 verify_release() {
   : "${VER:?}" "${TAG:?}" "${HASH:?}"
   step "线上校验"
@@ -97,15 +328,29 @@ verify_release() {
   fi
 
   # Signed update manifest. Required whenever this release was built with it;
-  # older releases and --no-manifest runs simply do not have it.
+  # older releases and --no-manifest runs simply do not have it. dist/ is not
+  # cleaned between versions, so a leftover latest.json from a previous release
+  # must not make us expect this version's manifest on GitHub.
   MANIFEST_CURRENT=0
+  MANIFEST_DIGEST=""
+  SIG_DIGEST=""
   if [ -f dist/latest.json ]; then
-    MANIFEST_CURRENT=1
-    for a in latest.json latest.json.minisig; do
-      [ -n "$(asset_field "$a" 1)" ] \
-        || die "Release 缺少资产: $a（现有: $ASSETS）"
-    done
-    ok "签名更新清单已上传: latest.json + latest.json.minisig"
+    manifest_info=""
+    manifest_info="$(manifest_identity dist/latest.json)" \
+      || die "dist/latest.json 无法解析（JSON 损坏，或缺少合法的 version/tag 字段）"
+    IFS=$'\t' read -r manifest_ver manifest_tag <<< "$manifest_info"
+    if [ "$manifest_ver" = "$VER" ] && [ "$manifest_tag" = "$TAG" ]; then
+      MANIFEST_CURRENT=1
+      [ -f dist/latest.json.minisig ] \
+        || die "缺少 dist/latest.json.minisig（dist/latest.json 属于 $VER）"
+      for a in latest.json latest.json.minisig; do
+        [ -n "$(asset_field "$a" 1)" ] \
+          || die "Release 缺少资产: $a（现有: $ASSETS）"
+      done
+      ok "签名更新清单已上传: latest.json + latest.json.minisig"
+    else
+      warn "dist/latest.json 属于 ${manifest_ver:-未知} / ${manifest_tag:-未知}，不是 $VER / $TAG，跳过签名更新清单校验"
+    fi
   else
     warn "dist/latest.json 不存在，跳过签名更新清单校验"
   fi
@@ -149,6 +394,32 @@ verify_release() {
         || die "SHA256SUMS-linux.txt 的服务端摘要不符（$LINUX_SUMS_DIGEST ≠ sha256:$LINUX_SUMS_HASH）"
     else
       DIGEST_OK=0
+    fi
+  fi
+
+  # The manifest digests are part of the server-digest gate: --no-verify-download
+  # returns early and must not report success when either digest is missing, and
+  # a tampered/old manifest must be caught even without downloading it.
+  if [ "$MANIFEST_CURRENT" = 1 ]; then
+    MANIFEST_DIGEST="$(asset_field latest.json 3)"
+    SIG_DIGEST="$(asset_field latest.json.minisig 3)"
+    MANIFEST_LOCAL_HASH="$(sha256sum dist/latest.json | awk '{print $1}')"
+    SIG_LOCAL_HASH="$(sha256sum dist/latest.json.minisig | awk '{print $1}')"
+    if [ -n "$MANIFEST_DIGEST" ]; then
+      [ "$MANIFEST_DIGEST" = "sha256:$MANIFEST_LOCAL_HASH" ] \
+        || die "latest.json 的服务端摘要不符（$MANIFEST_DIGEST ≠ sha256:$MANIFEST_LOCAL_HASH）"
+    else
+      DIGEST_OK=0
+    fi
+    if [ -n "$SIG_DIGEST" ]; then
+      [ "$SIG_DIGEST" = "sha256:$SIG_LOCAL_HASH" ] \
+        || die "latest.json.minisig 的服务端摘要不符（$SIG_DIGEST ≠ sha256:$SIG_LOCAL_HASH）"
+    else
+      DIGEST_OK=0
+    fi
+    if [ -x "$UPD_SIGN_BIN" ]; then
+      "$UPD_SIGN_BIN" verify dist/latest.json dist/latest.json.minisig >/dev/null \
+        || die "本地 latest.json 的签名校验失败"
     fi
   fi
 
@@ -204,18 +475,6 @@ verify_release() {
   fi
 
   if [ "$MANIFEST_CURRENT" = 1 ]; then
-    MANIFEST_DIGEST="$(asset_field latest.json 3)"
-    SIG_DIGEST="$(asset_field latest.json.minisig 3)"
-    MANIFEST_LOCAL_HASH="$(sha256sum dist/latest.json | awk '{print $1}')"
-    SIG_LOCAL_HASH="$(sha256sum dist/latest.json.minisig | awk '{print $1}')"
-    if [ -n "$MANIFEST_DIGEST" ]; then
-      [ "$MANIFEST_DIGEST" = "sha256:$MANIFEST_LOCAL_HASH" ] \
-        || die "latest.json 的服务端摘要不符（$MANIFEST_DIGEST ≠ sha256:$MANIFEST_LOCAL_HASH）"
-    fi
-    if [ -n "$SIG_DIGEST" ]; then
-      [ "$SIG_DIGEST" = "sha256:$SIG_LOCAL_HASH" ] \
-        || die "latest.json.minisig 的服务端摘要不符（$SIG_DIGEST ≠ sha256:$SIG_LOCAL_HASH）"
-    fi
     if curl_net -fsSL -o "$TMP/latest.json" \
          "$REPO_URL/releases/download/$TAG/latest.json" &&
        curl_net -fsSL -o "$TMP/latest.json.minisig" \
@@ -253,6 +512,18 @@ verify_release() {
     warn "本机无法直接下载固定名安装包；服务端摘要已校验，下载复验跳过"
   else
     die "从固定名永久直链下载失败，且服务端没有摘要可校验"
+  fi
+
+  if curl_net -fsSL -o "$TMP/Mivara-Setup-$VER.exe" \
+       "$REPO_URL/releases/download/$TAG/Mivara-Setup-$VER.exe"; then
+    DL_HASH="$(sha256sum "$TMP/Mivara-Setup-$VER.exe" | awk '{print $1}')"
+    [ "$DL_HASH" = "$HASH" ] \
+      || die "下载回来的 Mivara-Setup-$VER.exe 哈希不符（线上 $DL_HASH ≠ 本地 $HASH）"
+    ok "版本名安装包下载复验通过"
+  elif [ -n "$(asset_field "Mivara-Setup-$VER.exe" 3)" ]; then
+    warn "本机无法直接下载版本名安装包；服务端摘要已校验，下载复验跳过"
+  else
+    die "下载 Mivara-Setup-$VER.exe 失败，且服务端没有摘要可校验"
   fi
 
   # Linux assets are small compared with the Windows installer; --verify-download

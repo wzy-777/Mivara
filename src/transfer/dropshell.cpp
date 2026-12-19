@@ -462,9 +462,15 @@ std::wstring dropStagingRoot(uint32_t transfer_id)
 {
     const std::wstring base = dropStagingBase();
     if (base.empty()) return std::wstring();
+    /* Per-process subtree: a same-user receiver (8085) and controller (8087)
+     * share Drop\, and startup cleanup must never touch the other process's
+     * live transfer. */
+    const std::wstring owner = base + L"\\" +
+                               std::to_wstring(GetCurrentProcessId());
+    if (!makeDirs(owner)) return std::wstring();
     static volatile LONG seq = 0;
     const LONG n = InterlockedIncrement(&seq);
-    const std::wstring root = base + L"\\" + std::to_wstring(transfer_id) +
+    const std::wstring root = owner + L"\\" + std::to_wstring(transfer_id) +
                               L"-" + std::to_wstring(GetTickCount64()) +
                               L"-" + std::to_wstring((long long)n);
     return makeDirs(root) ? root : std::wstring();
@@ -848,8 +854,18 @@ bool waitOverlapped(HANDLE h, OVERLAPPED &ov, DWORD &transferred)
 {
     for (;;) {
         if (g_helper.stop.load()) {
+            /* CancelIoEx only requests cancellation; the I/O manager still
+             * writes the IRP result into ov and signals hEvent asynchronously.
+             * The caller closes hEvent and destroys this stack OVERLAPPED (and
+             * the read buffer) on return, so wait for that completion. For a
+             * local pipe the cancel completes promptly; dropHelperStop also
+             * cancels both pipe handles before joining, so this cannot wedge
+             * teardown. */
             CancelIoEx(h, &ov);
-            WaitForSingleObject(ov.hEvent, 1000);
+            if (WaitForSingleObject(ov.hEvent, INFINITE) == WAIT_OBJECT_0) {
+                DWORD ignored = 0;
+                GetOverlappedResult(h, &ov, &ignored, FALSE);
+            }
             return false;
         }
         const DWORD w = WaitForSingleObject(ov.hEvent, 50);
@@ -873,7 +889,16 @@ bool writeLine(const std::string &line)
         if (WaitForSingleObject(ov.hEvent, 2000) == WAIT_OBJECT_0)
             ok = GetOverlappedResult(g_helper.ctl, &ov, &wrote, FALSE);
         else {
+            /* CancelIoEx only requests cancellation; the I/O manager may
+             * still reference ov, its event and `line` until the IRP
+             * completes. Wait for that completion before returning so the
+             * stack OVERLAPPED and the caller's buffer are never freed while
+             * the kernel can still write to them. */
             CancelIoEx(g_helper.ctl, &ov);
+            if (WaitForSingleObject(ov.hEvent, INFINITE) == WAIT_OBJECT_0) {
+                DWORD cancelled = 0;
+                GetOverlappedResult(g_helper.ctl, &ov, &cancelled, FALSE);
+            }
             ok = FALSE;
         }
     }
@@ -1344,6 +1369,13 @@ void dropHelperStop()
      * notice the stop flag and cancel its pending overlapped I/O before the
      * handles are closed underneath it. */
     if (g_helper.ctl != INVALID_HANDLE_VALUE) writeLine("QUIT\n");
+    /* Cancel anything still pending on both pipes too: CancelIoEx is
+     * asynchronous, so this guarantees the reader's connect/read completion
+     * (see waitOverlapped) arrives promptly and stop stays bounded. */
+    if (g_helper.pipe != INVALID_HANDLE_VALUE)
+        CancelIoEx(g_helper.pipe, nullptr);
+    if (g_helper.ctl != INVALID_HANDLE_VALUE)
+        CancelIoEx(g_helper.ctl, nullptr);
     if (g_helper.reader.joinable()) {
         if (g_helper.reader.get_id() != std::this_thread::get_id())
             g_helper.reader.join();

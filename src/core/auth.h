@@ -56,7 +56,9 @@ void mivaraHmacSha256(const uint8_t *key, size_t key_len,
 
 /** PBKDF2-HMAC-SHA256 with a 32-byte derived key (RFC 8018).
  *  Raw primitive: it does NOT normalise the password. Password-derived keys
- *  must go through `mivaraPasswordKey` so the case-folding rule is shared. */
+ *  must go through `mivaraPasswordKey` so the case-folding rule is shared.
+ *  Any salt length is accepted; `iterations` must be >= 1 (0 fails closed and
+ *  writes 32 zero bytes). */
 void mivaraPbkdf2Sha256(const void *password, size_t pw_len,
                         const uint8_t *salt, size_t salt_len,
                         uint32_t iterations, uint8_t out[32]);
@@ -145,6 +147,8 @@ enum MivaraAuthPurpose : uint8_t {
 
 void mivaraAuthPurposeKey(const uint8_t record[32], MivaraAuthPurpose purpose,
                           uint8_t out[32]);
+/** Build the proof over the complete `bound` input (any length; never
+ *  truncated). Callers pass the exact wire bytes of the handshake request. */
 void mivaraAuthProof(const uint8_t record[32], MivaraAuthPurpose purpose,
                      const uint8_t nonce[32], const void *bound,
                      size_t bound_len, uint8_t out[32]);

@@ -10,8 +10,9 @@
  * Wire format (ALL uint32 in network byte order, little structs packed):
  *
  *   controller → target : KvmHello  (16 bytes)
- *   target → controller : KvmReply  (32 bytes, includes the target's
- *                         virtual-desktop metrics and the verdict)
+ *   target → controller : KvmReply  (48 bytes, includes the target's
+ *                         virtual-desktop metrics, the verdict and the
+ *                         target's persistent random 16-byte device id)
  *   controller → target : KvmEvent  (16 bytes, repeated)
  *
  * After a KVM_FEATURE_HEARTBEAT negotiation, PING/PONG events travel in both
@@ -90,7 +91,7 @@
  * the second connection is refused as busy. */
 #define KVM_PORT    8084
 #define KVM_MAGIC   0x4D564B31u   /* 'MVK1' on the wire */
-#define KVM_VERSION 2u
+#define KVM_VERSION 3u
 #define KVM_FEATURE_HEARTBEAT 1u  /* KvmHello.reserved[1] / KvmReply.reserved */
 /* Heartbeat cadence. A stitch link is silent whenever the user is idle, so
  * liveness has to be probed. Keep the deadline at three missed beats: a link
@@ -208,7 +209,8 @@ struct KvmReply {
     int32_t  screen_y;
     uint32_t screen_w;        /* virtual-desktop size (physical pixels)     */
     uint32_t screen_h;
-    uint32_t reserved;
+    uint32_t reserved;        /* echoed KVM_FEATURE_* bits                  */
+    uint8_t  device_id[16];   /* target's persistent random id; 0 = none    */
 };
 
 struct KvmEvent {
@@ -220,7 +222,7 @@ struct KvmEvent {
 #pragma pack(pop)
 
 static_assert(sizeof(KvmHello) == 16, "KvmHello must be 16 bytes");
-static_assert(sizeof(KvmReply) == 32, "KvmReply must be 32 bytes");
+static_assert(sizeof(KvmReply) == 48, "KvmReply must be 48 bytes");
 static_assert(sizeof(KvmEvent) == 16, "KvmEvent must be 16 bytes");
 
 /* ── authorization hooks ───────────────────────────────────────────────────
@@ -265,6 +267,9 @@ struct KvmTargetAuth {
      *  it to admit its 8088 clipboard channel from the same peer. Optional;
      *  set once before the listener thread starts. */
     void (*session_notify)(const char *ip, int active, void *ctx) = nullptr;
+    /** Persistent random 16-byte device id advertised in the KVM reply so the
+     *  controller's history groups the target across IP changes. Zero = none. */
+    uint8_t device_id[16] = {};
 };
 
 /** Real startup result of the 8084 listener: state 0 = starting, 1 =
