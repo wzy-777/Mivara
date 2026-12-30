@@ -1,0 +1,40 @@
+#files to ignore
+
+receiver
+sender
+app
+*.txt
+
+#folders to ignore:
+build/
+.vscode/
+.mimocode/
+.playwright-cli/
+/tmp/
+
+#stats files
+*.json
+
+# local Claude Code state (never commit)
+.claude/settings.local.json
+CLAUDE.local.md
+
+# personal development notes (kept locally, not tracked)
+docs/agents/
+
+# test code and diagnostics
+test/
+
+# build outputs + runtime DLL closure (bin/ holds binaries and DLLs)
+/bin/
+/dist/
+
+# large vendor binaries (over GitHub size limit, download separately)
+vdd/VDD Control.exe
+vdd/VDD Control.pdb
+vdd/vdd.zip
+
+# update-signing material: the secret key must never be committed
+update-signing.key
+*.minisig
+

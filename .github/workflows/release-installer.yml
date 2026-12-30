@@ -1,0 +1,131 @@
+# ============================================================================
+# Mivara – build the Windows release installer in CI
+# ============================================================================
+# Why CI:
+#   - reproducible release builds with the portable flag set
+#     (OPT_FLAGS="-O3 -march=x86-64 -flto"; the makefile now defaults to
+#     portable flags and writes bin/portable.stamp, which installer/Mivara.iss
+#     requires — a NATIVE=1/custom -march build cannot be packaged, because
+#     e.g. AVX-512 instructions crash older CPU with STATUS_ILLEGAL_INSTRUCTION);
+#   - the release artifacts are currently not code-signed; see
+#     CODE_SIGNING_POLICY.md. The workflow only produces the unsigned installer.
+#
+# What it does: MSYS2 (MinGW64) build → Inno Setup packaging →
+#   dist/Mivara-Setup-<version>.exe, its fixed-name copy dist/Mivara-Setup.exe
+#   and dist/SHA256SUMS.txt uploaded as one workflow artifact.
+#   Publishing stays a manual/scripted step: release.sh (or publish-release.yml)
+#   uploads ALL THREE files to the public distribution repository
+#   wzy-777/Mivara-Releases (the updater's in-app install is fail-closed
+#   without SHA256SUMS.txt), creates the release there, and mirrors it to Gitee.
+#
+# Actions storage: the private source repository gets only 500 MB of Actions
+# storage on the free plan, while one release's artifacts are ~440 MB. The
+# artifact is therefore kept for 1 day only (publish-release.yml deletes it
+# right after publishing), and the MSYS2 package cache is disabled so its
+# ~100 MB cache cannot push a release over the quota.
+#
+# ============================================================================
+
+name: Release installer
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-installer:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup MSYS2 (MinGW64) and build dependencies
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          # Disabled: the cache is ~100 MB and counts against the same 500 MB
+          # Actions storage quota as the release artifacts (private repo).
+          cache: false
+          install: >-
+            make
+            curl
+            unzip
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-pkgconf
+
+      - name: Install SDL2 and SDL2_ttf
+        run: |
+          # The MSYS2 mirror can lag behind package renames (SDL2_ttf -> sdl2-ttf).
+          # Try the repository first, then install the pinned package archives.
+          if pacman -S --noconfirm --needed mingw-w64-x86_64-SDL2 mingw-w64-x86_64-sdl2-ttf; then
+            exit 0
+          fi
+          if pacman -S --noconfirm --needed mingw-w64-x86_64-SDL2 mingw-w64-x86_64-SDL2_ttf; then
+            exit 0
+          fi
+          pacman -U --noconfirm \
+            https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-SDL2-2.32.10-1-any.pkg.tar.zst \
+            https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-SDL2_ttf-2.24.0-1-any.pkg.tar.zst
+
+      - name: Fetch pinned LGPL FFmpeg shared build
+        run: |
+          export OS=Windows_NT
+          bash scripts/release/fetch-ffmpeg.sh
+
+      - name: Build (portable release flags)
+        run: |
+          export OS=Windows_NT   # the makefile's Windows branch is keyed on $(OS)
+          make clean
+          make OPT_FLAGS="-O3 -march=x86-64 -flto"
+          make check
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
+
+      - name: Package installer
+        shell: pwsh
+        run: |
+          $iscc = Get-ChildItem "C:\Program Files (x86)\Inno Setup*\ISCC.exe" |
+                  Select-Object -First 1 -ExpandProperty FullName
+          & $iscc "installer\Mivara.iss"
+          # The fixed-name copy is what the in-app updater downloads and what
+          # the README "latest installer" badge points at; produce it here so a
+          # maintainer never has to remember to make it by hand.
+          $setup = Get-ChildItem dist -Filter "Mivara-Setup-*.exe" | Select-Object -First 1
+          if (-not $setup) { throw "no installer found in dist/" }
+          Copy-Item $setup.FullName "dist/Mivara-Setup.exe" -Force
+          Get-ChildItem dist -Filter *.exe | Format-Table Name, Length
+
+      - name: Generate SHA256SUMS for the in-app updater
+        shell: pwsh
+        run: |
+          # The GUI updater downloads Mivara-Setup.exe and refuses to run it
+          # in-app unless SHA256SUMS.txt in the same release carries a matching
+          # sha256sum-style line for that file name. ATTACH THIS FILE TO EVERY
+          # RELEASE (see the release checklist in AGENTS.md).
+          $setup = Get-ChildItem dist -Filter "Mivara-Setup-*.exe" | Select-Object -First 1
+          if (-not $setup) { throw "no installer found in dist/" }
+          $hash = (Get-FileHash $setup.FullName -Algorithm SHA256).Hash.ToLower()
+          $lines = @("$hash  $($setup.Name)", "$hash  Mivara-Setup.exe")
+          [IO.File]::WriteAllText("$PWD/dist/SHA256SUMS.txt", ($lines -join "`n") + "`n")
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: Upload installer
+        id: upload-unsigned-artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: installer-unsigned
+          path: |
+            dist/Mivara-Setup-*.exe
+            dist/Mivara-Setup.exe
+            dist/SHA256SUMS.txt
+          # Temporary transfer copy; publish-release.yml deletes it after
+          # publishing, and this bounds its life if a build is abandoned.
+          retention-days: 1

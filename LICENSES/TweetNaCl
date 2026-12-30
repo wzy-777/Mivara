@@ -1,0 +1,11 @@
+TweetNaCl (20140427)
+https://tweetnacl.cr.yp.to/
+
+TweetNaCl is released into the public domain by its authors
+(Daniel J. Bernstein, Bernard van Gastel, Wesley Janssen,
+Tanja Lange, Peter Schwabe and Sjaak Smetsers).
+
+This file is a verbatim copy of the upstream tweetnacl.c / tweetnacl.h
+(2014-04-27), except that the build supplies the `randombytes` symbol
+from the application; only the Ed25519 verification path is used by
+Mivara at runtime.

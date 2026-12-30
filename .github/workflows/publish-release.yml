@@ -1,0 +1,264 @@
+# ============================================================================
+# Mivara – publish a release from CI artifacts
+# ============================================================================
+# Why this exists: the Windows installer and the Linux packages are already
+# built as workflow artifacts, but release.sh normally downloads them to the
+# maintainer's machine and uploads them again. On a slow or filtered link that
+# second transfer is the bottleneck. This workflow downloads both artifacts on
+# the runner, verifies every checksum and fixed-name copy, creates a DRAFT
+# release in the public distribution repository (wzy-777/Mivara-Releases) with
+# all fourteen assets (including the signed manifest), publishes it, and then
+# mirrors the same assets/manifest to the Gitee distribution repository. The
+# Windows artifact is the `installer-unsigned` artifact from
+# release-installer.yml (builds are currently unsigned; see
+# CODE_SIGNING_POLICY.md).
+#
+# Secrets required in the source repository:
+#   DIST_GITHUB_TOKEN – token with Contents: Read and write on
+#                       wzy-777/Mivara-Releases
+#   GITEE_TOKEN       – Gitee personal access token (projects scope)
+#
+# Dispatch from main with:
+#   version, installer_run_id, linux_run_id,
+#   notes_b64 (base64 of the Markdown body; use @@WINDOWS_SHA@@ as the
+#   installer-hash placeholder),
+#   manifest_b64 + manifest_sig_b64 (base64 of the dist/latest.json and
+#   dist/latest.json.minisig produced by scripts/release/manifest.sh; the
+#   runner verifies them with the pinned public key before uploading).
+#
+# The checkout uses the release tag, so scripts/release/linux.sh and the
+# version files are exactly the released source. release.sh remains the
+# one-shot local path; this workflow only publishes to the distribution repos.
+#
+# After a successful publish the `cleanup` job deletes the source workflow
+# artifacts: they are temporary transfer copies and count against the private
+# repo's 500 MB Actions storage quota (the build workflows also cap them at
+# 1 day, which is the fallback when publishing is abandoned).
+# ============================================================================
+
+name: Publish release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version X.Y.Z (without the v)"
+        required: true
+      installer_run_id:
+        description: "release-installer.yml run id"
+        required: true
+      linux_run_id:
+        description: "release-linux.yml run id"
+        required: true
+      notes_b64:
+        description: "base64(Markdown body); @@WINDOWS_SHA@@ is replaced"
+        required: true
+      manifest_b64:
+        description: "base64(dist/latest.json) from scripts/release/manifest.sh"
+        required: true
+      manifest_sig_b64:
+        description: "base64(dist/latest.json.minisig)"
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      VER: ${{ inputs.version }}
+      RELEASE_REPO: wzy-777/Mivara-Releases
+      RELEASE_GITEE_OWNER: Zhiyuan_WZY
+      RELEASE_GITEE_REPO: Mivara-Releases
+    steps:
+      - name: Checkout the release tag
+        uses: actions/checkout@v7
+        with:
+          ref: v${{ inputs.version }}
+
+      - name: Check distribution token
+        env:
+          DIST_GITHUB_TOKEN: ${{ secrets.DIST_GITHUB_TOKEN }}
+        run: |
+          set -eu
+          if [ -z "${DIST_GITHUB_TOKEN:-}" ]; then
+            echo "::error::DIST_GITHUB_TOKEN 未配置（需要 $RELEASE_REPO 的 Contents: Read and write）"
+            exit 1
+          fi
+
+      - name: Download both artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          mkdir -p dist/win dist/linux-ci
+          installer_artifact=installer-unsigned
+          echo "installer artifact: $installer_artifact"
+          gh run download "${{ inputs.installer_run_id }}" --name "$installer_artifact" -D dist/win
+          gh run download "${{ inputs.linux_run_id }}" --name linux-packages -D dist/linux-ci
+          find dist/win dist/linux-ci -maxdepth 3 -type f | sort
+
+      - name: Verify and stage assets
+        env:
+          NOTES_B64: ${{ inputs.notes_b64 }}
+          MANIFEST_B64: ${{ inputs.manifest_b64 }}
+          MANIFEST_SIG_B64: ${{ inputs.manifest_sig_b64 }}
+        run: |
+          set -eu
+          find dist/win -type f -name "Mivara-Setup-$VER.exe" -exec cp -f {} dist/ \;
+          find dist/win -type f -name 'Mivara-Setup.exe' -exec cp -f {} dist/ \;
+          find dist/win -type f -name 'SHA256SUMS.txt' -exec cp -f {} dist/ \;
+          find dist/linux-ci -type f \
+            \( -name 'Mivara-linux-*' -o -name 'mivara_*.deb' -o -name 'SHA256SUMS-linux.txt' \) \
+            -exec cp -f {} dist/ \;
+
+          ( cd dist && sha256sum -c SHA256SUMS.txt )
+          ( cd dist && sha256sum -c SHA256SUMS-linux.txt )
+          cmp -s "dist/Mivara-Setup-$VER.exe" dist/Mivara-Setup.exe
+          cmp -s "dist/Mivara-linux-x86_64-$VER.tar.gz" dist/Mivara-linux-x86_64.tar.gz
+          cmp -s "dist/mivara_${VER}_amd64.deb" dist/Mivara-linux-amd64.deb
+          cmp -s "dist/Mivara-linux-aarch64-$VER.tar.gz" dist/Mivara-linux-aarch64.tar.gz
+          cmp -s "dist/mivara_${VER}_arm64.deb" dist/Mivara-linux-arm64.deb
+
+          printf '%s' "$MANIFEST_B64" | base64 -d > dist/latest.json
+          printf '%s' "$MANIFEST_SIG_B64" | base64 -d > dist/latest.json.minisig
+          make -s sign-tool
+          bin/upd_sign verify dist/latest.json dist/latest.json.minisig \
+            || { echo "latest.json signature verification failed" >&2; exit 1; }
+          jq -e --arg v "$VER" '.version == $v and .tag == ("v" + $v) and .schema == 1' \
+            dist/latest.json >/dev/null
+          check_manifest_asset() {
+            local key="$1" file="$2" sha size
+            sha="$(jq -r --arg k "$key" '.platforms[$k].sha256 // empty' dist/latest.json)"
+            size="$(jq -r --arg k "$key" '.platforms[$k].size // empty' dist/latest.json)"
+            [ "$sha" = "$(sha256sum "$file" | awk '{print $1}')" ] \
+              || { echo "manifest sha mismatch for $key" >&2; exit 1; }
+            [ "$size" = "$(stat -c %s "$file")" ] \
+              || { echo "manifest size mismatch for $key" >&2; exit 1; }
+          }
+          check_manifest_asset windows-x86_64 dist/Mivara-Setup.exe
+          check_manifest_asset linux-x86_64 dist/Mivara-linux-x86_64.tar.gz
+          check_manifest_asset linux-aarch64 dist/Mivara-linux-aarch64.tar.gz
+          check_manifest_asset linux-amd64-deb dist/Mivara-linux-amd64.deb
+          check_manifest_asset linux-arm64-deb dist/Mivara-linux-arm64.deb
+
+          printf '%s' "$NOTES_B64" | base64 -d > notes.md
+          winsha="$(awk '{print $1; exit}' dist/SHA256SUMS.txt)"
+          sed -i "s/@@WINDOWS_SHA@@/$winsha/" notes.md
+
+          # Reuse the release-note generator so the Linux table and install
+          # hint match release.sh exactly.
+          source scripts/release/linux.sh
+          linux_update_notes notes.md "$VER"
+
+          echo "winsha=$winsha"
+          head -20 notes.md
+
+      - name: Create draft release and upload assets
+        env:
+          GH_TOKEN: ${{ secrets.DIST_GITHUB_TOKEN }}
+        run: |
+          set -eu
+          gh release create "v$VER" --repo "$RELEASE_REPO" --draft \
+            --title "Mivara $VER" \
+            --notes-file notes.md \
+            dist/Mivara-Setup*.exe \
+            dist/SHA256SUMS.txt \
+            dist/Mivara-linux-* \
+            dist/mivara_*.deb \
+            dist/SHA256SUMS-linux.txt \
+            dist/latest.json \
+            dist/latest.json.minisig
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.DIST_GITHUB_TOKEN }}
+        run: |
+          set -eu
+          gh release edit "v$VER" --repo "$RELEASE_REPO" --draft=false
+          gh release view "v$VER" --repo "$RELEASE_REPO" --json tagName,isDraft,assets \
+            --jq '{tag:.tagName, draft:.isDraft, assets:[.assets[].name]}'
+
+  publish-gitee:
+    needs: publish
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      VER: ${{ inputs.version }}
+      RELEASE_REPO: wzy-777/Mivara-Releases
+      RELEASE_GITEE_OWNER: Zhiyuan_WZY
+      RELEASE_GITEE_REPO: Mivara-Releases
+    steps:
+      - name: Checkout the release tag
+        uses: actions/checkout@v7
+        with:
+          ref: v${{ inputs.version }}
+
+      - name: Check Gitee token
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          set -eu
+          if [ -z "${GITEE_TOKEN:-}" ]; then
+            echo "::error::GITEE_TOKEN 未配置（需要 Gitee 分发仓库写权限，projects scope）"
+            exit 1
+          fi
+
+      - name: Download published release assets
+        env:
+          GH_TOKEN: ${{ secrets.DIST_GITHUB_TOKEN }}
+          TAG: v${{ inputs.version }}
+        run: |
+          set -eu
+          mkdir -p dist-gitee
+          gh release download "$TAG" --repo "$RELEASE_REPO" --dir dist-gitee --clobber
+          gh api "repos/$RELEASE_REPO/releases/tags/$TAG" --jq .body > release-body.md
+          test -s dist-gitee/latest.json
+          test -s dist-gitee/latest.json.minisig
+          test -s release-body.md
+          ls -la dist-gitee
+
+      - name: Publish Gitee mirror
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          TAG: v${{ inputs.version }}
+        run: |
+          set -eu
+          python3 scripts/release/gitee_publish.py \
+            --tag "$TAG" \
+            --assets dist-gitee \
+            --body release-body.md \
+            --readme scripts/release/release-repo-readme.md
+
+  cleanup:
+    needs: [publish, publish-gitee]
+    # Runs once the GitHub release is public even if the Gitee mirror failed:
+    # publish-gitee re-downloads from the release, not from these artifacts.
+    if: ${{ always() && needs.publish.result == 'success' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+    steps:
+      - name: Delete source workflow artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INSTALLER_RUN_ID: ${{ inputs.installer_run_id }}
+          LINUX_RUN_ID: ${{ inputs.linux_run_id }}
+        run: |
+          set -eu
+          # Release assets live on wzy-777/Mivara-Releases; these artifacts are
+          # only the CI transfer copies. Leaving them behind is what exhausted
+          # the private repo's 500 MB Actions storage quota.
+          for run_id in "$INSTALLER_RUN_ID" "$LINUX_RUN_ID"; do
+            gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/artifacts?per_page=100" \
+              --jq '.artifacts[].id' |
+            while read -r id; do
+              [ -n "$id" ] || continue
+              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/artifacts/${id}" >/dev/null
+              echo "deleted artifact $id from run $run_id"
+            done
+          done

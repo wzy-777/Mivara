@@ -1,0 +1,164 @@
+<?xml version='1.0' encoding='utf-8'?>
+<!-- ===============================================================================
+     Virtual Display Driver (HDR) - Mivara configuration
+     Schema: upstream 26.12.3 (flat local-name parser: element names must stay unique;
+     the first enabled/integer/string element of each name is the one the driver reads).
+     Mivara appends missing receiver sizes inside the resolutions element.
+     =============================================================================== -->
+<vdd_settings>
+
+    <!-- === BASIC DRIVER CONFIGURATION === -->
+    <monitors>
+        <count>1</count>
+    </monitors>
+
+    <gpu>
+        <friendlyname>default</friendlyname>
+    </gpu>
+
+    <!-- === RESOLUTION CONFIGURATION === -->
+    <global>
+        <!-- Mivara configures the virtual display at 60 Hz and falls back to
+             30 Hz; keeping only the 30 Hz fallback here (every resolution
+             below already carries 60 Hz) avoids duplicate modes and leaves
+             ample headroom under IddCx's 100-mode limit when Mivara appends
+             receiver sizes, and avoids 8K@240 pixel-clock overflow. -->
+        <g_refresh_rate>30</g_refresh_rate>
+    </global>
+
+    <resolutions>
+        <resolution>
+            <width>800</width>
+            <height>600</height>
+            <refresh_rate>60</refresh_rate>
+        </resolution>
+        <resolution>
+            <width>1366</width>
+            <height>768</height>
+            <refresh_rate>60</refresh_rate>
+        </resolution>
+        <resolution>
+            <width>1920</width>
+            <height>1080</height>
+            <refresh_rate>60</refresh_rate>
+        </resolution>
+        <resolution>
+            <width>2560</width>
+            <height>1440</height>
+            <refresh_rate>60</refresh_rate>
+        </resolution>
+        <resolution>
+            <width>3840</width>
+            <height>2160</height>
+            <refresh_rate>60</refresh_rate>
+        </resolution>
+    </resolutions>
+
+    <!-- === LOGGING CONFIGURATION === -->
+    <logging>
+        <SendLogsThroughPipe>true</SendLogsThroughPipe>
+        <logging>false</logging>
+        <debuglogging>false</debuglogging>
+    </logging>
+
+    <!-- === COLOR FORMAT CONFIGURATION === -->
+    <colour>
+        <SDR10bit>false</SDR10bit>
+        <HDRPlus>false</HDRPlus>
+        <ColourFormat>RGB</ColourFormat>
+    </colour>
+
+    <!-- === CURSOR CONFIGURATION === -->
+    <cursor>
+        <HardwareCursor>true</HardwareCursor>
+        <CursorMaxX>128</CursorMaxX>
+        <CursorMaxY>128</CursorMaxY>
+        <AlphaCursorSupport>true</AlphaCursorSupport>
+        <XorCursorSupportLevel>2</XorCursorSupportLevel>
+    </cursor>
+
+    <!-- === CUSTOM EDID CONFIGURATION === -->
+    <edid>
+        <CustomEdid>false</CustomEdid>
+        <CustomDisplayId>false</CustomDisplayId>
+        <PreventSpoof>false</PreventSpoof>
+        <EdidCeaOverride>false</EdidCeaOverride>
+    </edid>
+
+    <iddcx>
+        <D3D12SwapChain>true</D3D12SwapChain>
+        <VirtualI2c>false</VirtualI2c>
+        <StaticDesktopReencodeFrameCount>0</StaticDesktopReencodeFrameCount>
+    </iddcx>
+
+    <!-- === EDID INTEGRATION SYSTEM === -->
+    <edid_integration>
+        <enabled>false</enabled>
+        <auto_configure_from_edid>false</auto_configure_from_edid>
+        <edid_profile_path>EDID/monitor_profile.xml</edid_profile_path>
+        <override_manual_settings>false</override_manual_settings>
+        <fallback_on_error>true</fallback_on_error>
+    </edid_integration>
+
+    <!-- === HDR CONFIGURATION === -->
+    <hdr_advanced>
+        <hdr10_static_metadata>
+            <enabled>false</enabled>
+            <max_display_mastering_luminance>1000.0</max_display_mastering_luminance>
+            <min_display_mastering_luminance>0.05</min_display_mastering_luminance>
+            <max_content_light_level>1000</max_content_light_level>
+            <max_frame_avg_light_level>400</max_frame_avg_light_level>
+        </hdr10_static_metadata>
+        <color_primaries>
+            <enabled>false</enabled>
+            <red_x>0.640</red_x>
+            <red_y>0.330</red_y>
+            <green_x>0.300</green_x>
+            <green_y>0.600</green_y>
+            <blue_x>0.150</blue_x>
+            <blue_y>0.060</blue_y>
+            <white_x>0.3127</white_x>
+            <white_y>0.3290</white_y>
+        </color_primaries>
+        <color_space>
+            <enabled>false</enabled>
+            <gamma_correction>2.2</gamma_correction>
+            <primary_color_space>sRGB</primary_color_space>
+            <enable_matrix_transform>false</enable_matrix_transform>
+        </color_space>
+    </hdr_advanced>
+
+    <!-- === AUTO RESOLUTION SYSTEM === -->
+    <auto_resolutions>
+        <enabled>false</enabled>
+        <source_priority>manual</source_priority>
+        <edid_mode_filtering>
+            <min_refresh_rate>24</min_refresh_rate>
+            <max_refresh_rate>240</max_refresh_rate>
+            <exclude_fractional_rates>false</exclude_fractional_rates>
+            <min_resolution_width>640</min_resolution_width>
+            <min_resolution_height>480</min_resolution_height>
+            <max_resolution_width>7680</max_resolution_width>
+            <max_resolution_height>4320</max_resolution_height>
+        </edid_mode_filtering>
+        <preferred_mode>
+            <use_edid_preferred>false</use_edid_preferred>
+            <fallback_width>1920</fallback_width>
+            <fallback_height>1080</fallback_height>
+            <fallback_refresh>60</fallback_refresh>
+        </preferred_mode>
+    </auto_resolutions>
+
+    <!-- === ADVANCED COLOR PROCESSING === -->
+    <color_advanced>
+        <bit_depth_management>
+            <auto_select_from_color_space>false</auto_select_from_color_space>
+            <force_bit_depth>8</force_bit_depth>
+            <fp16_surface_support>true</fp16_surface_support>
+        </bit_depth_management>
+        <color_format_extended>
+            <sdr_white_level>80.0</sdr_white_level>
+        </color_format_extended>
+    </color_advanced>
+
+</vdd_settings>
