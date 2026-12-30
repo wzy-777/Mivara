@@ -12,11 +12,11 @@ InstallModes:
 - silentWithProgress
 UpgradeBehavior: install
 ElevationRequirement: elevatesSelf
-ReleaseDate: 2026-12-24
+ReleaseDate: 2026-12-30
 Installers:
 - Architecture: x64
   InstallerUrl: https://github.com/wzy-777/Mivara-Releases/releases/download/v1.0.0/Mivara-Setup-1.0.0.exe
-  InstallerSha256: 842715DAAB50BAAE83103A57E1DC5BB70ED053C29B24BD38A8A4C0BBDC33EB63
+  InstallerSha256: 0EA0DB00912B75FE4BBAD7E41B485211CD7AD5D0114744BC1F2FA2CF6F8A2AAD
   # Unattended installs must not run the VDD task: devcon install triggers the
   # Windows Security "Would you like to install this device software?" dialog
   # (publisher SignPath Foundation), which blocks until the validator times out.
