@@ -68,6 +68,9 @@ jobs:
   publish:
     runs-on: ubuntu-22.04
     timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: read
     env:
       VER: ${{ inputs.version }}
       RELEASE_REPO: wzy-777/Mivara-Releases
@@ -180,6 +183,28 @@ jobs:
           set -eu
           gh release edit "v$VER" --repo "$RELEASE_REPO" --draft=false
           gh release view "v$VER" --repo "$RELEASE_REPO" --json tagName,isDraft,assets \
+            --jq '{tag:.tagName, draft:.isDraft, assets:[.assets[].name]}'
+
+      - name: Create the release in the source repository too
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          if gh release view "v$VER" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "source repository already has release v$VER; skipping"
+            exit 0
+          fi
+          gh release create "v$VER" --repo "$GITHUB_REPOSITORY" \
+            --title "Mivara $VER" \
+            --notes-file notes.md \
+            dist/Mivara-Setup*.exe \
+            dist/SHA256SUMS.txt \
+            dist/Mivara-linux-* \
+            dist/mivara_*.deb \
+            dist/SHA256SUMS-linux.txt \
+            dist/latest.json \
+            dist/latest.json.minisig
+          gh release view "v$VER" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,assets \
             --jq '{tag:.tagName, draft:.isDraft, assets:[.assets[].name]}'
 
   publish-gitee:

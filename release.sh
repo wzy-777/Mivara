@@ -381,6 +381,28 @@ gh_net release create "$TAG" \
 ok "Release 已创建: $RELEASE_REPO_URL/releases/tag/$TAG"
 
 # ---------------------------------------------------------------------------
+# 10.b Source repository release (same assets and notes)
+# ---------------------------------------------------------------------------
+# Since 1.0.0 the source repository is public and carries its own release next
+# to the public distribution repository. A failure here does not block the
+# distribution release (that is what the updater reads); it is reported with a
+# copy-paste retry command at the end.
+SOURCE_RELEASE_FAILED=0
+step "在源码仓库创建 Release（$SOURCE_REPO_SLUG）"
+if gh_read api "repos/${SOURCE_REPO_SLUG}/releases/tags/${TAG}" >/dev/null 2>&1; then
+  ok "源码仓库已存在 Release $TAG（跳过）"
+elif gh_net release create "$TAG" \
+    --repo "$SOURCE_REPO_SLUG" \
+    --title "$TITLE" \
+    --notes-file "$NOTES" \
+    "${release_assets[@]}" >/dev/null; then
+  ok "源码仓库 Release 已创建: $SOURCE_REPO_URL/releases/tag/$TAG"
+else
+  SOURCE_RELEASE_FAILED=1
+  warn "源码仓库 ${SOURCE_REPO_SLUG} 创建 Release $TAG 失败"
+fi
+
+# ---------------------------------------------------------------------------
 # 10a. Gitee domestic mirror (assets + signed manifest + attachment map)
 # ---------------------------------------------------------------------------
 GITEE_FAILED=0
@@ -439,7 +461,7 @@ if [ "$DO_GITEE" = 1 ] && [ "$GITEE_FAILED" = 0 ]; then
   fi
 fi
 
-if [ "$LINUX_FAILED" = 1 ] || [ "$GITEE_FAILED" = 1 ]; then
+if [ "$LINUX_FAILED" = 1 ] || [ "$GITEE_FAILED" = 1 ] || [ "$SOURCE_RELEASE_FAILED" = 1 ]; then
   recovery="Release $TAG 已发布到 $RELEASE_REPO_SLUG，但仍有镜像/产物待补齐："
   if [ "$LINUX_FAILED" = 1 ]; then
     recovery+=$'\n'"  Linux  : bash scripts/release/linux.sh $VER"
@@ -447,11 +469,16 @@ if [ "$LINUX_FAILED" = 1 ] || [ "$GITEE_FAILED" = 1 ]; then
   if [ "$GITEE_FAILED" = 1 ]; then
     recovery+=$'\n'"  Gitee  : GITEE_TOKEN=... bash scripts/release/gitee.sh $VER"
   fi
+  if [ "$SOURCE_RELEASE_FAILED" = 1 ]; then
+    recovery+=$'\n'"  Source : gh release create $TAG --repo $SOURCE_REPO_SLUG --title \"$TITLE\" --notes-file $NOTES ${release_assets[*]}"
+  fi
   die "$recovery"
 fi
 
 step "完成"
 printf '  Release : %s/releases/tag/%s\n' "$RELEASE_REPO_URL" "$TAG"
+printf '  Source  : %s/releases/tag/%s\n' "$SOURCE_REPO_URL" "$TAG"
+printf '  Source  : %s/releases/tag/%s\n' "$SOURCE_REPO_URL" "$TAG"
 if [ "$DO_GITEE" = 1 ]; then
   printf '  Gitee   : %s/releases\n' "$RELEASE_GITEE_URL"
 else

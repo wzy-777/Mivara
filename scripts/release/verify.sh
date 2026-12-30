@@ -327,6 +327,17 @@ verify_release() {
     ok "三个 Windows 资产齐全: $ASSETS"
   fi
 
+  # Since 1.0.0 the source repository publishes the same release (same asset
+  # names). Fail closed when it is missing or incomplete.
+  SRC_NAMES="$(gh_read api "repos/${SOURCE_REPO_SLUG}/releases/tags/${TAG}" \
+                 --jq '.assets[].name' 2>/dev/null || true)"
+  [ -n "$SRC_NAMES" ] || die "源码仓库 ${SOURCE_REPO_SLUG} 缺少 Release $TAG（或 API 不可达）"
+  for a in $ASSETS; do
+    printf '%s\n' "$SRC_NAMES" | grep -qxF "$a" \
+      || die "源码仓库 Release $TAG 缺少资产: $a"
+  done
+  ok "源码仓库 Release $TAG 资产齐全（与分发仓库一致）"
+
   # Signed update manifest. Required whenever this release was built with it;
   # older releases and --no-manifest runs simply do not have it. dist/ is not
   # cleaned between versions, so a leftover latest.json from a previous release
