@@ -44,7 +44,7 @@ gitee_publish_stage() {
     args+=(--readme "$RELEASE_SCRIPTS_DIR/release-repo-readme.md")
   fi
   step "同步到 Gitee 发布仓库（$RELEASE_GITEE_OWNER/$RELEASE_GITEE_REPO · $tag）"
-  "$py" "$RELEASE_SCRIPTS_DIR/gitee_publish.py" "${args[@]}"
+  "$py" "$RELEASE_SCRIPTS_DIR/gitee_publish.py" "${args[@]}" || return $?
   ok "Gitee 发布完成: $RELEASE_GITEE_URL/releases"
 }
 
@@ -55,7 +55,7 @@ gitee_verify_stage() {
   py="$(python_bin)"
   [ "$extra" = "--verify-download" ] && args+=(--verify-download)
   step "校验 Gitee 发布仓库（$RELEASE_GITEE_OWNER/$RELEASE_GITEE_REPO · v$ver）"
-  "$py" "${args[@]}"
+  "$py" "${args[@]}" || return $?
   ok "Gitee 镜像校验通过"
 }
 
